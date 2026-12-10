@@ -127,7 +127,7 @@ func (r *Recipe) Validate() error {
 		return errors.New("recipe.match.url is required")
 	}
 	switch r.Extract.Strategy {
-	case "native_feed", "sitemap", "hydration_json", "xhr_intercept", "adaptive_dom", "json_api":
+	case "native_feed", "sitemap", "hydration_json", "xhr_intercept", "adaptive_dom", "json_api", "social_adapter":
 	default:
 		return fmt.Errorf("unsupported extract.strategy: %q", r.Extract.Strategy)
 	}

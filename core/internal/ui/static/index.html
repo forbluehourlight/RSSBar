@@ -33,6 +33,7 @@
 
     <nav class="tabs">
       <button class="tab active" data-tab="discover">一键建源</button>
+      <button class="tab" data-tab="social">社交围墙平台</button>
       <button class="tab" data-tab="sources">订阅源管理</button>
       <button class="tab" data-tab="vfeeds">虚拟聚合源</button>
       <button class="tab" data-tab="vault">凭据保险箱</button>
@@ -112,6 +113,82 @@
       </div>
     </section>
 
+    <!-- TAB 1.5: WALLED-GARDEN & FEDERATED SOCIAL PLATFORMS -->
+    <section id="tab-social" class="panel">
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-head">
+          <h2>社交平台连接状态（BYOC 加密凭据 · Tailscale 住宅出口 · HITL 过期告警）</h2>
+          <button id="btn-refresh-social" class="btn btn-ghost">刷新状态</button>
+        </div>
+        <div id="social-status-grid" class="stats-grid" style="margin-bottom:8px;">加载中…</div>
+        <div id="social-infra-notes" class="hint" style="margin:0;"></div>
+      </div>
+
+      <div class="two-col">
+        <div class="stack">
+          <div class="card">
+            <h3>微信公众号（mp.weixin.qq.com 凭据检索 / 专栏全文）</h3>
+            <p class="hint">登录任意个人公众号后台（mp.weixin.qq.com）并用浏览器伴侣扩展一键同步 Cookie+Token，即可按名称搜索任意公众号并订阅（自动重写防盗链图片与全文）。</p>
+            <div class="inline-form">
+              <input id="wx-search-q" type="text" placeholder="输入公众号名称，例如：晚点LatePost / 机器之心" />
+              <button id="btn-wx-search" class="btn btn-primary">搜索公众号</button>
+            </div>
+            <div id="wx-search-results" class="presets-list mt-16"></div>
+          </div>
+
+          <div class="card">
+            <h3>X (Twitter)</h3>
+            <p class="hint">多通道容灾：X API v2 → 第三方/自建 Bridge → Syndication 嵌入流 → BYOC 凭据 + L3 GraphQL 拦截 / L5 边缘推送。</p>
+            <div class="inline-form">
+              <input id="soc-x-input" type="text" placeholder="输入用户名或链接，例如：OpenAI 或 https://x.com/karpathy" />
+              <button id="btn-soc-x" class="btn btn-primary">探测并订阅</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Bluesky（AT Protocol 开放协议 · 零登录永不封）</h3>
+            <p class="hint">官方开放 AppView 接口，零 Cookie、零反爬、毫秒级实时获取用户动态与配图。</p>
+            <div class="inline-form">
+              <input id="soc-bsky-input" type="text" placeholder="输入 Bluesky Handle，例如：bsky.app 或 jay.bsky.team" />
+              <button id="btn-soc-bsky" class="btn btn-primary">一键订阅</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <h3>小红书（Xiaohongshu）</h3>
+            <p class="hint">L1 SSR <code>__INITIAL_STATE__</code>（自动保留有效 <code>xsec_token</code> 链接）+ L3 XHR 拦截 + L5 浏览器伴侣扩展协同。</p>
+            <div class="inline-form">
+              <input id="soc-xhs-input" type="text" placeholder="粘贴主页链接 https://www.xiaohongshu.com/user/profile/..." />
+              <button id="btn-soc-xhs" class="btn btn-primary">探测并订阅</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>知乎（专栏 / 用户回答 / 知乎热榜）</h3>
+            <p class="hint">支持知乎专栏（API v4）、个人回答/文章与知乎热榜；搭配浏览器扩展同步 <code>z_c0</code> Cookie 长期稳定运行。</p>
+            <div class="inline-form">
+              <input id="soc-zhihu-input" type="text" placeholder="专栏/主页链接，如 https://zhuanlan.zhihu.com/... 或 https://www.zhihu.com/hot" />
+              <button id="btn-soc-zhihu" class="btn btn-primary">探测并订阅</button>
+            </div>
+            <div class="btn-row" style="margin-top:10px;">
+              <button id="btn-soc-zhihu-hot" class="btn btn-sm btn-ghost">一键订阅「知乎热榜」</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>强围墙最佳实践（L4 住宅出口 + L5 边缘伴侣）</h3>
+            <ul class="item-list">
+              <li><strong>Step 1（凭据同步）</strong>：在 Chrome/Edge 加载 <code>extensions/edge-relay/</code> 扩展，登录 X / 小红书 / 知乎 / 微信公众平台后点「模式 A」一键加密同步。</li>
+              <li><strong>Step 2（住宅 IP 出口）</strong>：在 VPS 启用 <code>--profile tailscale</code> 连接家中宽带或 Mac Exit Node，消除机房 ASN 封禁。</li>
+              <li><strong>Step 3（HITL 自动恢复）</strong>：在 <code>.env</code> 设置 <code>RSSBAR_ALERT_WEBHOOK_URL</code>，Cookie 过期时自动暂停轮询并推送提醒；重新同步后自动唤醒恢复。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- TAB 2: SOURCES -->
     <section id="tab-sources" class="panel">
       <div class="card">
@@ -167,6 +244,10 @@
           <div class="form-row">
             <label>Cookie 字符串（可选）</label>
             <textarea id="cred-cookies" rows="3" placeholder="session_id=...; token=..."></textarea>
+          </div>
+          <div class="form-row">
+            <label>自定义 Header JSON（可选，如微信公众平台 {"X-WeChat-Token":"123456"} 或 X API {"X-Bearer-Token":"..."}）</label>
+            <input id="cred-headers" type="text" placeholder='{"X-WeChat-Token": ""}' />
           </div>
           <div class="form-row">
             <label>专用代理 / Tailscale 出口 URL（可选）</label>

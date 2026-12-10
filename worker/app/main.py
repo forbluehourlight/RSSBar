@@ -25,8 +25,10 @@ from app.models.schemas import (
     HealRequest,
     HealResponse,
     HealthResponse,
+    WeChatSearchRequest,
     WorkerItem,
 )
+from app.social import SocialTarget, dispatch_social_fetch, parse_social_url, search_wechat_accounts
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("rssbar.worker")
@@ -81,6 +83,42 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             cookies = req.credentials.cookies or ""
             if req.credentials.proxy_url:
                 proxy_url = req.credentials.proxy_url
+
+        # Route walled-garden & federated social adapters cleanly!
+        if extract_cfg.get("strategy") == "social_adapter" or (not rec_dict and parse_social_url(req.url) is not None):
+            social_target = _build_social_target(req.url, extract_cfg)
+            if social_target is not None:
+                sres = await dispatch_social_fetch(
+                    social_target,
+                    settings,
+                    pool,
+                    cookies=cookies,
+                    headers=headers,
+                    proxy_url=proxy_url,
+                    max_items=int(enrich_cfg.get("max_items") or 25),
+                )
+                lat = int((time.monotonic() - t0) * 1000)
+                if sres.auth_expired:
+                    return FetchResponse(
+                        status="auth_expired",
+                        level_used=sres.level_used,
+                        auth_expired=True,
+                        error=sres.error or "SESSION_EXPIRED",
+                        latency_ms=lat,
+                    )
+                if sres.error and not sres.items:
+                    return FetchResponse(
+                        status="error",
+                        level_used=sres.level_used,
+                        error=sres.error,
+                        latency_ms=lat,
+                    )
+                return FetchResponse(
+                    status="ok",
+                    level_used=sres.level_used,
+                    items=sres.items,
+                    latency_ms=lat,
+                )
 
         try:
             page = await fetch_with_escalation(
@@ -152,6 +190,39 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         headers = req.credentials.headers if req.credentials else None
         cookies = req.credentials.cookies if req.credentials else ""
         proxy_url = (req.credentials.proxy_url if req.credentials and req.credentials.proxy_url else req.proxy_url) or ""
+
+        # Recognize walled-garden & federated social URLs (X, Xiaohongshu, Zhihu, WeChat MP, Bluesky)
+        social_target = parse_social_url(req.url)
+        if social_target is not None:
+            sres = await dispatch_social_fetch(
+                social_target,
+                settings,
+                pool,
+                cookies=cookies,
+                headers=headers,
+                proxy_url=proxy_url,
+            )
+            social_recipe = _build_social_recipe_yaml(
+                social_target,
+                name=sres.title or f"{social_target.platform}:{social_target.target_id}",
+                description=sres.description,
+                level=sres.level_used,
+                full_text=req.full_text,
+                proxy_media=req.proxy_media,
+            )
+            return DiscoverResponse(
+                name=sres.title or f"{social_target.platform} · {social_target.target_id}",
+                description=sres.description or f"{social_target.platform} ({social_target.target_type})",
+                site_url=sres.site_url or req.url,
+                level_used=sres.level_used,
+                strategy="social_adapter",
+                used_ai=False,
+                auth_expired=sres.auth_expired,
+                recipe_yaml=social_recipe,
+                preview_items=sres.items[:15],
+                validation_notes=sres.notes,
+                error=sres.error,
+            )
 
         try:
             page = await fetch_with_escalation(
@@ -262,7 +333,81 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         except Exception as exc:
             return FullTextResponse(url=req.url, error=str(exc))
 
+    @app.post("/v1/social/wechat/search", dependencies=[Depends(verify_token)])
+    async def handle_wechat_search(req: WeChatSearchRequest) -> dict[str, Any]:
+        cookies = req.credentials.cookies if req.credentials else ""
+        hdrs = (req.credentials.headers if req.credentials else {}) or {}
+        token = hdrs.get("X-WeChat-Token") or hdrs.get("x-wechat-token") or ""
+        proxy_url = (req.credentials.proxy_url if req.credentials and req.credentials.proxy_url else req.proxy_url) or settings.default_proxy
+        return await search_wechat_accounts(req.query, token=token, cookies=cookies, proxy_url=proxy_url)
+
     return app
+
+
+def _build_social_target(url: str, extract_cfg: dict[str, Any]) -> Optional[SocialTarget]:
+    src = str(extract_cfg.get("source") or "").strip()
+    if ":" in src:
+        parts = src.split(":", 2)
+        if len(parts) == 3:
+            platform, target_type, target_id = parts
+            domain_map = {
+                "x": "x.com",
+                "xiaohongshu": "xiaohongshu.com",
+                "zhihu": "zhihu.com",
+                "wechat_mp": "mp.weixin.qq.com",
+                "bluesky": "bsky.app",
+            }
+            return SocialTarget(
+                platform=platform,
+                target_type=target_type,
+                target_id=target_id,
+                url=url,
+                domain=domain_map.get(platform, ""),
+            )
+    return parse_social_url(url)
+
+
+def _build_social_recipe_yaml(
+    target: SocialTarget,
+    *,
+    name: str,
+    description: str,
+    level: str,
+    full_text: bool,
+    proxy_media: bool,
+) -> str:
+    import re
+
+    rec_id = re.sub(r"[^a-z0-9]+", "-", f"{target.platform}-{target.target_type}-{target.target_id}".lower()).strip("-")
+    rec = {
+        "id": rec_id[:48] or f"{target.platform}-feed",
+        "name": name,
+        "description": description,
+        "version": 1,
+        "match": {"url": target.url, "domains": [target.domain]},
+        "fetch": {
+            "min_level": level or "L1",
+            "max_level": "L3a",
+            "tls_profile": "chrome124",
+            "egress": "direct",
+            "poll_interval": "adaptive",
+        },
+        "extract": {
+            "strategy": "social_adapter",
+            "source": f"{target.platform}:{target.target_type}:{target.target_id}",
+        },
+        "enrich": {
+            "full_text": full_text,
+            "extractor": "trafilatura",
+            "proxy_media": proxy_media,
+            "max_items": 25,
+        },
+        "health": {
+            "min_items": 1,
+            "auto_heal": False,
+        },
+    }
+    return yaml.safe_dump(rec, sort_keys=False, allow_unicode=True)
 
 
 async def _enrich_items_fulltext(

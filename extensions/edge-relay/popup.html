@@ -3,19 +3,21 @@
 <head>
   <meta charset="utf-8" />
   <style>
-    body { width: 340px; margin: 0; padding: 14px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0; font-size: 13px; }
-    h3 { margin: 0 0 10px; font-size: 15px; }
+    body { width: 360px; margin: 0; padding: 14px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0; font-size: 13px; }
+    h3 { margin: 0 0 6px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+    .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(59,130,246,0.2); color: #93c5fd; }
     label { display: block; font-size: 11px; color: #94a3b8; margin: 8px 0 4px; }
     input { width: 100%; box-sizing: border-box; padding: 7px 9px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-size: 12px; }
-    .row { display: flex; gap: 8px; margin-top: 12px; }
+    .row { display: flex; gap: 8px; margin-top: 10px; }
     button { flex: 1; padding: 8px; border-radius: 6px; border: none; cursor: pointer; font-weight: 600; font-size: 12px; }
     .primary { background: #3b82f6; color: #fff; }
     .green { background: #16a34a; color: #fff; }
-    .status { margin-top: 10px; font-size: 12px; color: #93c5fd; word-break: break-word; }
+    .status { margin-top: 10px; font-size: 12px; color: #93c5fd; word-break: break-word; line-height: 1.4; }
+    .tip { margin-top: 8px; font-size: 11px; color: #94a3b8; }
   </style>
 </head>
 <body>
-  <h3>RSSBar Edge Relay (L5)</h3>
+  <h3>RSSBar Edge Relay (L5) <span id="plat-badge" class="badge">检测中…</span></h3>
   <label>VPS Core URL</label>
   <input id="vps-url" placeholder="https://rss.yourdomain.com" />
   <label>Admin / Push Token</label>
@@ -24,12 +26,13 @@
   <input id="source-id" placeholder="留空则仅使用模式 A 同步凭据" />
 
   <div class="row">
-    <button id="btn-sync-cookie" class="primary">模式 A：同步当前站点 Cookie</button>
+    <button id="btn-sync-cookie" class="primary">模式 A：智能同步登录态 Cookie/Token</button>
   </div>
   <div class="row">
-    <button id="btn-push-page" class="green">模式 B：采集当前页条目推送</button>
+    <button id="btn-push-page" class="green">模式 B：专属解析当前页并推送 RSS</button>
   </div>
   <div id="status" class="status"></div>
+  <div class="tip">原生支持：X (Twitter)、小红书、知乎、微信公众平台（自动提取 Token）及微信公众号全文抓取。</div>
   <script src="popup.js"></script>
 </body>
 </html>

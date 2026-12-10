@@ -410,7 +410,7 @@ func (s *Store) ListDueSources(ctx context.Context, now time.Time, limit int) ([
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+sourceSelectColumns+`
 		FROM sources s
-		WHERE s.enabled = 1 AND s.type = 'web' AND s.next_fetch_at <= ?
+		WHERE s.enabled = 1 AND s.type = 'web' AND s.last_status != 'auth_expired' AND s.next_fetch_at <= ?
 		ORDER BY s.next_fetch_at ASC
 		LIMIT ?`, now.UTC(), limit)
 	if err != nil {
@@ -903,6 +903,43 @@ func (s *Store) ListCredentials(ctx context.Context) ([]Credential, error) {
 		out = []Credential{}
 	}
 	return out, rows.Err()
+}
+
+// ResetAuthExpiredByDomain revives any sources paused with `auth_expired` for the given domain
+// right after fresh BYOC cookies/tokens are uploaded to the Credential Vault.
+func (s *Store) ResetAuthExpiredByDomain(ctx context.Context, domain string) ([]Source, error) {
+	dom := strings.ToLower(strings.TrimSpace(domain))
+	if dom == "" {
+		return nil, nil
+	}
+	all, err := s.ListSources(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	var revived []Source
+	for _, src := range all {
+		if src.LastStatus != "auth_expired" && src.ConsecutiveErrors == 0 {
+			continue
+		}
+		hay := strings.ToLower(src.URL + " " + src.SiteURL + " " + src.RecipeYAML)
+		matches := strings.Contains(hay, dom)
+		if !matches && dom == "mp.weixin.qq.com" && strings.Contains(hay, "wechat://") {
+			matches = true
+		}
+		if !matches && dom == "x.com" && strings.Contains(hay, "twitter.com") {
+			matches = true
+		}
+		if matches {
+			_, _ = s.db.ExecContext(ctx, `
+				UPDATE sources SET last_status = 'pending', last_error = '', consecutive_errors = 0, next_fetch_at = ?, updated_at = ?
+				WHERE id = ?`, now, now, src.ID)
+			src.LastStatus = "pending"
+			src.ConsecutiveErrors = 0
+			revived = append(revived, src)
+		}
+	}
+	return revived, nil
 }
 
 func (s *Store) DeleteCredential(ctx context.Context, idOrDomain string) error {

@@ -50,6 +50,7 @@
       document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       $("tab-" + btn.dataset.tab).classList.add("active");
+      if (btn.dataset.tab === "social") loadSocialStatus();
       if (btn.dataset.tab === "sources") loadSources();
       if (btn.dataset.tab === "vfeeds") loadVirtualFeeds();
       if (btn.dataset.tab === "vault") loadCredentials();
@@ -309,7 +310,11 @@
       $("sources-container").innerHTML = state.sources
         .map((s) => {
           const stClass =
-            s.last_status === "error" ? "pill-err" : s.last_status === "healed" ? "pill-warn" : "pill-ok";
+            s.last_status === "error" || s.last_status === "auth_expired"
+              ? "pill-err"
+              : s.last_status === "healed"
+              ? "pill-warn"
+              : "pill-ok";
           const rssUrl = `${state.publicURL}/feeds/${s.slug}.xml`;
           const atomUrl = `${state.publicURL}/feeds/${s.slug}.atom`;
           const jsonUrl = `${state.publicURL}/feeds/${s.slug}.json`;
@@ -627,25 +632,179 @@
   $("btn-save-cred").addEventListener("click", async () => {
     const domain = $("cred-domain").value.trim();
     if (!domain) return toast("请输入域名");
+    let headersObj = undefined;
+    const rawHdr = $("cred-headers") ? $("cred-headers").value.trim() : "";
+    if (rawHdr) {
+      try {
+        headersObj = JSON.parse(rawHdr);
+      } catch {
+        return toast("自定义 Header 必须是合法 JSON");
+      }
+    }
     try {
-      await api("/api/v1/credentials", {
+      const res = await api("/api/v1/credentials", {
         method: "POST",
         body: JSON.stringify({
           domain,
           label: $("cred-label").value.trim(),
           cookies: $("cred-cookies").value.trim(),
+          headers: headersObj,
           proxy_url: $("cred-proxy").value.trim(),
         }),
       });
-      toast(`已加密保存 ${domain} 的凭据`);
+      const revived = res.revived_sources ? `（已自动唤醒 ${res.revived_sources} 个暂停源）` : "";
+      toast(`已加密保存 ${domain} 的凭据${revived}`);
       $("cred-domain").value = "";
       $("cred-cookies").value = "";
+      if ($("cred-headers")) $("cred-headers").value = "";
       $("cred-proxy").value = "";
       loadCredentials();
     } catch (e) {
       toast("保存失败: " + e.message);
     }
   });
+
+  // --- Social Walled-Garden & Federated Platforms ---
+  async function loadSocialStatus() {
+    try {
+      const res = await api("/api/v1/social/status");
+      const plats = res.platforms || [];
+      $("social-status-grid").innerHTML = plats
+        .map((p) => {
+          let badge = `<span class="pill pill-muted">未配置凭据</span>`;
+          if (p.auth_expired_count > 0) badge = `<span class="pill pill-err">登录态已过期 (${p.auth_expired_count})</span>`;
+          else if (p.has_credential) badge = `<span class="pill pill-ok">已就绪</span>`;
+          return `<div class="stat-card">
+            <span class="stat-label">${esc(p.name)}</span>
+            <div style="margin:6px 0;">${badge} <span class="pill pill-info">${p.source_count} 源</span></div>
+            <span class="stat-label">${esc(p.credential_note || p.domain)}</span>
+          </div>`;
+        })
+        .join("");
+      $("social-infra-notes").textContent =
+        `默认住宅出口代理：${res.default_proxy_set ? "已启用" : "未配置（可在 .env 设置 DEFAULT_RESIDENTIAL_PROXY 或启用 --profile tailscale）"} · ` +
+        `HITL 登录态过期告警 Webhook：${res.alert_webhook_enabled ? "已启用" : "未配置（可在 .env 设置 RSSBAR_ALERT_WEBHOOK_URL）"}`;
+    } catch {}
+  }
+  if ($("btn-refresh-social")) $("btn-refresh-social").addEventListener("click", loadSocialStatus);
+
+  async function quickSocialDiscoverAndSubscribe(targetURL, fallbackName, fullText = false) {
+    toast("正在通过专属社交适配器探测…");
+    try {
+      const d = await api("/api/v1/discover", {
+        method: "POST",
+        body: JSON.stringify({ url: targetURL, full_text: fullText, proxy_media: true }),
+      });
+      if (d.error && !(d.preview_items && d.preview_items.length)) {
+        // Still switch to Discover tab with pre-filled Recipe so user sees exact auth guidance & can save after syncing cookies.
+        document.querySelector('[data-tab="discover"]').click();
+        $("disc-url").value = targetURL;
+        state.lastDiscover = d;
+        $("discover-result").classList.remove("hidden");
+        $("save-name").value = d.name || fallbackName;
+        $("save-recipe").value = d.recipe_yaml || "";
+        $("disc-meta").innerHTML = `<div class="pill pill-err">${esc(d.error)}</div>`;
+        $("disc-preview-list").innerHTML = "<li>同步对应平台 Cookie 到「凭据保险箱」后点击保存即可自动开始拉取。</li>";
+        return toast(d.auth_expired ? "需要同步登录态 Cookie" : "探测提示：" + d.error);
+      }
+      const created = await api("/api/v1/sources", {
+        method: "POST",
+        body: JSON.stringify({
+          name: d.name || fallbackName,
+          description: d.description || "",
+          url: targetURL,
+          site_url: d.site_url || targetURL,
+          current_level: d.level_used || "L1",
+          recipe_yaml: d.recipe_yaml,
+          full_text: fullText,
+          proxy_media: true,
+          initial_items: d.preview_items || [],
+        }),
+      });
+      toast(`订阅成功（${(d.preview_items || []).length} 条）！已复制 RSS 链接`);
+      copyText(created.feed_urls.rss, " RSS 链接");
+      loadSocialStatus();
+      loadHealthAndStats();
+    } catch (e) {
+      toast("订阅失败: " + e.message);
+    }
+  }
+
+  if ($("btn-soc-x")) {
+    $("btn-soc-x").addEventListener("click", () => {
+      let v = $("soc-x-input").value.trim();
+      if (!v) return toast("请输入 X 用户名或链接");
+      if (!v.startsWith("http")) v = "https://x.com/" + v.replace(/^@/, "");
+      quickSocialDiscoverAndSubscribe(v, v);
+    });
+  }
+  if ($("btn-soc-bsky")) {
+    $("btn-soc-bsky").addEventListener("click", () => {
+      let v = $("soc-bsky-input").value.trim();
+      if (!v) return toast("请输入 Bluesky Handle");
+      if (!v.startsWith("http")) v = "https://bsky.app/profile/" + v.replace(/^@/, "");
+      quickSocialDiscoverAndSubscribe(v, v);
+    });
+  }
+  if ($("btn-soc-xhs")) {
+    $("btn-soc-xhs").addEventListener("click", () => {
+      let v = $("soc-xhs-input").value.trim();
+      if (!v) return toast("请输入小红书主页链接或用户 ID");
+      if (!v.startsWith("http")) v = "https://www.xiaohongshu.com/user/profile/" + v;
+      quickSocialDiscoverAndSubscribe(v, "小红书订阅");
+    });
+  }
+  if ($("btn-soc-zhihu")) {
+    $("btn-soc-zhihu").addEventListener("click", () => {
+      let v = $("soc-zhihu-input").value.trim();
+      if (!v) return toast("请输入知乎专栏或主页链接");
+      quickSocialDiscoverAndSubscribe(v, "知乎订阅");
+    });
+  }
+  if ($("btn-soc-zhihu-hot")) {
+    $("btn-soc-zhihu-hot").addEventListener("click", () => {
+      quickSocialDiscoverAndSubscribe("https://www.zhihu.com/hot", "知乎热榜");
+    });
+  }
+  if ($("btn-wx-search")) {
+    $("btn-wx-search").addEventListener("click", async () => {
+      const q = $("wx-search-q").value.trim();
+      if (!q) return toast("请输入公众号名称");
+      $("wx-search-results").innerHTML = `<span class="hint">搜索中…</span>`;
+      try {
+        const res = await api("/api/v1/social/wechat/search", {
+          method: "POST",
+          body: JSON.stringify({ query: q }),
+        });
+        if (!res.ok) {
+          $("wx-search-results").innerHTML = `<div class="pill pill-err">${esc(res.error || "搜索失败")}</div>`;
+          return;
+        }
+        const accs = res.accounts || [];
+        if (!accs.length) {
+          $("wx-search-results").innerHTML = `<span class="hint">未找到匹配的公众号</span>`;
+          return;
+        }
+        $("wx-search-results").innerHTML = accs
+          .map(
+            (a, idx) => `<div class="preset-row">
+              <div><strong>${esc(a.nickname)}</strong> <span class="pill pill-muted">${esc(a.alias || a.fakeid.slice(0, 10))}</span>
+              <div class="item-sub">${esc(a.signature || "")}</div></div>
+              <button class="btn btn-sm btn-primary" data-wx-sub="${idx}">订阅</button>
+            </div>`
+          )
+          .join("");
+        $("wx-search-results").querySelectorAll("[data-wx-sub]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const acc = accs[Number(btn.dataset.wxSub)];
+            quickSocialDiscoverAndSubscribe(`wechat://${acc.fakeid}`, acc.nickname, true);
+          });
+        });
+      } catch (e) {
+        $("wx-search-results").innerHTML = `<div class="pill pill-err">${esc(e.message)}</div>`;
+      }
+    });
+  }
 
   // --- Search & Logs ---
   $("btn-search").addEventListener("click", async () => {

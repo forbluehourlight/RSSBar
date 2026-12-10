@@ -119,6 +119,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/credentials", s.requireAdmin(s.handleUpsertCredential))
 	mux.HandleFunc("DELETE /api/v1/credentials/{id}", s.requireAdmin(s.handleDeleteCredential))
 
+	// Walled-Garden & Federated Social Platform Endpoints (X / Xiaohongshu / Zhihu / WeChat MP / Bluesky)
+	mux.HandleFunc("GET /api/v1/social/status", s.requireAdmin(s.handleSocialStatus))
+	mux.HandleFunc("POST /api/v1/social/wechat/search", s.requireAdmin(s.handleWeChatSearch))
+
 	// Embedded Web Dashboard UI
 	if s.uiFS != nil {
 		fileServer := http.FileServer(http.FS(s.uiFS))
@@ -331,12 +335,12 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url is required"})
 		return
 	}
-	if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") {
+	if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") && !strings.HasPrefix(in.URL, "wechat://") {
 		in.URL = "https://" + in.URL
 	}
 
-	// Step 1: L0 Protocol-First Probe (Native RSS/Atom/JSON Feed & Google News Sitemap) unless user asks to skip L0 or ForceAI.
-	if !in.ForceAI && (in.MinLevel == "" || in.MinLevel == "auto" || in.MinLevel == "L0") {
+	// Step 1: L0 Protocol-First Probe (skip L0 for walled-garden/federated social URLs routed directly to Python Social Adapters).
+	if !in.ForceAI && !isSocialAdapterURL(in.URL) && (in.MinLevel == "" || in.MinLevel == "auto" || in.MinLevel == "L0") {
 		probe, err := s.l0.ProbeWebsite(r.Context(), in.URL)
 		if err == nil && probe != nil {
 			// Prefer native feeds first!
@@ -441,6 +445,7 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		"level_used":       wResp.LevelUsed,
 		"strategy":         wResp.Strategy,
 		"used_ai":          wResp.UsedAI,
+		"auth_expired":     wResp.AuthExpired,
 		"recipe_yaml":      wResp.RecipeYAML,
 		"preview_items":    wResp.PreviewItems,
 		"validation_notes": wResp.ValidationNotes,
@@ -1021,7 +1026,127 @@ func (s *Server) handleUpsertCredential(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"credential": cred})
+	// Auto-revive any `auth_expired` sources on this domain and trigger immediate refresh!
+	revived, _ := s.store.ResetAuthExpiredByDomain(r.Context(), in.Domain)
+	if s.cfg.SchedulerEnabled {
+		for _, src := range revived {
+			srcCopy := src
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), s.cfg.WorkerTimeout+10*time.Second)
+				defer cancel()
+				s.sched.FetchSource(ctx, &srcCopy)
+			}()
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"credential":      cred,
+		"revived_sources": len(revived),
+	})
+}
+
+// --- Walled-Garden & Federated Social Platform Handlers ---
+
+func isSocialAdapterURL(rawURL string) bool {
+	low := strings.ToLower(strings.TrimSpace(rawURL))
+	if strings.HasPrefix(low, "wechat://") {
+		return true
+	}
+	u, err := url.Parse(low)
+	if err != nil {
+		return false
+	}
+	h := u.Hostname()
+	return h == "x.com" || h == "www.x.com" || h == "twitter.com" || h == "www.twitter.com" ||
+		strings.HasSuffix(h, "xiaohongshu.com") ||
+		h == "zhihu.com" || h == "www.zhihu.com" || h == "zhuanlan.zhihu.com" ||
+		h == "mp.weixin.qq.com" ||
+		h == "bsky.app" || h == "www.bsky.app"
+}
+
+func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
+	creds, _ := s.store.ListCredentials(r.Context())
+	credMap := map[string]db.Credential{}
+	for _, c := range creds {
+		credMap[strings.ToLower(c.Domain)] = c
+	}
+	sources, _ := s.store.ListSources(r.Context())
+
+	type platformStatus struct {
+		ID             string `json:"id"`
+		Name           string `json:"name"`
+		Domain         string `json:"domain"`
+		HasCredential  bool   `json:"has_credential"`
+		CredentialNote string `json:"credential_note,omitempty"`
+		SourceCount    int    `json:"source_count"`
+		AuthExpiredCnt int    `json:"auth_expired_count"`
+	}
+	defs := []struct{ id, name, dom string }{
+		{"x", "X (Twitter)", "x.com"},
+		{"xiaohongshu", "小红书", "xiaohongshu.com"},
+		{"zhihu", "知乎", "zhihu.com"},
+		{"wechat_mp", "微信公众号", "mp.weixin.qq.com"},
+		{"bluesky", "Bluesky (ATProto 开放协议)", "bsky.app"},
+	}
+	out := make([]platformStatus, 0, len(defs))
+	for _, d := range defs {
+		ps := platformStatus{ID: d.id, Name: d.name, Domain: d.dom}
+		if c, ok := credMap[d.dom]; ok {
+			ps.HasCredential = true
+			ps.CredentialNote = c.Label
+		} else if d.id == "x" {
+			if c, ok := credMap["twitter.com"]; ok {
+				ps.HasCredential = true
+				ps.CredentialNote = c.Label
+			}
+		} else if d.id == "bluesky" {
+			ps.HasCredential = true
+			ps.CredentialNote = "开放协议无需登录"
+		}
+		for _, src := range sources {
+			hay := strings.ToLower(src.URL + " " + src.RecipeYAML)
+			if strings.Contains(hay, d.dom) || (d.id == "wechat_mp" && strings.Contains(hay, "wechat://")) || (d.id == "x" && strings.Contains(hay, "twitter.com")) {
+				ps.SourceCount++
+				if src.LastStatus == "auth_expired" {
+					ps.AuthExpiredCnt++
+				}
+			}
+		}
+		out = append(out, ps)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"platforms":              out,
+		"default_proxy_set":      s.cfg.DefaultProxy != "",
+		"alert_webhook_enabled":  s.cfg.AlertWebhookURL != "",
+	})
+}
+
+func (s *Server) handleWeChatSearch(w http.ResponseWriter, r *http.Request) {
+	if s.worker == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker unavailable"})
+		return
+	}
+	var in struct {
+		Query string `json:"query"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in); err != nil || strings.TrimSpace(in.Query) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "query is required"})
+		return
+	}
+	creds := s.sched.ResolveCredentials(r.Context(), "https://mp.weixin.qq.com")
+	proxyURL := s.cfg.DefaultProxy
+	if creds != nil && creds.ProxyURL != "" {
+		proxyURL = creds.ProxyURL
+	}
+	resp, err := s.worker.WeChatSearch(r.Context(), workerclient.WeChatSearchRequest{
+		Query:       strings.TrimSpace(in.Query),
+		Credentials: creds,
+		ProxyURL:    proxyURL,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDeleteCredential(w http.ResponseWriter, r *http.Request) {

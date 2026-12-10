@@ -36,12 +36,13 @@ class FetchRequest(BaseModel):
 
 
 class FetchResponse(BaseModel):
-    status: str = "ok"  # ok | not_modified | error
+    status: str = "ok"  # ok | not_modified | auth_expired | error
     level_used: str = "L1"
     etag: str = ""
     last_modified: str = ""
     updated_recipe_yaml: str = ""
     adaptive_relocated: bool = False
+    auth_expired: bool = False
     items: list[WorkerItem] = Field(default_factory=list)
     error: str = ""
     latency_ms: int = 0
@@ -64,6 +65,7 @@ class DiscoverResponse(BaseModel):
     level_used: str = "L1"
     strategy: str = "adaptive_dom"
     used_ai: bool = False
+    auth_expired: bool = False
     recipe_yaml: str = ""
     preview_items: list[WorkerItem] = Field(default_factory=list)
     validation_notes: list[str] = Field(default_factory=list)
@@ -104,6 +106,12 @@ class FullTextResponse(BaseModel):
     content_text: str = ""
     extractor: str = ""
     error: str = ""
+
+
+class WeChatSearchRequest(BaseModel):
+    query: str
+    credentials: Optional[CredentialPayload] = None
+    proxy_url: str = ""
 
 
 class HealthResponse(BaseModel):

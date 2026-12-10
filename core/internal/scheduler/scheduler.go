@@ -15,6 +15,7 @@ import (
 	"github.com/forbluehourlight/RSSBar/core/internal/crypto"
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
 	"github.com/forbluehourlight/RSSBar/core/internal/ingest"
+	"github.com/forbluehourlight/RSSBar/core/internal/notify"
 	"github.com/forbluehourlight/RSSBar/core/internal/recipe"
 	"github.com/forbluehourlight/RSSBar/core/internal/workerclient"
 )
@@ -40,6 +41,7 @@ type Scheduler struct {
 	vault     *crypto.Vault
 	l0        *ingest.L0Fetcher
 	worker    *workerclient.Client
+	alerter   *notify.Alerter
 	sem       chan struct{}
 	domainMu  sync.Mutex
 	domainHit map[string]time.Time
@@ -57,9 +59,15 @@ func New(cfg config.Config, store *db.Store, vault *crypto.Vault, l0 *ingest.L0F
 		vault:     vault,
 		l0:        l0,
 		worker:    worker,
+		alerter:   notify.NewAlerter(cfg.AlertWebhookURL),
 		sem:       make(chan struct{}, conc),
 		domainHit: make(map[string]time.Time),
 	}
+}
+
+// SetAlerter injects a custom HITL webhook alerter (useful for testing or runtime reconfiguration).
+func (s *Scheduler) SetAlerter(a *notify.Alerter) {
+	s.alerter = a
 }
 
 // Start runs the background polling loop until ctx is cancelled.
@@ -208,6 +216,18 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 	lat := time.Since(start).Milliseconds()
 
 	if err == nil && fetchResp != nil {
+		if fetchResp.AuthExpired || fetchResp.Status == "auth_expired" {
+			// Pause futile polling on expired BYOC sessions & fire HITL alert webhook!
+			nextAt := time.Now().UTC().Add(24 * time.Hour)
+			_ = s.store.RecordFetchResult(ctx, src.ID, fetchResp.LevelUsed, "auth_expired", fetchResp.Error, "", "", 0, 0, lat, src.PollIntervalSec, nextAt)
+			if s.alerter != nil {
+				go s.alerter.NotifyAuthExpired(context.Background(), src.ID, src.Name, extractDomainForAuth(src.URL), fetchResp.Error)
+			}
+			return FetchOutcome{
+				SourceID: src.ID, Level: fetchResp.LevelUsed, Status: "auth_expired", LatencyMs: lat, Error: fetchResp.Error,
+			}
+		}
+
 		if fetchResp.Status == "not_modified" {
 			nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, false, false)
 			nextAt := time.Now().UTC().Add(time.Duration(nextSec) * time.Second)
@@ -387,17 +407,35 @@ func (s *Scheduler) pruneDomainHits() {
 	}
 }
 
-// ResolveCredentials decrypts matching domain or root-domain BYOC credentials from the AES-256-GCM Vault.
-func (s *Scheduler) ResolveCredentials(ctx context.Context, targetURL string) *db.CredentialPayload {
-	u, err := url.Parse(targetURL)
+// extractDomainForAuth maps target URLs (including wechat:// scheme) to Vault credential domains.
+func extractDomainForAuth(rawURL string) string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "wechat://") {
+		return "mp.weixin.qq.com"
+	}
+	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
-		return nil
+		return ""
 	}
 	host := strings.ToLower(u.Hostname())
+	if host == "twitter.com" || host == "www.twitter.com" || host == "mobile.twitter.com" || host == "www.x.com" {
+		return "x.com"
+	}
+	return host
+}
+
+// ResolveCredentials decrypts matching domain or root-domain BYOC credentials from the AES-256-GCM Vault.
+func (s *Scheduler) ResolveCredentials(ctx context.Context, targetURL string) *db.CredentialPayload {
+	host := extractDomainForAuth(targetURL)
+	if host == "" {
+		return nil
+	}
 	candidates := []string{host}
 	parts := strings.Split(host, ".")
 	if len(parts) > 2 {
 		candidates = append(candidates, strings.Join(parts[len(parts)-2:], "."))
+	}
+	if host == "x.com" {
+		candidates = append(candidates, "twitter.com")
 	}
 	for _, dom := range candidates {
 		cred, err := s.store.GetCredentialByDomain(ctx, dom)

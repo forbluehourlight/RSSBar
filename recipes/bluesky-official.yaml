@@ -1,0 +1,20 @@
+id: bluesky-bsky-official
+name: Bluesky Official (@bsky.app)
+description: 演示开放 AT Protocol 社交适配器：零登录实时拉取 Bluesky 公开动态与原图
+version: 1
+match:
+  url: https://bsky.app/profile/bsky.app
+fetch:
+  min_level: L0
+  max_level: L1
+  poll_interval: adaptive
+extract:
+  strategy: social_adapter
+  source: bluesky:profile:bsky.app
+enrich:
+  full_text: false
+  proxy_media: true
+  max_items: 20
+health:
+  min_items: 1
+  auto_heal: false

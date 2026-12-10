@@ -13,6 +13,7 @@ import (
 	"github.com/forbluehourlight/RSSBar/core/internal/crypto"
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
 	"github.com/forbluehourlight/RSSBar/core/internal/ingest"
+	"github.com/forbluehourlight/RSSBar/core/internal/notify"
 	"github.com/forbluehourlight/RSSBar/core/internal/workerclient"
 )
 
@@ -146,5 +147,71 @@ func TestNoHealOnTransient502AndNonBlockingFullText(t *testing.T) {
 	}
 	if fullTextCalls.Load() != beforeCalls {
 		t.Fatalf("expected ZERO extra /v1/fulltext calls on already-archived items, got %d new calls", fullTextCalls.Load()-beforeCalls)
+	}
+}
+
+func TestSocialAuthExpiredHITLAlertAndAutoRevive(t *testing.T) {
+	var alertHits atomic.Int32
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		alertHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer webhookSrv.Close()
+
+	mockWorker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"auth_expired","level_used":"L1","auth_expired":true,"error":"SESSION_EXPIRED: ret=200003"}`))
+	}))
+	defer mockWorker.Close()
+
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	cfg := config.Load()
+	cfg.DomainMinInterval = 0
+	vault := crypto.NewVault("hitl-secret")
+	sched := New(cfg, store, vault, ingest.NewL0Fetcher(), workerclient.New(mockWorker.URL, "", 10*time.Second))
+	sched.SetAlerter(notify.NewAlerter(webhookSrv.URL))
+
+	src := &db.Source{
+		Name:         "架构前沿公众号",
+		Type:         db.SourceTypeWeb,
+		URL:          "wechat://MzI3ODk0MTIzNA==",
+		Enabled:      true,
+		CurrentLevel: "L1",
+		RecipeYAML:   "id: wx-test\nversion: 1\nmatch:\n  url: wechat://MzI3ODk0MTIzNA==\nfetch:\n  min_level: L1\nextract:\n  strategy: social_adapter\n  source: wechat_mp:account:MzI3ODk0MTIzNA==\n",
+	}
+	if err := store.CreateSource(context.Background(), src, "initial"); err != nil {
+		t.Fatalf("CreateSource: %v", err)
+	}
+
+	out := sched.FetchSource(context.Background(), src)
+	if out.Status != "auth_expired" {
+		t.Fatalf("expected auth_expired outcome, got %+v", out)
+	}
+
+	// Wait briefly for async webhook dispatch
+	time.Sleep(100 * time.Millisecond)
+	if alertHits.Load() != 1 {
+		t.Fatalf("expected 1 HITL webhook alert, got %d", alertHits.Load())
+	}
+
+	// Verify paused auth_expired source is EXCLUDED from due polling queue
+	due, _ := store.ListDueSources(context.Background(), time.Now().UTC().Add(48*time.Hour), 10)
+	if len(due) != 0 {
+		t.Fatalf("auth_expired source must be excluded from ListDueSources, got %d", len(due))
+	}
+
+	// Simulate user syncing fresh mp.weixin.qq.com cookies -> auto-revives source!
+	revived, err := store.ResetAuthExpiredByDomain(context.Background(), "mp.weixin.qq.com")
+	if err != nil || len(revived) != 1 {
+		t.Fatalf("expected 1 auto-revived WeChat source, got %d (err=%v)", len(revived), err)
+	}
+	dueAfter, _ := store.ListDueSources(context.Background(), time.Now().UTC().Add(time.Minute), 10)
+	if len(dueAfter) != 1 {
+		t.Fatalf("expected revived source back in due queue, got %d", len(dueAfter))
 	}
 }

@@ -45,6 +45,7 @@ services:
       RSSBAR_WORKER_TIMEOUT_SECONDS: ${RSSBAR_WORKER_TIMEOUT_SECONDS:-45}
       RSSBAR_RECIPES_DIR: /app/recipes
       DEFAULT_RESIDENTIAL_PROXY: ${DEFAULT_RESIDENTIAL_PROXY:-}
+      RSSBAR_ALERT_WEBHOOK_URL: ${RSSBAR_ALERT_WEBHOOK_URL:-}
     volumes:
       - ./data:/app/data
       - ./recipes:/app/recipes:ro
@@ -74,6 +75,9 @@ services:
       LIGHTPANDA_CDP_URL: ${LIGHTPANDA_CDP_URL:-}
       BROWSER_ENABLED: "false"
       DEFAULT_RESIDENTIAL_PROXY: ${DEFAULT_RESIDENTIAL_PROXY:-}
+      X_BEARER_TOKEN: ${X_BEARER_TOKEN:-}
+      TWITTERAPI_IO_KEY: ${TWITTERAPI_IO_KEY:-}
+      X_BRIDGE_BASE_URL: ${X_BRIDGE_BASE_URL:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
       interval: 30s
@@ -111,8 +115,27 @@ services:
       MAX_BROWSER_CONCURRENCY: ${MAX_BROWSER_CONCURRENCY:-1}
       BROWSER_RECYCLE_AFTER: ${BROWSER_RECYCLE_AFTER:-30}
       DEFAULT_RESIDENTIAL_PROXY: ${DEFAULT_RESIDENTIAL_PROXY:-}
+      X_BEARER_TOKEN: ${X_BEARER_TOKEN:-}
+      TWITTERAPI_IO_KEY: ${TWITTERAPI_IO_KEY:-}
+      X_BRIDGE_BASE_URL: ${X_BRIDGE_BASE_URL:-}
     depends_on:
       - lightpanda
+
+  # --- Optional Profile: tailscale (Zero-cost Residential Exit Node SOCKS5 proxy) ---
+  tailscale:
+    image: tailscale/tailscale:stable
+    container_name: rssbar-tailscale
+    profiles: ["tailscale"]
+    restart: unless-stopped
+    mem_limit: 96m
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_EXTRA_ARGS: "--exit-node=${TS_EXIT_NODE:-}"
+      TS_SOCKS5_SERVER: "0.0.0.0:1055"
+    volumes:
+      - tailscale_state:/var/lib/tailscale
 
   # --- Optional Profile: caddy (Automatic HTTPS reverse proxy) ---
   caddy:
@@ -136,3 +159,4 @@ services:
 volumes:
   caddy_data:
   caddy_config:
+  tailscale_state:

@@ -87,15 +87,16 @@ type FetchRequest struct {
 }
 
 type FetchResponse struct {
-	Status             string       `json:"status"` // ok | not_modified | error
-	LevelUsed          string       `json:"level_used"`
-	ETag               string       `json:"etag,omitempty"`
-	LastModified       string       `json:"last_modified,omitempty"`
-	UpdatedRecipeYAML  string       `json:"updated_recipe_yaml,omitempty"` // populated if adaptive fingerprint updated
-	AdaptiveRelocated  bool         `json:"adaptive_relocated,omitempty"`
-	Items              []WorkerItem `json:"items"`
-	Error              string       `json:"error,omitempty"`
-	LatencyMs          int64        `json:"latency_ms"`
+	Status            string       `json:"status"` // ok | not_modified | auth_expired | error
+	LevelUsed         string       `json:"level_used"`
+	ETag              string       `json:"etag,omitempty"`
+	LastModified      string       `json:"last_modified,omitempty"`
+	UpdatedRecipeYAML string       `json:"updated_recipe_yaml,omitempty"` // populated if adaptive fingerprint updated
+	AdaptiveRelocated bool         `json:"adaptive_relocated,omitempty"`
+	AuthExpired       bool         `json:"auth_expired,omitempty"`
+	Items             []WorkerItem `json:"items"`
+	Error             string       `json:"error,omitempty"`
+	LatencyMs         int64        `json:"latency_ms"`
 }
 
 // DiscoverRequest triggers One-Click URL-to-RSS (Protocol Probe -> L1/L2 -> AI Recipe Synthesis & Verification).
@@ -116,6 +117,7 @@ type DiscoverResponse struct {
 	LevelUsed       string       `json:"level_used"`
 	Strategy        string       `json:"strategy"`
 	UsedAI          bool         `json:"used_ai"`
+	AuthExpired     bool         `json:"auth_expired,omitempty"`
 	RecipeYAML      string       `json:"recipe_yaml"`
 	PreviewItems    []WorkerItem `json:"preview_items"`
 	ValidationNotes []string     `json:"validation_notes,omitempty"`
@@ -158,6 +160,27 @@ type FullTextResponse struct {
 	ContentText string `json:"content_text,omitempty"`
 	Extractor   string `json:"extractor,omitempty"`
 	Error       string `json:"error,omitempty"`
+}
+
+type WeChatSearchRequest struct {
+	Query       string                `json:"query"`
+	Credentials *db.CredentialPayload `json:"credentials,omitempty"`
+	ProxyURL    string                `json:"proxy_url,omitempty"`
+}
+
+type WeChatAccountInfo struct {
+	FakeID       string `json:"fakeid"`
+	Nickname     string `json:"nickname"`
+	Alias        string `json:"alias"`
+	RoundHeadImg string `json:"round_head_img"`
+	Signature    string `json:"signature"`
+}
+
+type WeChatSearchResponse struct {
+	OK          bool                `json:"ok"`
+	AuthExpired bool                `json:"auth_expired,omitempty"`
+	Error       string              `json:"error,omitempty"`
+	Accounts    []WeChatAccountInfo `json:"accounts"`
 }
 
 // HealthResponse reflects worker capabilities & active escalation tiers.
@@ -225,6 +248,14 @@ func (c *Client) Heal(ctx context.Context, req HealRequest) (*HealResponse, erro
 func (c *Client) FullText(ctx context.Context, req FullTextRequest) (*FullTextResponse, error) {
 	var resp FullTextResponse
 	if err := c.postJSON(ctx, "/v1/fulltext", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) WeChatSearch(ctx context.Context, req WeChatSearchRequest) (*WeChatSearchResponse, error) {
+	var resp WeChatSearchResponse
+	if err := c.postJSON(ctx, "/v1/social/wechat/search", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

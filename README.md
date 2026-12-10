@@ -129,9 +129,10 @@ docker compose up -d
 - 全量订阅 OPML 2.0: `GET /opml.xml`
 - 虚拟过滤聚合源: `GET /vfeeds/{slug}.xml`
 
-### 4. 住宅出口（Tailscale Exit Node）与边缘伴侣（L5）
-- 在 `.env` 中将 `DEFAULT_RESIDENTIAL_PROXY` 设为家用软路由/Mac 上的 SOCKS5 代理（经 Tailscale 组网），或在 Web 控制台「凭据保险箱」为特定域名单独绑定 Cookie 与住宅代理。
-- 对于强风控社交平台，加载 [extensions/edge-relay](extensions/edge-relay/README.md) 扩展即可直接从本地真实浏览器同步 Cookie 或推送采集条目。
+### 4. 强围墙社交平台（X · 小红书 · 知乎 · 微信公众号 · Bluesky）
+- **专属社交适配器**：Web 控制台新增「社交围墙平台」专区，内置微信公众号名称搜索（`searchbiz` + `appmsgpublish` + `#js_content` 全文）、知乎专栏/用户/热榜、小红书 `window.__INITIAL_STATE__`（自动保留 `xsec_token`）+ L3 XHR 拦截、X 5 级容灾通道，以及 Bluesky 开放 AT Protocol。
+- **防盗链 CDN 智能 Referer**：媒体反代自动为微信 `mmbiz.qpic.cn`、小红书 `xhscdn.com`、知乎 `zhimg.com`、X `twimg.com` 注入正确 Referer，确保全平台阅读器永不裂图。
+- **住宅出口 + HITL 自动恢复**：支持 `--profile tailscale` 一键挂载家庭宽带 Exit Node；配置 `RSSBAR_ALERT_WEBHOOK_URL` 后登录态过期自动暂停并推送提醒，在 [extensions/edge-relay](extensions/edge-relay/README.md) 点一次同步即自动唤醒恢复。详见 [docs/SOCIAL_GUIDE.md](docs/SOCIAL_GUIDE.md)。
 
 ---
 

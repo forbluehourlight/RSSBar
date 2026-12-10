@@ -124,6 +124,26 @@ func isBlockedIP(ip net.IP) bool {
 	return false
 }
 
+// resolveSmartReferer picks platform-required anti-hotlink Referer headers for walled-garden CDNs
+// (WeChat mmbiz.qpic.cn, Xiaohongshu xhscdn.com, Zhihu zhimg.com, X twimg.com, Weibo sinaimg.cn).
+func resolveSmartReferer(host, fallback string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch {
+	case strings.HasSuffix(h, "qpic.cn") || strings.HasSuffix(h, "qlogo.cn") || strings.HasSuffix(h, "weixin.qq.com"):
+		return "https://mp.weixin.qq.com/"
+	case strings.HasSuffix(h, "xhscdn.com") || strings.HasSuffix(h, "xiaohongshu.com"):
+		return "https://www.xiaohongshu.com/"
+	case strings.HasSuffix(h, "zhimg.com") || strings.HasSuffix(h, "zhihu.com"):
+		return "https://www.zhihu.com/"
+	case strings.HasSuffix(h, "twimg.com"):
+		return "https://x.com/"
+	case strings.HasSuffix(h, "sinaimg.cn"):
+		return "https://weibo.com/"
+	default:
+		return fallback
+	}
+}
+
 func isAllowedMediaMIME(ct string) bool {
 	ct = strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
 	if strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/") {
@@ -230,8 +250,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-	if referer != "" {
-		req.Header.Set("Referer", referer)
+	if smartRef := resolveSmartReferer(u.Hostname(), referer); smartRef != "" {
+		req.Header.Set("Referer", smartRef)
 	} else {
 		req.Header.Set("Referer", u.Scheme+"://"+u.Host+"/")
 	}
@@ -267,7 +287,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	go p.writeCache(dataPath, metaPath, body, cacheMeta{
+	p.writeCache(dataPath, metaPath, body, cacheMeta{
 		ContentType: ct,
 		OriginalURL: mediaURL,
 		CachedAt:    time.Now().Unix(),

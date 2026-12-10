@@ -30,6 +30,25 @@ def extract_full_text(html: str, url: str = "") -> FullTextResult:
     if not html or not html.strip():
         return FullTextResult()
 
+    # Tier 0: Specialized WeChat Official Account article cleaner (`#js_content` + lazy `data-src` -> `src`)
+    if "mp.weixin.qq.com" in (url or "") or 'id="js_content"' in html[:120000]:
+        try:
+            from app.social.wechat import parse_wechat_article_html
+
+            wx_item = parse_wechat_article_html(html, url)
+            if wx_item.content_html and len(wx_item.content_text) >= 40:
+                return FullTextResult(
+                    title=wx_item.title,
+                    author=wx_item.author,
+                    published_at=wx_item.published_at,
+                    image_url=wx_item.image_url,
+                    content_html=wx_item.content_html,
+                    content_text=wx_item.content_text,
+                    extractor="wechat_js_content",
+                )
+        except Exception as exc:
+            logger.debug("wechat fulltext cleaner failed: %s", exc)
+
     # Tier 1: Trafilatura
     try:
         import trafilatura

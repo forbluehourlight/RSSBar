@@ -70,4 +70,24 @@ func TestMediaProxySSRFAndXSSProtection(t *testing.T) {
 	if rr1.Code != http.StatusOK || rr1.Header().Get("X-RSSBar-Cache") != "MISS" || rr1.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("unexpected first PNG response: code=%d headers=%v", rr1.Code, rr1.Header())
 	}
+	rr2 := httptest.NewRecorder()
+	testProxy.ServeHTTP(rr2, httptest.NewRequest(http.MethodGet, strings.TrimPrefix(signedPNG, "http://rssbar.local"), nil))
+	if rr2.Code != http.StatusOK || rr2.Header().Get("X-RSSBar-Cache") != "HIT" {
+		t.Fatalf("expected second PNG response cache HIT, got code=%d cache=%q", rr2.Code, rr2.Header().Get("X-RSSBar-Cache"))
+	}
+}
+
+func TestSmartSocialCDNAntiHotlinkReferers(t *testing.T) {
+	cases := map[string]string{
+		"mmbiz.qpic.cn":            "https://mp.weixin.qq.com/",
+		"sns-webpic-qc.xhscdn.com": "https://www.xiaohongshu.com/",
+		"picx.zhimg.com":           "https://www.zhihu.com/",
+		"pbs.twimg.com":            "https://x.com/",
+		"wx1.sinaimg.cn":           "https://weibo.com/",
+	}
+	for host, want := range cases {
+		if got := resolveSmartReferer(host, "https://fallback.example/"); got != want {
+			t.Errorf("resolveSmartReferer(%q) = %q, want %q", host, got, want)
+		}
+	}
 }

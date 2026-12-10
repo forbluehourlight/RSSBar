@@ -36,9 +36,10 @@ type Config struct {
 	WorkerToken   string
 	WorkerTimeout time.Duration
 
-	RecipesDir     string
-	DefaultProxy   string
-	PluginsDir     string
+	RecipesDir      string
+	DefaultProxy    string
+	PluginsDir      string
+	AlertWebhookURL string
 }
 
 // Load reads configuration from environment variables with safe lite-VPS defaults.
@@ -71,9 +72,10 @@ func Load() Config {
 		WorkerToken:   envStr("RSSBAR_WORKER_TOKEN", ""),
 		WorkerTimeout: time.Duration(envInt("RSSBAR_WORKER_TIMEOUT_SECONDS", 45)) * time.Second,
 
-		RecipesDir:   envStr("RSSBAR_RECIPES_DIR", "./recipes"),
-		DefaultProxy: envStr("DEFAULT_RESIDENTIAL_PROXY", ""),
-		PluginsDir:   envStr("RSSBAR_PLUGINS_DIR", "./plugins"),
+		RecipesDir:      envStr("RSSBAR_RECIPES_DIR", "./recipes"),
+		DefaultProxy:    envStr("DEFAULT_RESIDENTIAL_PROXY", ""),
+		PluginsDir:      envStr("RSSBAR_PLUGINS_DIR", "./plugins"),
+		AlertWebhookURL: envStr("RSSBAR_ALERT_WEBHOOK_URL", ""),
 	}
 }
 
