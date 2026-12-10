@@ -150,9 +150,11 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 	creds := s.ResolveCredentials(ctx, src.URL)
 	proxyURL := s.ResolveProxyURL(src, creds)
 
-	// Step 1: Try ultra-lightweight L0 in pure Go if strategy is native_feed or sitemap and no proxy forces worker.
+	// Step 1: Try ultra-lightweight L0 in pure Go if strategy is native_feed or sitemap,
+	// source hasn't already permanently escalated past L0, and no proxy forces worker.
 	if rec != nil && (rec.Extract.Strategy == "native_feed" || rec.Extract.Strategy == "sitemap") &&
-		(rec.Fetch.MinLevel == "" || rec.Fetch.MinLevel == "L0") && proxyURL == "" {
+		(rec.Fetch.MinLevel == "" || rec.Fetch.MinLevel == "L0") &&
+		(src.CurrentLevel == "" || src.CurrentLevel == "L0") && proxyURL == "" {
 		headers := buildAuthHeaders(rec.Fetch.Headers, creds)
 		var l0Res *ingest.L0Result
 		var l0Err error
@@ -223,9 +225,15 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			if fetchResp.AdaptiveRelocated && strings.TrimSpace(fetchResp.UpdatedRecipeYAML) != "" {
 				_, _ = s.store.UpdateSourceRecipe(ctx, src.ID, fetchResp.UpdatedRecipeYAML, fetchResp.LevelUsed, "adaptive_relocate")
 			}
+			now := time.Now().UTC()
 			dbItems := make([]db.Item, 0, len(fetchResp.Items))
-			for _, wi := range fetchResp.Items {
-				dbItems = append(dbItems, wi.ToDBItem())
+			for idx, wi := range fetchResp.Items {
+				it := wi.ToDBItem()
+				if wi.PublishedAt == "" {
+					// Preserve top-of-page article ordering when upstream omits timestamps.
+					it.PublishedAt = now.Add(-time.Duration(idx) * time.Second)
+				}
+				dbItems = append(dbItems, it)
 			}
 			dbItems = s.hydrateOnlyNewItems(ctx, src, dbItems, creds, proxyURL)
 			inserted, upErr := s.store.UpsertItems(ctx, src.ID, dbItems)
@@ -250,12 +258,13 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 		failReason = err.Error()
 	}
 
-	// Step 3: Automatic AI Self-Healing trigger when consecutive errors cross threshold.
+	// Step 3: Automatic AI Self-Healing trigger — ONLY for genuine extraction/layout anomalies,
+	// NEVER for transient 5xx/429/network timeouts or WAF challenges (avoids corrupting good recipes).
 	healThreshold := 2
 	if rec != nil && rec.Health.FailThresholdToHeal > 0 {
 		healThreshold = rec.Health.FailThresholdToHeal
 	}
-	if src.AutoHeal && src.ConsecutiveErrors+1 >= healThreshold {
+	if src.AutoHeal && src.ConsecutiveErrors+1 >= healThreshold && isHealableLayoutFailure(failReason) {
 		log.Printf("[scheduler] triggering AI auto-heal for source=%s (errors=%d, reason=%s)", src.Slug, src.ConsecutiveErrors+1, failReason)
 		healResp, hErr := s.worker.Heal(ctx, workerclient.HealRequest{
 			URL:           src.URL,
@@ -435,8 +444,26 @@ func buildAuthHeaders(base map[string]string, creds *db.CredentialPayload) map[s
 	return out
 }
 
+// isHealableLayoutFailure distinguishes structural/layout breakages (where AI self-healing helps)
+// from transient network/5xx/429/WAF failures (where healing would waste tokens or corrupt a working recipe).
+func isHealableLayoutFailure(reason string) bool {
+	low := strings.ToLower(reason)
+	for _, nonHealable := range []string{
+		"http 429", "http 500", "http 502", "http 503", "http 504",
+		"http 403", "http 401", "blocked", "waf_",
+		"timeout", "deadline exceeded", "connection refused", "connection reset",
+		"no such host", "eof", "worker call", "worker unavailable",
+	} {
+		if strings.Contains(low, nonHealable) {
+			return false
+		}
+	}
+	return true
+}
+
 // hydrateOnlyNewItems checks SQLite to find genuinely unseen items first,
-// then hydrates full-text via the worker's dedicated /v1/fulltext endpoint (max 5 new items/run).
+// then concurrently hydrates full-text via /v1/fulltext inside a bounded 15s sub-context
+// (7s per article) so one slow detail page NEVER stalls or aborts saving the feed!
 func (s *Scheduler) hydrateOnlyNewItems(ctx context.Context, src *db.Source, items []db.Item, creds *db.CredentialPayload, proxyURL string) []db.Item {
 	if !src.FullText || s.worker == nil || len(items) == 0 {
 		return items
@@ -450,31 +477,56 @@ func (s *Scheduler) hydrateOnlyNewItems(ctx context.Context, src *db.Source, ite
 		newSet[db.CanonicalizeURL(it.CanonicalURL)] = true
 	}
 
-	hydrated := 0
+	var targetIndices []int
 	for i := range items {
-		if hydrated >= 5 {
+		if len(targetIndices) >= 5 {
 			break
 		}
 		canon := db.CanonicalizeURL(items[i].CanonicalURL)
 		if canon == "" || !newSet[canon] || len([]rune(items[i].ContentText)) > 600 {
 			continue
 		}
-		hydrated++
-		resp, err := s.worker.FullText(ctx, workerclient.FullTextRequest{
-			URL:         items[i].CanonicalURL,
-			Credentials: creds,
-			ProxyURL:    proxyURL,
-		})
-		if err == nil && resp != nil && resp.ContentHTML != "" {
-			items[i].ContentHTML = resp.ContentHTML
-			items[i].ContentText = resp.ContentText
-			if items[i].Author == "" && resp.Author != "" {
-				items[i].Author = resp.Author
-			}
-			if items[i].ImageURL == "" && resp.ImageURL != "" {
-				items[i].ImageURL = resp.ImageURL
-			}
-		}
+		targetIndices = append(targetIndices, i)
 	}
+	if len(targetIndices) == 0 {
+		return items
+	}
+
+	totalCtx, totalCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer totalCancel()
+
+	sem := make(chan struct{}, 3)
+	var wg sync.WaitGroup
+	for _, idx := range targetIndices {
+		i := idx
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-totalCtx.Done():
+				return
+			}
+			artCtx, artCancel := context.WithTimeout(totalCtx, 7*time.Second)
+			defer artCancel()
+			resp, err := s.worker.FullText(artCtx, workerclient.FullTextRequest{
+				URL:         items[i].CanonicalURL,
+				Credentials: creds,
+				ProxyURL:    proxyURL,
+			})
+			if err == nil && resp != nil && resp.ContentHTML != "" {
+				items[i].ContentHTML = resp.ContentHTML
+				items[i].ContentText = resp.ContentText
+				if items[i].Author == "" && resp.Author != "" {
+					items[i].Author = resp.Author
+				}
+				if items[i].ImageURL == "" && resp.ImageURL != "" {
+					items[i].ImageURL = resp.ImageURL
+				}
+			}
+		}()
+	}
+	wg.Wait()
 	return items
 }

@@ -106,6 +106,38 @@ def synthesize_heuristic_recipe(page: FetchedPage, *, full_text: bool = False, p
     host = urlparse(page.final_url or page.url).hostname or "site"
     base_id = re.sub(r"[^a-z0-9]+", "-", host.lower()).strip("-") or "feed"
 
+    # 0. Raw RSS / Atom / JSON Feed / Sitemap XML (e.g. when L0 escalated past WAF or transient 503!)
+    head_sample = (page.html or "").lstrip("\ufeff \t\r\n")[:512].lower()
+    if (
+        (isinstance(page.json_data, dict) and str(page.json_data.get("version", "")).startswith("https://jsonfeed.org/"))
+        or "<rss" in head_sample
+        or "<feed" in head_sample
+        or "<rdf:rdf" in head_sample
+    ):
+        return _build_recipe_dict(
+            rec_id=base_id,
+            name=title,
+            description=desc,
+            url=page.url,
+            min_level=page.level_used,
+            strategy="native_feed",
+            fields={},
+            full_text=full_text,
+            proxy_media=proxy_media,
+        )
+    if "<urlset" in head_sample or "<sitemapindex" in head_sample:
+        return _build_recipe_dict(
+            rec_id=base_id,
+            name=title,
+            description=desc,
+            url=page.url,
+            min_level=page.level_used,
+            strategy="sitemap",
+            fields={},
+            full_text=full_text,
+            proxy_media=proxy_media,
+        )
+
     # 1. Direct JSON API
     if page.json_data is not None:
         cands = discover_article_arrays(page.json_data)

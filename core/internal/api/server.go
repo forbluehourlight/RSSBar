@@ -370,13 +370,15 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			// Prefer Google News Sitemaps before heavier HTML extraction!
+			// Only auto-select a Sitemap if user pasted a sitemap URL directly OR it actually carries Google News <news:news> items.
+			// Generic root sitemaps (listing /about, /models, /privacy) should escalate to L1 page extraction instead!
+			explicitSitemap := strings.Contains(strings.ToLower(in.URL), "sitemap") || strings.HasSuffix(strings.ToLower(in.URL), ".xml") || strings.HasSuffix(strings.ToLower(in.URL), ".xml.gz")
 			for _, smURL := range probe.Sitemaps {
 				low := strings.ToLower(smURL)
-				if !strings.Contains(low, "news") && len(probe.Sitemaps) > 1 {
+				if !explicitSitemap && !strings.Contains(low, "news") {
 					continue
 				}
-				if l0Res, err := s.l0.FetchSitemap(r.Context(), smURL, "", "", nil, 25); err == nil && len(l0Res.Items) >= 3 {
+				if l0Res, err := s.l0.FetchSitemap(r.Context(), smURL, "", "", nil, 25); err == nil && len(l0Res.Items) >= 3 && (explicitSitemap || l0Res.HasNewsMetadata) {
 					rec := recipe.Recipe{
 						ID:          db.MakeSlug(firstNonEmpty(probe.Title, l0Res.Title, hostOf(in.URL))),
 						Name:        firstNonEmpty(probe.Title, l0Res.Title, hostOf(in.URL)),

@@ -333,3 +333,33 @@ def test_python_l1_native_feed_sitemap_chinese_dates_and_waf() -> None:
     assert blocked.startswith("waf_interstitial") and needs_js is True
     blocked2, needs_js2 = detect_block_or_spa(200, {}, "<script>var acw_sc__v2='abc';</script>")
     assert blocked2.startswith("waf_interstitial") and needs_js2 is True
+
+
+def test_gbk_charset_decoding_and_dirty_xml_recovery() -> None:
+    from app.fetchers.http_tls import decode_response_bytes
+
+    # 1. GBK HTML without HTTP charset header (only <meta charset="gbk">)
+    gbk_html = '<html><head><meta charset="gbk"><title>财经快讯</title></head><body>央行发布2026金融科技白皮书</body></html>'
+    decoded = decode_response_bytes(gbk_html.encode("gbk"), content_type="text/html")
+    assert "央行发布2026金融科技白皮书" in decoded
+
+    # 2. GBK bytes without ANY header or meta declaration (charset_normalizer fallback)
+    raw_cn = "国产开源自研引擎稳定性测试：全面覆盖中文编码与异常数据恢复能力。".encode("gbk")
+    decoded2 = decode_response_bytes(raw_cn, content_type="")
+    assert "国产开源自研引擎稳定性测试" in decoded2
+
+    # 3. Dirty RSS XML with UTF-8 BOM, bare unescaped '&', and media:thumbnail -> recovered cleanly via lxml
+    dirty_rss = (
+        "\ufeff  <?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<rss version=\"2.0\" xmlns:media=\"http://search.yahoo.com/mrss/\"><channel><title>AT&T News</title>"
+        "<item><title>AI & Chips 2026</title><link>https://dirty.example/1?a=1&b=2</link>"
+        "<media:thumbnail url=\"https://dirty.example/t.jpg\" />"
+        "<description>Bare & ampersand</description></item></channel></rss>"
+    )
+    dirty_page = FetchedPage(url="https://dirty.example/rss", final_url="https://dirty.example/rss", status_code=200, html=dirty_rss)
+    rec = synthesize_heuristic_recipe(dirty_page)
+    assert rec is not None and rec["extract"]["strategy"] == "native_feed"
+    items, _, _ = execute_recipe(dirty_page, rec)
+    assert len(items) == 1
+    assert items[0].title == "AI & Chips 2026"
+    assert items[0].image_url == "https://dirty.example/t.jpg"

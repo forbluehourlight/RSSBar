@@ -261,3 +261,38 @@ func TestL0GzippedNewsSitemap(t *testing.T) {
 		t.Fatalf("unexpected gzip sitemap result: %+v", res.Items)
 	}
 }
+
+func TestL0Transient503RetryAndMediaAbsolutization(t *testing.T) {
+	hits := 0
+	var base string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = fmt.Fprintf(w, "\xef\xbb\xbf<?xml version=\"1.0\"?>"+
+			`<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel><title>Retry Feed</title><link>%s</link>`+
+			`<item><title>Recovered Item</title><link>/p/1</link><media:thumbnail url="/thumb.jpg"/>`+
+			`<description><![CDATA[<p>Body <img src="/pic.png"/></p>]]></description></item></channel></rss>`, base)
+	}))
+	defer ts.Close()
+	base = ts.URL
+
+	l0 := NewL0Fetcher()
+	res, err := l0.FetchNativeFeed(context.Background(), base+"/feed.xml", "", "", nil)
+	if err != nil {
+		t.Fatalf("expected automatic retry recovery from transient 503, got error: %v", err)
+	}
+	if hits != 2 || len(res.Items) != 1 {
+		t.Fatalf("expected 2 hits and 1 item, got hits=%d items=%d", hits, len(res.Items))
+	}
+	if res.Items[0].ImageURL != base+"/thumb.jpg" {
+		t.Fatalf("expected resolved media:thumbnail %s/thumb.jpg, got %q", base, res.Items[0].ImageURL)
+	}
+	if !strings.Contains(res.Items[0].ContentHTML, `src="`+base+`/pic.png"`) {
+		t.Fatalf("expected absolutized img src in ContentHTML, got %q", res.Items[0].ContentHTML)
+	}
+}

@@ -6,7 +6,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import urljoin
-import xml.etree.ElementTree as ET
+from lxml import etree as LET
 
 import yaml
 from bs4 import BeautifulSoup, Tag
@@ -455,13 +455,15 @@ def _apply_transforms(raw: str, rule: dict[str, Any]) -> str:
     return val
 
 
-def _local_tag(tag: str) -> str:
+def _local_tag(tag: Any) -> str:
+    if not isinstance(tag, str):
+        return ""
     if "}" in tag:
         return tag.rsplit("}", 1)[-1].lower()
     return tag.lower()
 
 
-def _child_text(el: ET.Element, *names: str) -> str:
+def _child_text(el: Any, *names: str) -> str:
     wanted = {n.lower() for n in names}
     for ch in el:
         if _local_tag(ch.tag) in wanted:
@@ -471,8 +473,25 @@ def _child_text(el: ET.Element, *names: str) -> str:
     return ""
 
 
+def _parse_xml_tolerant(raw_xml: str) -> Any:
+    """
+    Fault-tolerant, XXE-safe XML parser via lxml (recover=True, resolve_entities=False, no_network=True).
+    Gracefully recovers dirty real-world RSS/Atom/Sitemap XML (leading BOM/whitespace, bare '&', HTML entities).
+    """
+    cleaned = raw_xml.lstrip("\ufeff \t\r\n")
+    if not cleaned.startswith("<"):
+        return None
+    # Replace bare unescaped '&' that are not valid XML entities.
+    cleaned = re.sub(r"&(?!#?\w+;)", "&amp;", cleaned)
+    parser = LET.XMLParser(recover=True, resolve_entities=False, no_network=True, huge_tree=False)
+    try:
+        return LET.fromstring(cleaned.encode("utf-8"), parser=parser)
+    except Exception:
+        return None
+
+
 def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -> list[WorkerItem]:
-    """Parses RSS 2.0, Atom 1.0, or JSON Feed 1.1 in Python when L0 escalated to L1 curl_cffi."""
+    """Parses RSS 2.0, Atom 1.0, or JSON Feed 1.1 in Python with fault-tolerant lxml recovery."""
     # JSON Feed 1.1
     if isinstance(page.json_data, dict) and isinstance(page.json_data.get("items"), list):
         out: list[WorkerItem] = []
@@ -499,17 +518,13 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
             )
         return out
 
-    raw_xml = (page.html or "").strip()
-    if not raw_xml.startswith("<"):
-        return []
-    try:
-        root = ET.fromstring(raw_xml)
-    except Exception:
+    root = _parse_xml_tolerant(page.html or "")
+    if root is None:
         return []
 
     out = []
     root_name = _local_tag(root.tag)
-    if root_name == "rss" or root_name == "rdf":
+    if root_name in ("rss", "rdf"):
         for item_el in root.iter():
             if _local_tag(item_el.tag) != "item":
                 continue
@@ -523,6 +538,14 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
             body_html = encoded or desc
             author = _child_text(item_el, "creator", "author")
             pub = _normalize_date(_child_text(item_el, "pubDate", "date"))
+            image_url, enc_url, enc_type = "", "", ""
+            for ch in item_el:
+                lt = _local_tag(ch.tag)
+                if lt in ("thumbnail", "content") and ch.attrib.get("url") and not image_url:
+                    image_url = urljoin(base_url, ch.attrib["url"])
+                elif lt == "enclosure" and ch.attrib.get("url") and not enc_url:
+                    enc_url = urljoin(base_url, ch.attrib["url"])
+                    enc_type = ch.attrib.get("type", "")
             out.append(
                 WorkerItem(
                     guid=guid,
@@ -532,6 +555,9 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
                     summary=desc,
                     content_html=body_html,
                     content_text=_strip_text(body_html),
+                    image_url=image_url,
+                    enclosure_url=enc_url,
+                    enclosure_type=enc_type,
                     published_at=pub,
                 )
             )
@@ -556,10 +582,13 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
             content = _child_text(entry_el, "content") or summary
             pub = _normalize_date(_child_text(entry_el, "published", "updated"))
             author = ""
+            image_url = ""
             for ch in entry_el:
-                if _local_tag(ch.tag) == "author":
+                lt = _local_tag(ch.tag)
+                if lt == "author" and not author:
                     author = _child_text(ch, "name") or "".join(ch.itertext()).strip()
-                    break
+                elif lt in ("thumbnail", "content") and ch.attrib.get("url") and not image_url:
+                    image_url = urljoin(base_url, ch.attrib["url"])
             out.append(
                 WorkerItem(
                     guid=guid,
@@ -569,6 +598,7 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
                     summary=summary,
                     content_html=content,
                     content_text=_strip_text(content),
+                    image_url=image_url,
                     published_at=pub,
                 )
             )
@@ -578,13 +608,9 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
 
 
 def _extract_sitemap_xml(page: FetchedPage, max_items: int) -> list[WorkerItem]:
-    """Parses Google News Sitemap or standard Sitemap XML when escalated to L1 curl_cffi."""
-    raw_xml = (page.html or "").strip()
-    if not raw_xml.startswith("<"):
-        return []
-    try:
-        root = ET.fromstring(raw_xml)
-    except Exception:
+    """Parses Google News Sitemap or standard Sitemap XML with fault-tolerant lxml recovery."""
+    root = _parse_xml_tolerant(page.html or "")
+    if root is None:
         return []
     out: list[WorkerItem] = []
     for url_el in root:

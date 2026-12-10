@@ -7,10 +7,14 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
@@ -18,17 +22,23 @@ import (
 	"github.com/mmcdole/gofeed"
 )
 
+var (
+	relImgAttrRe  = regexp.MustCompile(`(?i)(<img\b[^>]*?\bsrc\s*=\s*["'])([^"']+)(["'])`)
+	relLinkAttrRe = regexp.MustCompile(`(?i)(<a\b[^>]*?\bhref\s*=\s*["'])([^"']+)(["'])`)
+)
+
 // L0Result represents the output of an ultra-lightweight L0 protocol/sitemap fetch.
 type L0Result struct {
-	NotModified  bool
-	StatusCode   int
-	ETag         string
-	LastModified string
-	Title        string
-	Description  string
-	SiteURL      string
-	Strategy     string // native_feed | sitemap
-	Items        []db.Item
+	NotModified     bool
+	StatusCode      int
+	ETag            string
+	LastModified    string
+	Title           string
+	Description     string
+	SiteURL         string
+	Strategy        string // native_feed | sitemap
+	HasNewsMetadata bool   // true when sitemap contains Google News <news:news> items
+	Items           []db.Item
 }
 
 // L0ProbeResult holds discovered native feeds or sitemaps on a website.
@@ -39,39 +49,120 @@ type L0ProbeResult struct {
 	Sitemaps    []string `json:"sitemaps"`
 }
 
-// L0Fetcher performs zero-browser conditional HTTP fetches for native RSS/Atom/JSON Feeds
-// and Google News Sitemap / standard Sitemap XML (including .xml.gz) endpoints.
+// L0Fetcher performs zero-browser conditional HTTP fetches with hardened transport timeouts,
+// transient retry/backoff, Retry-After support, gzip decompression, and media/relative-URL normalization.
 type L0Fetcher struct {
 	client *http.Client
 	parser *gofeed.Parser
 }
 
 func NewL0Fetcher() *L0Fetcher {
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 12 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       60 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
 	return &L0Fetcher{
 		client: &http.Client{
-			Timeout: 18 * time.Second,
+			Timeout:   20 * time.Second,
+			Transport: transport,
 		},
 		parser: gofeed.NewParser(),
 	}
 }
 
+func isTransientStatus(code int) bool {
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
+}
+
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// doGet performs a conditional HTTP GET with up to 2 automatic retries on transient
+// network resets and 429/502/503/504 responses, respecting short Retry-After delays.
 func (f *L0Fetcher) doGet(ctx context.Context, targetURL, etag, lastMod string, headers map[string]string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, err
+	const maxAttempts = 3
+	var lastResp *http.Response
+	var lastErr error
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; RSSBar/1.0; +https://github.com/forbluehourlight/RSSBar)")
+		req.Header.Set("Accept", "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml, text/html;q=0.9, */*;q=0.8")
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		if lastMod != "" {
+			req.Header.Set("If-Modified-Since", lastMod)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+
+		resp, err := f.client.Do(req)
+		if err == nil && !isTransientStatus(resp.StatusCode) {
+			return resp, nil
+		}
+
+		lastResp = resp
+		lastErr = err
+
+		if attempt == maxAttempts || ctx.Err() != nil {
+			if lastResp != nil {
+				return lastResp, nil
+			}
+			return nil, lastErr
+		}
+
+		// Close transient error response body before retrying.
+		backoff := time.Duration(attempt) * 600 * time.Millisecond
+		if resp != nil {
+			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+				if ra > 4*time.Second {
+					// Long Retry-After: don't block the goroutine, let Scheduler back off cleanly.
+					return resp, nil
+				}
+				backoff = ra
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}
+
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; RSSBar/1.0; +https://github.com/forbluehourlight/RSSBar)")
-	req.Header.Set("Accept", "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml, text/html;q=0.9, */*;q=0.8")
-	if etag != "" {
-		req.Header.Set("If-None-Match", etag)
-	}
-	if lastMod != "" {
-		req.Header.Set("If-Modified-Since", lastMod)
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	return f.client.Do(req)
+	return lastResp, lastErr
 }
 
 func readBodyMaybeGzip(resp *http.Response, rawURL string, limit int64) ([]byte, error) {
@@ -117,21 +208,32 @@ func (f *L0Fetcher) FetchNativeFeed(ctx context.Context, feedURL, etag, lastMod 
 	if err != nil {
 		return res, err
 	}
+	// Strip UTF-8 BOM and leading whitespace so dirty feeds parse cleanly.
+	body = bytes.TrimLeft(bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF}), " \t\r\n")
+
 	parsed, err := f.parser.Parse(bytes.NewReader(body))
 	if err != nil {
 		return res, fmt.Errorf("parse native feed: %w", err)
 	}
 	baseURL, _ := url.Parse(feedURL)
+	if resp.Request != nil && resp.Request.URL != nil {
+		baseURL = resp.Request.URL
+	}
 	res.Title = strings.TrimSpace(parsed.Title)
 	res.Description = strings.TrimSpace(parsed.Description)
 	res.SiteURL = strings.TrimSpace(parsed.Link)
 	if res.SiteURL != "" && baseURL != nil {
 		res.SiteURL = resolveURL(baseURL, res.SiteURL)
 	}
+	itemBase := baseURL
+	if su, err := url.Parse(res.SiteURL); err == nil && su.Host != "" {
+		itemBase = su
+	}
 
+	now := time.Now().UTC()
 	items := make([]db.Item, 0, len(parsed.Items))
-	for _, gi := range parsed.Items {
-		pub := time.Now().UTC()
+	for idx, gi := range parsed.Items {
+		pub := now.Add(-time.Duration(idx) * time.Second)
 		if gi.PublishedParsed != nil {
 			pub = gi.PublishedParsed.UTC()
 		} else if gi.UpdatedParsed != nil {
@@ -147,18 +249,27 @@ func (f *L0Fetcher) FetchNativeFeed(ctx context.Context, feedURL, etag, lastMod 
 		if gi.Image != nil {
 			img = gi.Image.URL
 		}
+		if img == "" {
+			img = extractMediaExtensionImage(gi)
+		}
 		encURL, encType := "", ""
 		if len(gi.Enclosures) > 0 {
 			encURL = gi.Enclosures[0].URL
 			encType = gi.Enclosures[0].Type
 		}
 		itemLink := strings.TrimSpace(gi.Link)
-		if itemLink != "" && baseURL != nil {
-			itemLink = resolveURL(baseURL, itemLink)
+		if itemLink != "" && itemBase != nil {
+			itemLink = resolveURL(itemBase, itemLink)
+		}
+		if img != "" && itemBase != nil {
+			img = resolveURL(itemBase, img)
 		}
 		contentHTML := gi.Content
 		if contentHTML == "" {
 			contentHTML = gi.Description
+		}
+		if contentHTML != "" && itemBase != nil {
+			contentHTML = absolutizeHTMLURLs(contentHTML, itemBase)
 		}
 		items = append(items, db.Item{
 			GUID:          gi.GUID,
@@ -177,6 +288,48 @@ func (f *L0Fetcher) FetchNativeFeed(ctx context.Context, feedURL, etag, lastMod 
 	}
 	res.Items = items
 	return res, nil
+}
+
+func extractMediaExtensionImage(gi *gofeed.Item) string {
+	if gi == nil || gi.Extensions == nil {
+		return ""
+	}
+	mediaExt, ok := gi.Extensions["media"]
+	if !ok {
+		return ""
+	}
+	for _, key := range []string{"thumbnail", "content"} {
+		for _, ext := range mediaExt[key] {
+			if u := strings.TrimSpace(ext.Attrs["url"]); u != "" {
+				return u
+			}
+		}
+	}
+	return ""
+}
+
+func absolutizeHTMLURLs(htmlStr string, base *url.URL) string {
+	if base == nil || htmlStr == "" {
+		return htmlStr
+	}
+	rewrite := func(re *regexp.Regexp, s string) string {
+		return re.ReplaceAllStringFunc(s, func(m string) string {
+			parts := re.FindStringSubmatch(m)
+			if len(parts) != 4 {
+				return m
+			}
+			raw := strings.TrimSpace(parts[2])
+			if raw == "" || strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "data:") || strings.HasPrefix(raw, "#") || strings.HasPrefix(raw, "mailto:") {
+				return m
+			}
+			abs := resolveURL(base, raw)
+			if abs == "" {
+				return m
+			}
+			return parts[1] + abs + parts[3]
+		})
+	}
+	return rewrite(relLinkAttrRe, rewrite(relImgAttrRe, htmlStr))
 }
 
 // --- Google News Sitemap & Standard Sitemap XML ---
@@ -236,6 +389,7 @@ func (f *L0Fetcher) FetchSitemap(ctx context.Context, sitemapURL, etag, lastMod 
 	if err != nil {
 		return res, err
 	}
+	body = bytes.TrimLeft(bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF}), " \t\r\n")
 
 	// If it's a sitemap index, follow the most recent/news child sitemap once.
 	if bytes.Contains(body, []byte("<sitemapindex")) {
@@ -263,8 +417,10 @@ func (f *L0Fetcher) FetchSitemap(ctx context.Context, sitemapURL, etag, lastMod 
 		return res, fmt.Errorf("sitemap contains no url entries")
 	}
 
+	now := time.Now().UTC()
+	newsCount := 0
 	items := make([]db.Item, 0, min(len(us.URLs), maxItems))
-	for _, entry := range us.URLs {
+	for idx, entry := range us.URLs {
 		loc := strings.TrimSpace(entry.Loc)
 		if loc == "" {
 			continue
@@ -275,6 +431,9 @@ func (f *L0Fetcher) FetchSitemap(ctx context.Context, sitemapURL, etag, lastMod 
 		var cats []string
 		if entry.News != nil {
 			title = strings.TrimSpace(entry.News.Title)
+			if title != "" {
+				newsCount++
+			}
 			pub = parseFlexTime(entry.News.PublicationDate)
 			if entry.News.Publication != nil {
 				author = strings.TrimSpace(entry.News.Publication.Name)
@@ -291,7 +450,7 @@ func (f *L0Fetcher) FetchSitemap(ctx context.Context, sitemapURL, etag, lastMod 
 			pub = parseFlexTime(entry.LastMod)
 		}
 		if pub.IsZero() {
-			pub = time.Now().UTC()
+			pub = now.Add(-time.Duration(idx) * time.Second)
 		}
 		if title == "" {
 			title = humanizeSlugFromURL(loc)
@@ -308,6 +467,7 @@ func (f *L0Fetcher) FetchSitemap(ctx context.Context, sitemapURL, etag, lastMod 
 			break
 		}
 	}
+	res.HasNewsMetadata = newsCount > 0
 	if u, err := url.Parse(sitemapURL); err == nil {
 		res.SiteURL = u.Scheme + "://" + u.Host
 		res.Title = u.Host + " (Sitemap)"
@@ -317,7 +477,7 @@ func (f *L0Fetcher) FetchSitemap(ctx context.Context, sitemapURL, etag, lastMod 
 }
 
 // ProbeWebsite inspects HTML <link rel="alternate"> tags, robots.txt News Sitemaps,
-// and well-known feed paths (/feed, /rss.xml, /atom.xml) if none were linked.
+// and well-known feed paths concurrently for low latency.
 func (f *L0Fetcher) ProbeWebsite(ctx context.Context, targetURL string) (*L0ProbeResult, error) {
 	out := &L0ProbeResult{}
 	baseURL, err := url.Parse(targetURL)
@@ -325,21 +485,63 @@ func (f *L0Fetcher) ProbeWebsite(ctx context.Context, targetURL string) (*L0Prob
 		return out, err
 	}
 
-	// 1. Check target page for native feed content or <link rel="alternate"> tags.
+	// 1. Fetch target page AND robots.txt concurrently (robots.txt capped at 2.5s)
+	// so ProbeWebsite stays fast while still discovering News Sitemaps even if <link> feeds are broken.
+	var mu sync.Mutex
+	var robotsWG sync.WaitGroup
+	robotsWG.Add(1)
+	go func() {
+		defer robotsWG.Done()
+		rCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		defer cancel()
+		robotsURL := fmt.Sprintf("%s://%s/robots.txt", baseURL.Scheme, baseURL.Host)
+		rResp, err := f.doGet(rCtx, robotsURL, "", "", nil)
+		if err != nil {
+			return
+		}
+		defer rResp.Body.Close()
+		if rResp.StatusCode != http.StatusOK {
+			return
+		}
+		raw, _ := io.ReadAll(io.LimitReader(rResp.Body, 256*1024))
+		seenSM := map[string]bool{}
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if len(trimmed) > 8 && strings.EqualFold(trimmed[:8], "sitemap:") {
+				sm := strings.TrimSpace(trimmed[8:])
+				if sm != "" && !seenSM[sm] {
+					seenSM[sm] = true
+					mu.Lock()
+					out.Sitemaps = append(out.Sitemaps, sm)
+					mu.Unlock()
+				}
+			}
+		}
+	}()
+
 	resp, err := f.doGet(ctx, targetURL, "", "", nil)
 	if err == nil {
 		defer resp.Body.Close()
+		if resp.Request != nil && resp.Request.URL != nil {
+			baseURL = resp.Request.URL
+		}
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		body, _ := readBodyMaybeGzip(resp, targetURL, 2*1024*1024)
-		head := bytes.TrimSpace(body[:min(len(body), 512)])
+		head := bytes.TrimLeft(bytes.TrimPrefix(body[:min(len(body), 512)], []byte{0xEF, 0xBB, 0xBF}), " \t\r\n")
 
-		if strings.Contains(ct, "rss") || strings.Contains(ct, "atom") || strings.Contains(ct, "feed+json") ||
-			bytes.Contains(head, []byte("<rss")) || bytes.Contains(head, []byte("<feed")) {
+		if resp.StatusCode < 400 && (strings.Contains(ct, "rss") || strings.Contains(ct, "atom") || strings.Contains(ct, "feed+json") ||
+			bytes.Contains(head, []byte("<rss")) || bytes.Contains(head, []byte("<feed"))) {
+			mu.Lock()
 			out.NativeFeeds = append(out.NativeFeeds, targetURL)
+			mu.Unlock()
+			robotsWG.Wait()
 			return out, nil
 		}
-		if bytes.Contains(head, []byte("<urlset")) || bytes.Contains(head, []byte("<sitemapindex")) {
+		if resp.StatusCode < 400 && (bytes.Contains(head, []byte("<urlset")) || bytes.Contains(head, []byte("<sitemapindex"))) {
+			mu.Lock()
 			out.Sitemaps = append(out.Sitemaps, targetURL)
+			mu.Unlock()
+			robotsWG.Wait()
 			return out, nil
 		}
 
@@ -359,53 +561,52 @@ func (f *L0Fetcher) ProbeWebsite(ctx context.Context, targetURL string) (*L0Prob
 				if strings.Contains(t, "rss") || strings.Contains(t, "atom") || strings.Contains(t, "feed+json") {
 					if abs := resolveURL(baseURL, href); abs != "" && !seen[abs] {
 						seen[abs] = true
+						mu.Lock()
 						out.NativeFeeds = append(out.NativeFeeds, abs)
+						mu.Unlock()
 					}
 				}
 			})
 		}
 	}
 
-	// 2. Check robots.txt for News Sitemap / Sitemap entries.
-	robotsURL := fmt.Sprintf("%s://%s/robots.txt", baseURL.Scheme, baseURL.Host)
-	rResp, err := f.doGet(ctx, robotsURL, "", "", nil)
-	if err == nil {
-		defer rResp.Body.Close()
-		if rResp.StatusCode == http.StatusOK {
-			raw, _ := io.ReadAll(io.LimitReader(rResp.Body, 256*1024))
-			seenSM := map[string]bool{}
-			for _, line := range strings.Split(string(raw), "\n") {
-				trimmed := strings.TrimSpace(line)
-				if len(trimmed) > 8 && strings.EqualFold(trimmed[:8], "sitemap:") {
-					sm := strings.TrimSpace(trimmed[8:])
-					if sm != "" && !seenSM[sm] {
-						seenSM[sm] = true
-						out.Sitemaps = append(out.Sitemaps, sm)
-					}
+	robotsWG.Wait()
+	if len(out.NativeFeeds) > 0 {
+		return out, nil
+	}
+
+	// 2. Parallel well-known feed path probes (only for site root URLs so sub-pages like /papers aren't hijacked by root feed)
+	var wg sync.WaitGroup
+	if baseURL.Path == "" || baseURL.Path == "/" {
+		for _, suffix := range []string{"/feed", "/rss.xml", "/atom.xml", "/index.xml"} {
+			suf := suffix
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cand := fmt.Sprintf("%s://%s%s", baseURL.Scheme, baseURL.Host, suf)
+				pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+				defer cancel()
+				pResp, err := f.doGet(pCtx, cand, "", "", nil)
+				if err != nil {
+					return
 				}
-			}
+				defer pResp.Body.Close()
+				if pResp.StatusCode != http.StatusOK {
+					return
+				}
+				ct := strings.ToLower(pResp.Header.Get("Content-Type"))
+				buf, _ := io.ReadAll(io.LimitReader(pResp.Body, 1024))
+				if strings.Contains(ct, "rss") || strings.Contains(ct, "atom") || strings.Contains(ct, "feed+json") ||
+					bytes.Contains(buf, []byte("<rss")) || bytes.Contains(buf, []byte("<feed")) {
+					mu.Lock()
+					out.NativeFeeds = append(out.NativeFeeds, cand)
+					mu.Unlock()
+				}
+			}()
 		}
 	}
 
-	// 3. If no native feed was advertised via <link>, probe common blog/portal feed paths quickly.
-	if len(out.NativeFeeds) == 0 && (baseURL.Path == "" || baseURL.Path == "/") {
-		for _, suffix := range []string{"/feed", "/rss.xml", "/atom.xml", "/index.xml"} {
-			cand := fmt.Sprintf("%s://%s%s", baseURL.Scheme, baseURL.Host, suffix)
-			pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			pResp, err := f.doGet(pCtx, cand, "", "", nil)
-			cancel()
-			if err != nil {
-				continue
-			}
-			ct := strings.ToLower(pResp.Header.Get("Content-Type"))
-			buf, _ := io.ReadAll(io.LimitReader(pResp.Body, 1024))
-			_ = pResp.Body.Close()
-			if pResp.StatusCode == http.StatusOK && (strings.Contains(ct, "xml") || strings.Contains(ct, "rss") || strings.Contains(ct, "atom") || bytes.Contains(buf, []byte("<rss")) || bytes.Contains(buf, []byte("<feed"))) {
-				out.NativeFeeds = append(out.NativeFeeds, cand)
-				break
-			}
-		}
-	}
+	wg.Wait()
 	return out, nil
 }
 
