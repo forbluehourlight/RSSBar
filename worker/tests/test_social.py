@@ -195,7 +195,7 @@ def test_wechat_appmsgpublish_and_article_data_src_rewrite() -> None:
                                         "aid": "2650000001_1",
                                         "title": "深度长文：下一代个人信息流架构",
                                         "link": "https://mp.weixin.qq.com/s/test123",
-                                        "digest": "从 RSSHub 到自适应自愈引擎的演进",
+                                        "digest": "自适应自愈 RSS 核心引擎的架构演进",
                                         "cover": "https://mmbiz.qpic.cn/sz_mmbiz_jpg/cover1/0",
                                         "author_name": "架构前沿",
                                         "update_time": 1796889600,

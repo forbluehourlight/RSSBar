@@ -1,6 +1,6 @@
 # RSSBar · 下一代自适应混合 RSS 核心引擎
 
-> **超越 RSSHub 的自研 RSS 生成与聚合核心**：**Go 轻量控制面 + Python L1–L3 抓取与 AI 自愈 Worker**，面向任意 VPS（默认优先深度优化 **1C1G–1C2G `lite` 档位**）一键部署。
+> **独立自研的自适应 RSS 生成与聚合核心**：**Go 轻量控制面 + Python L1–L3 抓取与 AI 自愈 Worker**，面向任意 VPS（默认优先深度优化 **1C1G–1C2G `lite` 档位**）一键部署。
 
 [![Go](https://img.shields.io/badge/Core-Go%201.26%20(SQLite%20WAL)-00ADD8?logo=go)](core/)
 [![Python](https://img.shields.io/badge/Worker-Python%203.12%20FastAPI-3776AB?logo=python)](worker/)
@@ -8,16 +8,16 @@
 
 ---
 
-## 为什么做 RSSBar？（相比 RSSHub 的代差级升级）
+## 核心架构特性
 
-| 能力维度 | 传统 RSSHub 范式 | **RSSBar 自研核心** |
-| :--- | :--- | :--- |
-| **抓取策略** | 单一 HTTP / 重度 Chromium 路由 | **多通道非对称摄入**：L0 协议/News Sitemap 嗅探 + 内置 Newsletter SMTP 收信 + L1 TLS/HTTP2 指纹模拟（`curl_cffi`）+ 水合 JSON（`__NEXT_DATA__`/`ld+json`）+ 可选 L2 Lightpanda / L3 XHR 拦截 |
-| **站点维护成本** | 手写数千条 JS 路由，网站一改版就报错 | **AI 规则合成 + 确定性自适应提取 + 自动自愈**：一次合成声明式 YAML Recipe，日常 95%+ 零 Token 运行；CSS 哈希类名变更由**结构指纹**自动重定位；大改版触发云端 LLM 闭环校验自愈并支持一键回滚 |
-| **持久化与速度** | 无状态短缓存，阅读器请求触发实时抓易超时 | **读写分离 + SQLite WAL + FTS5 全文库**：阅读器 `<10ms` 吐出 RSS 2.0 / Atom 1.0 / JSON Feed 1.1 / OPML；后台自适应退避 + `304 Not Modified` + 按域名限速 |
-| **全文与防盗链** | 多数源只有摘要、外链图片常裂图 | 内置 **Trafilatura + Readability 级联全文补全** + **HMAC 签名防盗链图片反代与本地 LRU 缓存** |
-| **任意 VPS 友好** | 开浏览器动辄爆内存 OOM | **三档 Docker Compose Profiles**：默认 `lite` 档针对 **1C1G–1C2G VPS** 深度瘦身（总常驻内存约 **90–180 MB**），随时可扩展至 `standard`（2C4G）或 `stealth`（4C8G+） |
-| **强围墙与登录墙** | 机房 IP 秒封、Cookie 难管理 | **AES-256-GCM 凭据保险箱（BYOC）** + Tailscale 住宅出口路由 + **L5 Edge Companion 浏览器伴侣扩展** + Push Ingest API |
+| 能力维度 | 核心实现 |
+| :--- | :--- |
+| **多通道非对称摄入** | L0 协议/News Sitemap 嗅探 + 内置 Newsletter SMTP 收信 + L1 TLS/HTTP2 指纹模拟（`curl_cffi`）+ 水合 JSON（`__NEXT_DATA__`/`ld+json`）+ 可选 L2 Lightpanda / L3 XHR 拦截 |
+| **AI 规则合成与自动自愈** | 一次合成声明式 YAML Recipe，日常 95%+ 零 Token 确定性运行；CSS 哈希类名变更由**多维结构指纹**自动重定位；大幅改版触发云端 LLM 闭环校验自愈并支持版本一键回滚 |
+| **持久化与极速分发** | 读写分离 + **SQLite WAL + FTS5 全文库**：阅读器 `<10ms` 响应输出 RSS 2.0 / Atom 1.0 / JSON Feed 1.1 / OPML；后台自适应退避 + `304 Not Modified` + 按域名限速 |
+| **全文补全与防盗链代理** | 内置 **Trafilatura + Readability 级联全文补全** + **HMAC 签名防盗链图片反代与有界磁盘 LRU 缓存**，自动匹配主流平台 CDN Referer |
+| **任意 VPS 分级部署** | **多档 Docker Compose Profiles**：默认 `lite` 档针对 **1C1G–1C2G VPS** 深度瘦身（总常驻内存约 **90–180 MB**），随时可扩展至 `standard`（2C4G）或 `stealth`（4C8G+） |
+| **围墙平台与边缘协同** | **AES-256-GCM 凭据保险箱（BYOC）** + Tailscale 住宅出口路由 + **L5 Edge Companion 浏览器伴侣扩展** + HITL 过期告警 + Push Ingest API |
 
 详细架构设计与设计哲学请参阅：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
