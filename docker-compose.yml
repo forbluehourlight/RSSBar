@@ -29,7 +29,7 @@ services:
       RSSBAR_HOST: 0.0.0.0
       RSSBAR_PORT: 8080
       RSSBAR_DOMAIN: ${RSSBAR_DOMAIN:?RSSBAR_DOMAIN is required — run ./scripts/deploy-vps.sh to enter your domain}
-      RSSBAR_PUBLIC_URL: ${RSSBAR_PUBLIC_URL:-https://${RSSBAR_DOMAIN}}
+      RSSBAR_PUBLIC_URL: ${RSSBAR_PUBLIC_URL:-}
       RSSBAR_PANEL_HTTPS_ONLY: ${RSSBAR_PANEL_HTTPS_ONLY:-true}
       RSSBAR_TRUST_PROXY: ${RSSBAR_TRUST_PROXY:-true}
       RSSBAR_PROXY_SECRET: ${RSSBAR_PROXY_SECRET:?RSSBAR_PROXY_SECRET is required — run ./scripts/deploy-vps.sh}
@@ -40,7 +40,7 @@ services:
       RSSBAR_SECRET_KEY: ${RSSBAR_SECRET_KEY:-change-me-in-production}
       RSSBAR_SMTP_ENABLED: ${RSSBAR_SMTP_ENABLED:-true}
       RSSBAR_SMTP_ADDR: :2525
-      RSSBAR_SMTP_DOMAIN: ${RSSBAR_SMTP_DOMAIN:-in.${RSSBAR_DOMAIN}}
+      RSSBAR_SMTP_DOMAIN: ${RSSBAR_SMTP_DOMAIN:-}
       RSSBAR_SCHEDULER_ENABLED: ${RSSBAR_SCHEDULER_ENABLED:-true}
       RSSBAR_SCHEDULER_TICK_SECONDS: ${RSSBAR_SCHEDULER_TICK_SECONDS:-30}
       RSSBAR_MAX_CONCURRENT_FETCHES: ${RSSBAR_MAX_CONCURRENT_FETCHES:-4}
@@ -58,8 +58,9 @@ services:
       - ./plugins:/app/plugins:ro
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
-      interval: 30s
+      interval: 15s
       timeout: 5s
+      start_period: 5s
       retries: 3
 
   # Automatic HTTPS Reverse Proxy (always enabled on VPS — strictly HTTPS-only panel)

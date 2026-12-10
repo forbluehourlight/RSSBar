@@ -231,6 +231,7 @@ func (s *Server) withSecurityAndCORS(next http.Handler) http.Handler {
 
 		isPublicRead := strings.HasPrefix(r.URL.Path, "/feeds/") ||
 			strings.HasPrefix(r.URL.Path, "/vfeeds/") ||
+			strings.HasPrefix(r.URL.Path, "/media/") ||
 			r.URL.Path == "/opml.xml" ||
 			r.URL.Path == "/health"
 

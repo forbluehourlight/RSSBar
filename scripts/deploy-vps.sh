@@ -98,9 +98,12 @@ set_env_var() {
   local key="$1"
   local val="$2"
   if grep -qE "^${key}=" .env; then
-    awk -v k="$key" -v v="$val" 'BEGIN{OFS="="} $0 ~ "^"k"=" {print k, v; next} {print}' .env > .env.tmp && mv .env.tmp .env
+    K="$key" V="$val" awk 'BEGIN{OFS="="} $0 ~ "^"ENVIRON["K"]"=" {print ENVIRON["K"], ENVIRON["V"]; next} {print}' .env > .env.tmp
+    chmod 600 .env.tmp
+    mv .env.tmp .env
   else
     printf '%s=%s\n' "$key" "$val" >> .env
+    chmod 600 .env
   fi
 }
 
@@ -214,9 +217,10 @@ set_env_var "RSSBAR_DOMAIN" "$TARGET_DOMAIN"
 set_env_var "RSSBAR_PUBLIC_URL" "https://${TARGET_DOMAIN}"
 set_env_var "RSSBAR_PANEL_HTTPS_ONLY" "true"
 set_env_var "RSSBAR_TRUST_PROXY" "true"
-if [ -z "$CUR_SMTP_DOM" ] || [ "$CUR_SMTP_DOM" = "in.rss.example.com" ] || [ "$CUR_SMTP_DOM" = "in.rss.local" ]; then
+if [ -z "$CUR_SMTP_DOM" ] || [ "$CUR_SMTP_DOM" = "in.rss.example.com" ] || [ "$CUR_SMTP_DOM" = "in.rss.local" ] || { [ -n "$EXISTING_DOMAIN" ] && [ "$CUR_SMTP_DOM" = "in.${EXISTING_DOMAIN}" ]; }; then
   set_env_var "RSSBAR_SMTP_DOMAIN" "in.${TARGET_DOMAIN}"
 fi
+chmod 600 .env
 
 # --- 3. Install Docker if needed & launch stack WITH automatic Caddy HTTPS reverse proxy ---
 if ! command -v docker >/dev/null 2>&1; then

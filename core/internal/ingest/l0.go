@@ -489,13 +489,13 @@ func (f *L0Fetcher) ProbeWebsite(ctx context.Context, targetURL string) (*L0Prob
 	// so ProbeWebsite stays fast while still discovering News Sitemaps even if <link> feeds are broken.
 	var mu sync.Mutex
 	var robotsWG sync.WaitGroup
+	robotsURL := fmt.Sprintf("%s://%s/robots.txt", baseURL.Scheme, baseURL.Host)
 	robotsWG.Add(1)
-	go func() {
+	go func(rURL string) {
 		defer robotsWG.Done()
 		rCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		defer cancel()
-		robotsURL := fmt.Sprintf("%s://%s/robots.txt", baseURL.Scheme, baseURL.Host)
-		rResp, err := f.doGet(rCtx, robotsURL, "", "", nil)
+		rResp, err := f.doGet(rCtx, rURL, "", "", nil)
 		if err != nil {
 			return
 		}
@@ -517,7 +517,7 @@ func (f *L0Fetcher) ProbeWebsite(ctx context.Context, targetURL string) (*L0Prob
 				}
 			}
 		}
-	}()
+	}(robotsURL)
 
 	resp, err := f.doGet(ctx, targetURL, "", "", nil)
 	if err == nil {
