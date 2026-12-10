@@ -3,11 +3,13 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/forbluehourlight/RSSBar/core/internal/config"
 	"github.com/forbluehourlight/RSSBar/core/internal/crypto"
@@ -279,5 +281,128 @@ health:
 	storedCred, _ := store.GetCredentialByDomain(context.Background(), "broken.example.com")
 	if storedCred == nil || strings.Contains(storedCred.EncryptedBlob, "secret123") {
 		t.Fatalf("stored credential was not encrypted!")
+	}
+}
+
+func TestPanelHTTPSOnlyAndProxySecretEnforcement(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfg := config.Load()
+	cfg.Domain = "rss.secure-example.org"
+	cfg.PublicURL = "https://rss.secure-example.org"
+	cfg.PanelHTTPSOnly = true
+	cfg.TrustProxy = true
+	cfg.ProxySecret = "super-secret-caddy-bridge-key"
+	cfg.AdminToken = "admin-tok-https"
+	cfg.SecretKey = "vault-secret-https"
+	cfg.MediaCacheDir = tmpDir
+	cfg.SchedulerEnabled = false
+
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	vault := crypto.NewVault(cfg.SecretKey)
+	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
+	l0 := ingest.NewL0Fetcher()
+	smtpSrv := ingest.NewNewsletterServer(store, ":0", "in.rss.secure-example.org")
+	sched := scheduler.New(cfg, store, vault, l0, nil)
+	pm := plugin.NewManager(tmpDir)
+	mockUI := fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html><html><body>RSSBar Panel</body></html>")},
+	}
+
+	srv := NewServer(cfg, store, vault, mp, l0, smtpSrv, nil, sched, pm, mockUI)
+	handler := srv.Handler()
+
+	// 1. Plain HTTP access to Web UI panel MUST be rejected with 426 Upgrade Required.
+	reqPlainUI := httptest.NewRequest("GET", "http://rss.secure-example.org/", nil)
+	reqPlainUI.Host = "rss.secure-example.org"
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, reqPlainUI)
+	if rr.Code != http.StatusUpgradeRequired {
+		t.Fatalf("expected 426 for plain HTTP panel access, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "RSSBar Panel") {
+		t.Fatalf("panel HTML leaked over plain HTTP!")
+	}
+
+	// 2. Plain HTTP access to Admin API MUST be rejected with 426 Upgrade Required.
+	reqPlainAPI := httptest.NewRequest("GET", "http://rss.secure-example.org/api/v1/stats", nil)
+	reqPlainAPI.Host = "rss.secure-example.org"
+	reqPlainAPI.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, reqPlainAPI)
+	if rr.Code != http.StatusUpgradeRequired {
+		t.Fatalf("expected 426 for plain HTTP admin API, got %d", rr.Code)
+	}
+
+	// 3. Spoofed X-Forwarded-Proto: https WITHOUT valid ProxySecret MUST be rejected (426)!
+	reqSpoof := httptest.NewRequest("GET", "http://rss.secure-example.org/", nil)
+	reqSpoof.Host = "rss.secure-example.org"
+	reqSpoof.Header.Set("X-Forwarded-Proto", "https")
+	reqSpoof.Header.Set("X-RSSBar-Proxy-Secret", "wrong-secret")
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, reqSpoof)
+	if rr.Code != http.StatusUpgradeRequired {
+		t.Fatalf("expected 426 when X-RSSBar-Proxy-Secret is invalid, got %d", rr.Code)
+	}
+
+	// 4. Valid HTTPS + ProxySecret but wrong Host (e.g. raw VPS IP) MUST be forbidden (403)!
+	reqWrongHost := httptest.NewRequest("GET", "http://203.0.113.10/", nil)
+	reqWrongHost.Host = "203.0.113.10"
+	reqWrongHost.Header.Set("X-Forwarded-Proto", "https")
+	reqWrongHost.Header.Set("X-RSSBar-Proxy-Secret", cfg.ProxySecret)
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, reqWrongHost)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for raw IP / mismatched Host header, got %d", rr.Code)
+	}
+
+	// 5. Valid Caddy HTTPS proxy headers + matching domain MUST succeed with strict HSTS & CSP headers!
+	reqValidUI := httptest.NewRequest("GET", "http://rss.secure-example.org/", nil)
+	reqValidUI.Host = "rss.secure-example.org"
+	reqValidUI.Header.Set("X-Forwarded-Proto", "https")
+	reqValidUI.Header.Set("X-RSSBar-Proxy-Secret", cfg.ProxySecret)
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, reqValidUI)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "RSSBar Panel") {
+		t.Fatalf("expected 200 with panel HTML over verified HTTPS proxy, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Header().Get("Strict-Transport-Security"), "max-age=") {
+		t.Fatalf("missing Strict-Transport-Security header on HTTPS response")
+	}
+	if !strings.Contains(rr.Header().Get("Content-Security-Policy"), "script-src 'self'") {
+		t.Fatalf("missing Content-Security-Policy header on panel response")
+	}
+	if rr.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("expected X-Frame-Options: DENY, got %q", rr.Header().Get("X-Frame-Options"))
+	}
+
+	// 6. Direct TLS (r.TLS != nil) with valid domain + Admin API + strict CORS check
+	reqDirectTLS := httptest.NewRequest("GET", "https://rss.secure-example.org/api/v1/stats", nil)
+	reqDirectTLS.Host = "rss.secure-example.org"
+	reqDirectTLS.TLS = &tls.ConnectionState{}
+	reqDirectTLS.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	reqDirectTLS.Header.Set("Origin", "https://evil.attacker.example")
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, reqDirectTLS)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for direct TLS admin API, got %d", rr.Code)
+	}
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("untrusted Origin must NOT receive Access-Control-Allow-Origin in HTTPS-only mode, got %q", got)
+	}
+
+	// 7. Internal /health endpoint remains reachable for container healthchecks and advertises panel_https_only
+	reqHealth := httptest.NewRequest("GET", "http://127.0.0.1:8080/health", nil)
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, reqHealth)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on internal /health, got %d", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), `"panel_https_only":true`) {
+		t.Fatalf("expected panel_https_only:true in /health, got %s", rr.Body.String())
 	}
 }

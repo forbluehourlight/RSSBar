@@ -13,7 +13,8 @@
 | 能力维度 | 核心实现 |
 | :--- | :--- |
 | **多通道非对称摄入** | L0 协议/News Sitemap 嗅探 + 内置 Newsletter SMTP 收信 + L1 TLS/HTTP2 指纹模拟（`curl_cffi`）+ 水合 JSON（`__NEXT_DATA__`/`ld+json`）+ 可选 L2 Lightpanda / L3 XHR 拦截 |
-| **AI 规则合成与自动自愈** | 一次合成声明式 YAML Recipe，日常 95%+ 零 Token 确定性运行；CSS 哈希类名变更由**多维结构指纹**自动重定位；大幅改版触发云端 LLM 闭环校验自愈并支持版本一键回滚 |
+| **极致安全与强制 HTTPS 面板** | VPS 部署强制绑定专属域名并自动启动 **Caddy 自动 TLS（Let's Encrypt）反向代理**；8080 端口绝不暴露公网，管理面板与 API 通过 **HTTPS + 代理共享密钥 + HSTS + CSP** 双重校验，拒绝明文 HTTP 连接 |
+| **零 LLM 开箱即用 + 可选 AI 自愈** | **云端 LLM API 完全非必填**——默认采用零 LLM 确定性协议/水合 JSON/DOM 启发式建源，CSS 哈希类名变更由**多维结构指纹**自动重定位；选配云端 LLM 时可开启 AI 增强合成与深度改版闭环自愈并支持版本回滚 |
 | **持久化与极速分发** | 读写分离 + **SQLite WAL + FTS5 全文库**：阅读器 `<10ms` 响应输出 RSS 2.0 / Atom 1.0 / JSON Feed 1.1 / OPML；后台自适应退避 + `304 Not Modified` + 按域名限速 |
 | **全文补全与防盗链代理** | 内置 **Trafilatura + Readability 级联全文补全** + **HMAC 签名防盗链图片反代与有界磁盘 LRU 缓存**，自动匹配主流平台 CDN Referer |
 | **任意 VPS 分级部署** | **多档 Docker Compose Profiles**：默认 `lite` 档针对 **1C1G–1C2G VPS** 深度瘦身（总常驻内存约 **90–180 MB**），随时可扩展至 `standard`（2C4G）或 `stealth`（4C8G+） |
@@ -58,7 +59,9 @@ RSSBar/
 
 ## 快速部署到任意 VPS（1C1G–1C2G 推荐 `lite` 档）
 
-### 1. 一键脚本部署（推荐）
+### 1. 一键脚本部署（强制绑定域名 + 自动 HTTPS 反代）
+
+部署前请先将你的域名 DNS `A / AAAA` 记录解析至 VPS 公网 IP，并放行防火墙 `80` / `443` 端口：
 
 ```bash
 git clone https://github.com/forbluehourlight/RSSBar.git
@@ -66,35 +69,37 @@ cd RSSBar
 ./scripts/deploy-vps.sh lite
 ```
 
-脚本会自动生成高强度随机 `RSSBAR_ADMIN_TOKEN` 与 `RSSBAR_SECRET_KEY` 写入 `.env`，并构建启动 `core` + `worker (lite)` 容器。
+脚本执行时将自动完成以下安全加固与部署：
+1. **强制输入专属域名**：拒绝空值、裸 IP 或 `localhost`（非交互部署可通过 `./scripts/deploy-vps.sh --domain rss.yourdomain.com lite` 传入）。
+2. **自动生成全部高强度随机密钥**：`RSSBAR_ADMIN_TOKEN`、`RSSBAR_SECRET_KEY`、`RSSBAR_WORKER_TOKEN` 以及 Caddy ↔ Go Core 代理防伪密钥 `RSSBAR_PROXY_SECRET`。
+3. **自动启动 Caddy HTTPS 反向代理**：自动向 Let's Encrypt 申请/续期 TLS 1.2/1.3 证书并开启 HSTS；Go Core `8080` 端口仅限容器内网通信，**严禁明文 HTTP 或通过 VPS IP 直接连接管理面板**（明文 HTTP 访问面板与 API 将直接返回 `426 Upgrade Required`）。
 
-### 2. 配置云端 LLM API（开启 AI 一键建源与自动自愈）
+部署完成后，在浏览器通过 **`https://<你的域名>`** 打开面板（仅允许 HTTPS），在右上角 `API Token` 填入 `.env` 中的 `RSSBAR_ADMIN_TOKEN` 即可使用。
 
-编辑 `.env`，支持任意 **OpenAI 兼容接口**（不填 API Key 也可正常使用 L0 协议嗅探、Newsletter SMTP 与零 LLM 启发式建源）：
+### 2. 可选：配置云端 LLM API（非必填）
+
+**云端 LLM API 为完全可选项，不填写任何 LLM 参数即可正常使用全部核心功能**（L0 原生源/News Sitemap、Newsletter SMTP、L1 TLS 指纹模拟与水合 JSON、零 LLM 确定性启发式建源、多维结构指纹自定位、以及全部社交围墙适配器）。
+
+仅当你希望针对极少数复杂长尾页面启用 AI 增强合成或深度改版自愈时，才需编辑 `.env` 配置任意 **OpenAI 兼容接口**：
 
 ```env
-# DeepSeek（性价比首选）
+# DeepSeek（可选）
 LLM_BASE_URL=https://api.deepseek.com/v1
 LLM_API_KEY=sk-xxxxxxxx
 LLM_MODEL=deepseek-chat
 
-# 或 Google Gemini Flash（OpenAI 兼容端点）
+# 或 Google Gemini Flash（OpenAI 兼容端点，可选）
 # LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
 # LLM_API_KEY=AIzaSyxxxxxxxx
 # LLM_MODEL=gemini-2.5-flash
-
-# 公网访问域名（用于生成 RSS 链接与防盗链图片代理地址）
-RSSBAR_PUBLIC_URL=https://rss.yourdomain.com
 ```
 
-修改后重启生效：
+修改后重启 Worker 即可生效：
 ```bash
-docker compose up -d
+docker compose up -d worker
 ```
 
-打开浏览器访问 `http://<你的VPS-IP>:8080`，在右上角 `API Token` 填入 `.env` 中的 `RSSBAR_ADMIN_TOKEN` 即可开始使用！
-
-### 3. 按需升级至高配 VPS 档位
+### 3. 按需升级至高配 VPS 档位（均内置自动 HTTPS 反代）
 
 - **2C4G VPS（开启 L2 Lightpanda + L3a Patchright XHR 拦截）**：
   ```bash
@@ -104,8 +109,6 @@ docker compose up -d
   ```bash
   ./scripts/deploy-vps.sh stealth
   ```
-- **自动 HTTPS（Caddy + Let's Encrypt）**：
-  在 `.env` 设置 `RSSBAR_DOMAIN=rss.yourdomain.com`，执行 `docker compose --profile caddy up -d`。
 
 ---
 

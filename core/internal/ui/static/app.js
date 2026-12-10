@@ -93,11 +93,20 @@
     try {
       const h = await fetch("/health").then((r) => r.json());
       $("st-mem").textContent = `${(h.go_alloc_mb || 0).toFixed(1)} MB`;
+      const httpsPill = $("https-pill");
+      if (httpsPill) {
+        if (window.location.protocol === "https:" || h.panel_https_only) {
+          httpsPill.textContent = h.panel_https_only ? "HTTPS 仅加密面板" : "HTTPS 已加密";
+          httpsPill.className = "pill pill-ok";
+        } else {
+          httpsPill.className = "pill pill-muted hidden";
+        }
+      }
       const workerOk = h.worker && h.worker.status === "ok";
       const pill = $("health-pill");
       if (workerOk) {
         const levels = (h.worker.available_levels || []).join("/");
-        const llm = h.worker.llm_configured ? `AI:${h.worker.llm_model}` : "零LLM启发式";
+        const llm = h.worker.llm_configured ? `AI:${h.worker.llm_model}` : "零LLM确定性模式";
         pill.textContent = `Core OK · Worker(${h.worker.profile}) [${levels}] · ${llm}`;
         pill.className = "pill pill-ok";
       } else {

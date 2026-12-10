@@ -363,3 +363,32 @@ def test_gbk_charset_decoding_and_dirty_xml_recovery() -> None:
     assert len(items) == 1
     assert items[0].title == "AI & Chips 2026"
     assert items[0].image_url == "https://dirty.example/t.jpg"
+
+
+@pytest.mark.asyncio
+async def test_zero_llm_mode_works_without_any_llm_config() -> None:
+    """Cloud LLM config is strictly optional: blank URL/key/model must run cleanly in zero-LLM mode."""
+    settings = Settings(llm_base_url="", llm_api_key="", llm_model="", profile="lite")
+    assert settings.llm_configured is False
+
+    app = create_app(settings)
+    client = TestClient(app)
+    r = client.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["llm_configured"] is False
+    assert body["llm_model"] == ""
+
+    synth = RecipeSynthesizer(settings)
+    page = FetchedPage(
+        url="https://nextnews.example.com",
+        final_url="https://nextnews.example.com",
+        status_code=200,
+        html=SAMPLE_NEXT_HTML,
+    )
+    res = await synth.discover_and_verify(page)
+    assert res["ok"] is True
+    assert res["used_ai"] is False
+    assert len(res["items"]) == 2
+    assert any("Zero-LLM deterministic mode" in n for n in res["validation_notes"])

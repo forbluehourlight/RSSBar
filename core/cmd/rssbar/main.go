@@ -64,7 +64,11 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[core] RSSBar control plane listening on http://%s (public=%s, db=%s)", addr, cfg.PublicURL, cfg.DBPath)
+		log.Printf("[core] RSSBar control plane listening on http://%s (public=%s, domain=%s, panel_https_only=%v, proxy_secret=%v, db=%s)",
+			addr, cfg.PublicURL, cfg.Domain, cfg.PanelHTTPSOnly, cfg.ProxySecret != "", cfg.DBPath)
+		if cfg.PanelHTTPSOnly && cfg.AdminToken == "" {
+			log.Printf("[core][WARN] RSSBAR_PANEL_HTTPS_ONLY is enabled but RSSBAR_ADMIN_TOKEN is empty — set a strong token in .env!")
+		}
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[core] HTTP server error: %v", err)
 		}

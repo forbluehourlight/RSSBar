@@ -49,10 +49,25 @@ function saveConfig() {
   return { vpsUrl, token, sourceId };
 }
 
+function validateVpsUrl(vpsUrl) {
+  if (!vpsUrl) return "请先填写 VPS Core HTTPS 地址（例如 https://rss.yourdomain.com）";
+  try {
+    const u = new URL(vpsUrl);
+    const isLocal = u.hostname === "localhost" || u.hostname === "127.0.0.1";
+    if (u.protocol !== "https:" && !isLocal) {
+      return "安全拦截：为防止 Cookie 和 Token 明文泄漏，远程 VPS 仅允许使用 https:// 地址！";
+    }
+    return "";
+  } catch {
+    return "VPS Core URL 格式无效，请填写完整的 https:// 域名";
+  }
+}
+
 // Mode A: Platform-smart Cookie + Token sync to VPS AES-256-GCM Credential Vault
 $("btn-sync-cookie").addEventListener("click", async () => {
   const { vpsUrl, token } = saveConfig();
-  if (!vpsUrl) return ($("status").textContent = "请先填写 VPS Core URL");
+  const urlErr = validateVpsUrl(vpsUrl);
+  if (urlErr) return ($("status").textContent = urlErr);
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     const u = new URL(tab.url);
@@ -104,7 +119,9 @@ $("btn-sync-cookie").addEventListener("click", async () => {
 // Mode B: Platform-smart deep DOM extraction directly from real authenticated browser tab
 $("btn-push-page").addEventListener("click", async () => {
   const { vpsUrl, token, sourceId } = saveConfig();
-  if (!vpsUrl || !sourceId) return ($("status").textContent = "请填写 VPS URL 与 Push Source ID");
+  const urlErr = validateVpsUrl(vpsUrl);
+  if (urlErr) return ($("status").textContent = urlErr);
+  if (!sourceId) return ($("status").textContent = "请先在 Web 控制台创建 Push 源并填入 Source ID");
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     const plat = detectPlatform(tab.url);

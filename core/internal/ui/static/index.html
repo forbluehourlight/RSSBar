@@ -12,10 +12,11 @@
       <div class="logo-dot"></div>
       <div>
         <h1>RSSBar</h1>
-        <span class="subtitle">Next-Gen Adaptive RSS Core · Go Control Plane + Python AI Worker</span>
+        <span class="subtitle">Next-Gen Adaptive RSS Core · Go Control Plane + Python Adaptive Worker</span>
       </div>
     </div>
     <div class="top-actions">
+      <span id="https-pill" class="pill pill-muted hidden">HTTPS 保护</span>
       <span id="health-pill" class="pill pill-muted">检测引擎状态…</span>
       <a class="btn btn-ghost" href="/opml.xml" target="_blank">导出 OPML</a>
       <button class="btn btn-ghost" id="btn-auth">API Token</button>
@@ -44,20 +45,20 @@
     <section id="tab-discover" class="panel active">
       <div class="two-col">
         <div class="card">
-          <h2>任意网页一键转 RSS（L0 协议嗅探 → L1 TLS → AI 规则合成）</h2>
-          <p class="hint">输入任意新闻门户、科技资讯、博客或 SPA 网址，引擎将自动探测原生源/News Sitemap/水合 JSON，或调用云端 LLM 合成并校验声明式 Recipe。</p>
+          <h2>任意网页一键转 RSS（L0 协议嗅探 → L1 TLS/水合 JSON → 确定性/可选 AI 合成）</h2>
+          <p class="hint">输入任意新闻门户、科技资讯、博客或 SPA 网址，默认零 LLM 即可自动探测原生源、News Sitemap、水合 JSON 或文章卡片并生成 Recipe；若选配了云端 LLM API 则自动启用 AI 增强合成。</p>
           <div class="form-row">
             <label>目标网页 URL</label>
             <input id="disc-url" type="url" placeholder="https://techcrunch.com 或任意新闻列表页" />
           </div>
           <div class="form-row">
-            <label>可选 AI 提取提示（Hint）</label>
-            <input id="disc-hint" type="text" placeholder="例如：仅提取主页最新文章列表，忽略右侧广告栏" />
+            <label>提取提示（可选，仅选配云端 LLM 时生效，未配置可留空）</label>
+            <input id="disc-hint" type="text" placeholder="选填，例如：仅提取主页最新文章列表，忽略右侧广告栏" />
           </div>
           <div class="checkbox-row">
             <label><input id="disc-fulltext" type="checkbox" /> 开启全文补全 (Trafilatura)</label>
             <label><input id="disc-proxy" type="checkbox" checked /> 开启防盗链图片反代</label>
-            <label><input id="disc-force-ai" type="checkbox" /> 跳过 L0 强制 AI 合成</label>
+            <label><input id="disc-force-ai" type="checkbox" /> 跳过 L0 直接抓取页面合成</label>
           </div>
           <div class="btn-row">
             <button id="btn-discover" class="btn btn-primary">智能探测并预览</button>

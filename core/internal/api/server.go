@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -81,63 +82,179 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /opml.xml", s.handleOPML)
 	mux.Handle("/media/", s.mediaProxy)
 
-	// --- Push Ingest Endpoint (authenticated by per-source push_token OR admin token) ---
-	mux.HandleFunc("POST /api/v1/ingest/{id}", s.handlePushIngest)
+	// --- Push Ingest Endpoint (HTTPS-only when enabled; authenticated by per-source push_token OR admin token) ---
+	mux.HandleFunc("POST /api/v1/ingest/{id}", s.panelHTTPSFunc(s.handlePushIngest))
 
-	// --- Admin REST API (protected by Bearer token if RSSBAR_ADMIN_TOKEN is set) ---
-	mux.HandleFunc("GET /api/v1/stats", s.requireAdmin(s.handleStats))
-	mux.HandleFunc("GET /api/v1/presets", s.requireAdmin(s.handleListPresets))
-	mux.HandleFunc("GET /api/v1/search", s.requireAdmin(s.handleSearch))
-	mux.HandleFunc("GET /api/v1/logs", s.requireAdmin(s.handleLogs))
+	// --- Admin REST API (HTTPS-only when enabled + protected by Bearer token if RSSBAR_ADMIN_TOKEN is set) ---
+	mux.HandleFunc("GET /api/v1/stats", s.panelHTTPSFunc(s.requireAdmin(s.handleStats)))
+	mux.HandleFunc("GET /api/v1/presets", s.panelHTTPSFunc(s.requireAdmin(s.handleListPresets)))
+	mux.HandleFunc("GET /api/v1/search", s.panelHTTPSFunc(s.requireAdmin(s.handleSearch)))
+	mux.HandleFunc("GET /api/v1/logs", s.panelHTTPSFunc(s.requireAdmin(s.handleLogs)))
 
-	// One-click Discovery (URL -> L0 Probe -> Worker L1/L2 -> AI Recipe Synthesis)
-	mux.HandleFunc("POST /api/v1/discover", s.requireAdmin(s.handleDiscover))
+	// One-click Discovery (URL -> L0 Probe -> Worker L1/L2 -> Deterministic / Optional AI Recipe Synthesis)
+	mux.HandleFunc("POST /api/v1/discover", s.panelHTTPSFunc(s.requireAdmin(s.handleDiscover)))
 
 	// Sources CRUD & Operations
-	mux.HandleFunc("GET /api/v1/sources", s.requireAdmin(s.handleListSources))
-	mux.HandleFunc("POST /api/v1/sources", s.requireAdmin(s.handleCreateSource))
-	mux.HandleFunc("POST /api/v1/sources/newsletter", s.requireAdmin(s.handleCreateNewsletter))
-	mux.HandleFunc("POST /api/v1/sources/push", s.requireAdmin(s.handleCreatePushSource))
-	mux.HandleFunc("GET /api/v1/sources/{id}", s.requireAdmin(s.handleGetSource))
-	mux.HandleFunc("PUT /api/v1/sources/{id}", s.requireAdmin(s.handleUpdateSource))
-	mux.HandleFunc("DELETE /api/v1/sources/{id}", s.requireAdmin(s.handleDeleteSource))
-	mux.HandleFunc("GET /api/v1/sources/{id}/items", s.requireAdmin(s.handleSourceItems))
-	mux.HandleFunc("POST /api/v1/sources/{id}/fetch", s.requireAdmin(s.handleTriggerFetch))
-	mux.HandleFunc("POST /api/v1/sources/{id}/heal", s.requireAdmin(s.handleTriggerHeal))
-	mux.HandleFunc("GET /api/v1/sources/{id}/recipes", s.requireAdmin(s.handleListRecipeVersions))
-	mux.HandleFunc("PUT /api/v1/sources/{id}/recipe", s.requireAdmin(s.handleUpdateRecipe))
-	mux.HandleFunc("POST /api/v1/sources/{id}/recipes/{version}/rollback", s.requireAdmin(s.handleRollbackRecipe))
-	mux.HandleFunc("POST /api/v1/sources/{id}/test-email", s.requireAdmin(s.handleTestNewsletterEmail))
+	mux.HandleFunc("GET /api/v1/sources", s.panelHTTPSFunc(s.requireAdmin(s.handleListSources)))
+	mux.HandleFunc("POST /api/v1/sources", s.panelHTTPSFunc(s.requireAdmin(s.handleCreateSource)))
+	mux.HandleFunc("POST /api/v1/sources/newsletter", s.panelHTTPSFunc(s.requireAdmin(s.handleCreateNewsletter)))
+	mux.HandleFunc("POST /api/v1/sources/push", s.panelHTTPSFunc(s.requireAdmin(s.handleCreatePushSource)))
+	mux.HandleFunc("GET /api/v1/sources/{id}", s.panelHTTPSFunc(s.requireAdmin(s.handleGetSource)))
+	mux.HandleFunc("PUT /api/v1/sources/{id}", s.panelHTTPSFunc(s.requireAdmin(s.handleUpdateSource)))
+	mux.HandleFunc("DELETE /api/v1/sources/{id}", s.panelHTTPSFunc(s.requireAdmin(s.handleDeleteSource)))
+	mux.HandleFunc("GET /api/v1/sources/{id}/items", s.panelHTTPSFunc(s.requireAdmin(s.handleSourceItems)))
+	mux.HandleFunc("POST /api/v1/sources/{id}/fetch", s.panelHTTPSFunc(s.requireAdmin(s.handleTriggerFetch)))
+	mux.HandleFunc("POST /api/v1/sources/{id}/heal", s.panelHTTPSFunc(s.requireAdmin(s.handleTriggerHeal)))
+	mux.HandleFunc("GET /api/v1/sources/{id}/recipes", s.panelHTTPSFunc(s.requireAdmin(s.handleListRecipeVersions)))
+	mux.HandleFunc("PUT /api/v1/sources/{id}/recipe", s.panelHTTPSFunc(s.requireAdmin(s.handleUpdateRecipe)))
+	mux.HandleFunc("POST /api/v1/sources/{id}/recipes/{version}/rollback", s.panelHTTPSFunc(s.requireAdmin(s.handleRollbackRecipe)))
+	mux.HandleFunc("POST /api/v1/sources/{id}/test-email", s.panelHTTPSFunc(s.requireAdmin(s.handleTestNewsletterEmail)))
 
 	// Virtual Feeds CRUD
-	mux.HandleFunc("GET /api/v1/vfeeds", s.requireAdmin(s.handleListVirtualFeeds))
-	mux.HandleFunc("POST /api/v1/vfeeds", s.requireAdmin(s.handleCreateVirtualFeed))
-	mux.HandleFunc("DELETE /api/v1/vfeeds/{id}", s.requireAdmin(s.handleDeleteVirtualFeed))
+	mux.HandleFunc("GET /api/v1/vfeeds", s.panelHTTPSFunc(s.requireAdmin(s.handleListVirtualFeeds)))
+	mux.HandleFunc("POST /api/v1/vfeeds", s.panelHTTPSFunc(s.requireAdmin(s.handleCreateVirtualFeed)))
+	mux.HandleFunc("DELETE /api/v1/vfeeds/{id}", s.panelHTTPSFunc(s.requireAdmin(s.handleDeleteVirtualFeed)))
 
 	// Encrypted BYOC Credential Vault
-	mux.HandleFunc("GET /api/v1/credentials", s.requireAdmin(s.handleListCredentials))
-	mux.HandleFunc("POST /api/v1/credentials", s.requireAdmin(s.handleUpsertCredential))
-	mux.HandleFunc("DELETE /api/v1/credentials/{id}", s.requireAdmin(s.handleDeleteCredential))
+	mux.HandleFunc("GET /api/v1/credentials", s.panelHTTPSFunc(s.requireAdmin(s.handleListCredentials)))
+	mux.HandleFunc("POST /api/v1/credentials", s.panelHTTPSFunc(s.requireAdmin(s.handleUpsertCredential)))
+	mux.HandleFunc("DELETE /api/v1/credentials/{id}", s.panelHTTPSFunc(s.requireAdmin(s.handleDeleteCredential)))
 
 	// Walled-Garden & Federated Social Platform Endpoints (X / Xiaohongshu / Zhihu / WeChat MP / Bluesky)
-	mux.HandleFunc("GET /api/v1/social/status", s.requireAdmin(s.handleSocialStatus))
-	mux.HandleFunc("POST /api/v1/social/wechat/search", s.requireAdmin(s.handleWeChatSearch))
+	mux.HandleFunc("GET /api/v1/social/status", s.panelHTTPSFunc(s.requireAdmin(s.handleSocialStatus)))
+	mux.HandleFunc("POST /api/v1/social/wechat/search", s.panelHTTPSFunc(s.requireAdmin(s.handleWeChatSearch)))
 
-	// Embedded Web Dashboard UI
+	// Embedded Web Dashboard UI (HTTPS-only + strict CSP when PanelHTTPSOnly is enabled)
 	if s.uiFS != nil {
 		fileServer := http.FileServer(http.FS(s.uiFS))
-		mux.Handle("/", fileServer)
+		mux.Handle("/", s.requirePanelHTTPS(withPanelCSP(fileServer)))
 	}
 
-	return withCORS(mux)
+	return s.withSecurityAndCORS(mux)
 }
 
-func withCORS(next http.Handler) http.Handler {
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	isFwdHTTPS := strings.EqualFold(proto, "https")
+	if s.cfg.ProxySecret != "" {
+		got := r.Header.Get("X-RSSBar-Proxy-Secret")
+		return isFwdHTTPS && subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.ProxySecret)) == 1
+	}
+	return s.cfg.TrustProxy && isFwdHTTPS
+}
+
+func (s *Server) isAllowedPanelHost(r *http.Request) bool {
+	if s.cfg.Domain == "" {
+		return true
+	}
+	host := strings.TrimSpace(r.Host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.EqualFold(strings.Trim(host, "."), s.cfg.Domain)
+}
+
+func (s *Server) httpsTargetURL() string {
+	if strings.HasPrefix(strings.ToLower(s.cfg.PublicURL), "https://") {
+		return s.cfg.PublicURL
+	}
+	if s.cfg.Domain != "" {
+		return "https://" + s.cfg.Domain
+	}
+	return s.cfg.PublicURL
+}
+
+func (s *Server) requirePanelHTTPS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		if !s.cfg.PanelHTTPSOnly {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !s.isHTTPSRequest(r) {
+			w.Header().Set("Upgrade", "TLS/1.2, HTTP/1.1")
+			w.Header().Set("Connection", "Upgrade")
+			w.Header().Set("Cache-Control", "no-store")
+			target := s.httpsTargetURL()
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeJSON(w, http.StatusUpgradeRequired, map[string]string{
+					"error":     "HTTPS is required to connect to the RSSBar panel and API",
+					"https_url": target,
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusUpgradeRequired)
+			_, _ = fmt.Fprintf(w, "426 Upgrade Required: RSSBar panel only accepts HTTPS connections.\nPlease connect via: %s\n", target)
+			return
+		}
+		if !s.isAllowedPanelHost(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "forbidden host: access RSSBar panel only via configured HTTPS domain",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) panelHTTPSFunc(next http.HandlerFunc) http.HandlerFunc {
+	h := s.requirePanelHTTPS(next)
+	return h.ServeHTTP
+}
+
+func withPanelCSP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(
+			"Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+		)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) withSecurityAndCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "geolocation=(), microphone=(), camera=(), payment=()")
+		if s.isHTTPSRequest(r) {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
+		}
+
+		isPublicRead := strings.HasPrefix(r.URL.Path, "/feeds/") ||
+			strings.HasPrefix(r.URL.Path, "/vfeeds/") ||
+			r.URL.Path == "/opml.xml" ||
+			r.URL.Path == "/health"
+
+		if isPublicRead || !s.cfg.PanelHTTPSOnly || s.cfg.Domain == "" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			allowedSelf := "https://" + s.cfg.Domain
+			if strings.EqualFold(origin, allowedSelf) ||
+				strings.HasPrefix(origin, "chrome-extension://") ||
+				strings.HasPrefix(origin, "moz-extension://") ||
+				strings.HasPrefix(origin, "safari-web-extension://") {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+			}
+		}
+
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
+			if s.cfg.PanelHTTPSOnly && !isPublicRead && !s.isHTTPSRequest(r) {
+				w.Header().Set("Upgrade", "TLS/1.2, HTTP/1.1")
+				w.WriteHeader(http.StatusUpgradeRequired)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -178,14 +295,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	runtime.ReadMemStats(&m)
 
 	resp := map[string]any{
-		"status":         "ok",
-		"service":        "rssbar-core",
-		"uptime_seconds": int64(time.Since(s.startedAt).Seconds()),
-		"go_alloc_mb":    float64(m.Alloc) / (1024 * 1024),
-		"smtp_enabled":   s.cfg.SMTPEnabled,
-		"smtp_domain":    s.cfg.SMTPDomain,
-		"auth_required":  s.cfg.AdminToken != "",
-		"plugins":        s.plugins.List(),
+		"status":           "ok",
+		"service":          "rssbar-core",
+		"uptime_seconds":   int64(time.Since(s.startedAt).Seconds()),
+		"go_alloc_mb":      float64(m.Alloc) / (1024 * 1024),
+		"domain":           s.cfg.Domain,
+		"public_url":       s.cfg.PublicURL,
+		"panel_https_only": s.cfg.PanelHTTPSOnly,
+		"smtp_enabled":     s.cfg.SMTPEnabled,
+		"smtp_domain":      s.cfg.SMTPDomain,
+		"auth_required":    s.cfg.AdminToken != "",
+		"plugins":          s.plugins.List(),
 	}
 	if s.worker != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)

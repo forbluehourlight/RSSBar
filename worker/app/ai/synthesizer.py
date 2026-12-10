@@ -94,7 +94,7 @@ class RecipeSynthesizer:
                 return llm_result
             notes.append("Cloud LLM closed-loop did not produce a valid recipe; trying deterministic heuristic fallback")
         else:
-            notes.append("LLM_API_KEY not configured; running deterministic zero-LLM heuristic synthesizer")
+            notes.append("Zero-LLM deterministic mode active (optional Cloud LLM not configured); running heuristic synthesizer")
 
         # Path B: Deterministic zero-LLM heuristic synthesizer + sandbox verification.
         heur = synthesize_heuristic_recipe(page, full_text=full_text, proxy_media=proxy_media)

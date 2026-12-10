@@ -18,10 +18,10 @@ class Settings:
     worker_token: str = os.getenv("RSSBAR_WORKER_TOKEN", "").strip()
     profile: str = os.getenv("RSSBAR_PROFILE", "lite").strip().lower()
 
-    # OpenAI-compatible Cloud LLM API (DeepSeek / Gemini Flash / OpenAI / OpenRouter)
-    llm_base_url: str = os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
+    # Optional OpenAI-compatible Cloud LLM API (NOT required; leave empty for zero-LLM deterministic mode)
+    llm_base_url: str = os.getenv("LLM_BASE_URL", "").strip().rstrip("/")
     llm_api_key: str = os.getenv("LLM_API_KEY", "").strip()
-    llm_model: str = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+    llm_model: str = os.getenv("LLM_MODEL", "").strip()
     llm_timeout: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "40"))
     llm_max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "2048"))
 
@@ -57,9 +57,9 @@ def load_settings() -> Settings:
         port=int(os.getenv("WORKER_PORT", "8001")),
         worker_token=os.getenv("RSSBAR_WORKER_TOKEN", "").strip(),
         profile=os.getenv("RSSBAR_PROFILE", "lite").strip().lower(),
-        llm_base_url=os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1").rstrip("/"),
+        llm_base_url=os.getenv("LLM_BASE_URL", "").strip().rstrip("/"),
         llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
-        llm_model=os.getenv("LLM_MODEL", "deepseek-chat").strip(),
+        llm_model=os.getenv("LLM_MODEL", "").strip(),
         llm_timeout=float(os.getenv("LLM_TIMEOUT_SECONDS", "40")),
         llm_max_tokens=int(os.getenv("LLM_MAX_TOKENS", "2048")),
         lightpanda_cdp_url=os.getenv("LIGHTPANDA_CDP_URL", "").strip(),

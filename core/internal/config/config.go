@@ -12,7 +12,11 @@ import (
 type Config struct {
 	Host            string
 	Port            int
+	Domain          string
 	PublicURL       string
+	PanelHTTPSOnly  bool
+	TrustProxy      bool
+	ProxySecret     string
 	DBPath          string
 	MediaCacheDir   string
 	MediaCacheMaxMB int64
@@ -44,11 +48,22 @@ type Config struct {
 
 // Load reads configuration from environment variables with safe lite-VPS defaults.
 func Load() Config {
-	publicURL := strings.TrimRight(envStr("RSSBAR_PUBLIC_URL", "http://localhost:8080"), "/")
+	domain := normalizeDomain(envStr("RSSBAR_DOMAIN", ""))
+	defaultPublic := "http://localhost:8080"
+	defaultSMTPDomain := "in.rss.local"
+	if domain != "" {
+		defaultPublic = "https://" + domain
+		defaultSMTPDomain = "in." + domain
+	}
+	publicURL := strings.TrimRight(envStr("RSSBAR_PUBLIC_URL", defaultPublic), "/")
 	return Config{
 		Host:            envStr("RSSBAR_HOST", "0.0.0.0"),
 		Port:            envInt("RSSBAR_PORT", 8080),
+		Domain:          domain,
 		PublicURL:       publicURL,
+		PanelHTTPSOnly:  envBool("RSSBAR_PANEL_HTTPS_ONLY", false),
+		TrustProxy:      envBool("RSSBAR_TRUST_PROXY", true),
+		ProxySecret:     envStr("RSSBAR_PROXY_SECRET", ""),
 		DBPath:          envStr("RSSBAR_DB_PATH", "./data/rssbar.db"),
 		MediaCacheDir:   envStr("RSSBAR_MEDIA_CACHE_DIR", "./data/media_cache"),
 		MediaCacheMaxMB: int64(envInt("RSSBAR_MEDIA_CACHE_MAX_MB", 256)),
@@ -58,7 +73,7 @@ func Load() Config {
 
 		SMTPEnabled: envBool("RSSBAR_SMTP_ENABLED", true),
 		SMTPAddr:    envStr("RSSBAR_SMTP_ADDR", ":2525"),
-		SMTPDomain:  envStr("RSSBAR_SMTP_DOMAIN", "in.rss.local"),
+		SMTPDomain:  envStr("RSSBAR_SMTP_DOMAIN", defaultSMTPDomain),
 
 		SchedulerEnabled:    envBool("RSSBAR_SCHEDULER_ENABLED", true),
 		SchedulerTick:       time.Duration(envInt("RSSBAR_SCHEDULER_TICK_SECONDS", 30)) * time.Second,
@@ -77,6 +92,19 @@ func Load() Config {
 		PluginsDir:      envStr("RSSBAR_PLUGINS_DIR", "./plugins"),
 		AlertWebhookURL: envStr("RSSBAR_ALERT_WEBHOOK_URL", ""),
 	}
+}
+
+func normalizeDomain(raw string) string {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	d = strings.TrimPrefix(d, "https://")
+	d = strings.TrimPrefix(d, "http://")
+	if idx := strings.IndexByte(d, '/'); idx >= 0 {
+		d = d[:idx]
+	}
+	if idx := strings.IndexByte(d, ':'); idx >= 0 {
+		d = d[:idx]
+	}
+	return strings.Trim(d, ".")
 }
 
 func envStr(key, fallback string) string {

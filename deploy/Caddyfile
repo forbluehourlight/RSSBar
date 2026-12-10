@@ -1,4 +1,48 @@
-{$RSSBAR_DOMAIN:localhost} {
-    encode zstd gzip
-    reverse_proxy core:8080
+{
+	# Strict HTTPS-only edge proxy supporting HTTP/1.1, HTTP/2, and HTTP/3
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+# Plain HTTP (port 80):
+# - Caddy automatically handles Let's Encrypt / ZeroSSL ACME HTTP-01 challenges on /.well-known/acme-challenge/*.
+# - Public read-only RSS feeds redirect cleanly (308) to HTTPS.
+# - Panel UI, Admin API, and all other routes are strictly REJECTED over plain HTTP (426 Upgrade Required).
+http://{$RSSBAR_DOMAIN} {
+	@public_feeds path /feeds/* /vfeeds/* /opml.xml /media/*
+	handle @public_feeds {
+		redir https://{$RSSBAR_DOMAIN}{uri} 308
+	}
+
+	@not_acme not path /.well-known/acme-challenge/*
+	handle @not_acme {
+		header Upgrade "TLS/1.2, HTTP/1.1"
+		header Connection "Upgrade"
+		header Cache-Control "no-store"
+		respond "HTTPS is required to connect to the RSSBar panel. Please use https://{$RSSBAR_DOMAIN}" 426
+	}
+}
+
+# Primary HTTPS Reverse Proxy (Automatic TLS 1.2 / 1.3 via Let's Encrypt / ZeroSSL)
+https://{$RSSBAR_DOMAIN} {
+	encode zstd gzip
+
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()"
+		-Server
+	}
+
+	reverse_proxy core:8080 {
+		header_up X-Forwarded-Proto "https"
+		header_up X-RSSBar-Proxy-Secret "{$RSSBAR_PROXY_SECRET}"
+	}
 }
