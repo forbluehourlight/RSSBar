@@ -1,0 +1,19 @@
+id: ithome-latest
+name: IT之家 · 中文科技与数码资讯
+description: IT之家实时中文科技、数码与 AI 快讯（L0 协议直连 + 防盗链图片反代）
+version: 1
+match:
+  url: https://www.ithome.com/rss/
+fetch:
+  min_level: L0
+  max_level: L1
+  poll_interval: adaptive
+extract:
+  strategy: native_feed
+enrich:
+  full_text: false
+  proxy_media: true
+  max_items: 30
+health:
+  min_items: 3
+  auto_heal: true

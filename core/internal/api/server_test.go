@@ -79,6 +79,7 @@ func TestFullCoreAPIPipelineFeedsAndAutoHeal(t *testing.T) {
 
 	vault := crypto.NewVault(cfg.SecretKey)
 	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 16)
+	mp.SetAllowPrivateNet(true) // test uses local httptest.Server
 	l0 := ingest.NewL0Fetcher()
 	smtpSrv := ingest.NewNewsletterServer(store, ":0", cfg.SMTPDomain)
 	wc := workerclient.New(mockWorker.URL, "", 0)
@@ -162,10 +163,21 @@ health:
 		t.Fatalf("expected ai_heal in recipe version history: %s", versRR.Body.String())
 	}
 
-	// Verify RSS 2.0, Atom 1.0, JSON Feed 1.1, and OPML 2.0 delivery (public, no token required!)
+	// Verify RSS 2.0, ETag 304, Atom 1.0, JSON Feed 1.1, and OPML 2.0 delivery (public, no token required!)
 	rssRR := doReq("GET", "/feeds/"+created.Source.Slug+".xml", nil, "")
 	if rssRR.Code != http.StatusOK || !strings.Contains(rssRR.Body.String(), "Healed AI Article About Gemini") {
 		t.Fatalf("RSS 2.0 render failed (%d): %s", rssRR.Code, rssRR.Body.String())
+	}
+	feedETag := rssRR.Header().Get("ETag")
+	if feedETag == "" {
+		t.Fatalf("expected ETag header on outbound RSS feed")
+	}
+	req304 := httptest.NewRequest(http.MethodGet, "/feeds/"+created.Source.Slug+".xml", nil)
+	req304.Header.Set("If-None-Match", feedETag)
+	rr304 := httptest.NewRecorder()
+	handler.ServeHTTP(rr304, req304)
+	if rr304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified for matching feed ETag, got %d", rr304.Code)
 	}
 	// Verify anti-hotlink media proxy URL rewriting inside RSS output
 	if !strings.Contains(rssRR.Body.String(), "http://rssbar.local/media/") {
@@ -232,10 +244,20 @@ health:
 		t.Fatalf("virtual feed filter mismatch: %s", vfXML.Body.String())
 	}
 
-	// FTS5 Full-Text Search
+	// Duplicate Virtual Feed name must auto-suffix slug cleanly instead of 500 error
+	vfDup := doReq("POST", "/api/v1/vfeeds", map[string]any{"name": "AI Curated"}, cfg.AdminToken)
+	if vfDup.Code != http.StatusCreated {
+		t.Fatalf("expected duplicate virtual feed name to succeed with unique slug, got %d: %s", vfDup.Code, vfDup.Body.String())
+	}
+
+	// FTS5 Full-Text Search (normal + tricky punctuation/operators that previously broke raw MATCH)
 	searchRR := doReq("GET", "/api/v1/search?q=DeepSeek", nil, cfg.AdminToken)
 	if searchRR.Code != http.StatusOK || !strings.Contains(searchRR.Body.String(), "DeepSeek R2") {
 		t.Fatalf("FTS5 search failed (%d): %s", searchRR.Code, searchRR.Body.String())
+	}
+	trickySearch := doReq("GET", "/api/v1/search?q=C%2B%2B+AI-2026%3Atest%22", nil, cfg.AdminToken)
+	if trickySearch.Code != http.StatusOK {
+		t.Fatalf("FTS5 special-char search must not error, got %d: %s", trickySearch.Code, trickySearch.Body.String())
 	}
 
 	// Encrypted Credential Vault round-trip

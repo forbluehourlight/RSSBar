@@ -10,6 +10,16 @@ if ! command -v docker >/dev/null 2>&1; then
   curl -fsSL https://get.docker.com | sh
 fi
 
+set_env_var() {
+  local key="$1"
+  local val="$2"
+  if grep -q "^${key}=" .env; then
+    sed -i.bak "s|^${key}=.*|${key}=${val}|g" .env && rm -f .env.bak
+  else
+    echo "${key}=${val}" >> .env
+  fi
+}
+
 if [ ! -f .env ]; then
   echo "[*] Creating .env from .env.example with freshly generated secrets..."
   cp .env.example .env
@@ -17,10 +27,9 @@ if [ ! -f .env ]; then
   SECRET_KEY=$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | xxd -p)
   WORKER_TOK=$(openssl rand -hex 20 2>/dev/null || head -c 20 /dev/urandom | xxd -p)
 
-  sed -i.bak "s|change-me-to-a-strong-random-token|${ADMIN_TOK}|g" .env
-  sed -i.bak "s|change-me-to-a-32-char-random-secret-key|${SECRET_KEY}|g" .env
-  sed -i.bak "s|internal-worker-shared-secret|${WORKER_TOK}|g" .env
-  rm -f .env.bak
+  set_env_var "RSSBAR_ADMIN_TOKEN" "${ADMIN_TOK}"
+  set_env_var "RSSBAR_SECRET_KEY" "${SECRET_KEY}"
+  set_env_var "RSSBAR_WORKER_TOKEN" "${WORKER_TOK}"
 
   echo ""
   echo "[+] Generated RSSBAR_ADMIN_TOKEN: ${ADMIN_TOK}"
@@ -36,15 +45,20 @@ mkdir -p data plugins
 case "${PROFILE}" in
   lite)
     echo "[*] Starting RSSBar in LITE mode (optimized for 1C1G–1C2G VPS)..."
+    set_env_var "RSSBAR_WORKER_URL" "http://worker:8001"
     docker compose up -d --build core worker
     ;;
   standard)
     echo "[*] Starting RSSBar in STANDARD mode (2C4G VPS: +Lightpanda L2 + Patchright L3a)..."
-    RSSBAR_WORKER_URL=http://worker-browser:8001 docker compose --profile standard up -d --build core lightpanda worker-browser
+    set_env_var "RSSBAR_WORKER_URL" "http://worker-browser:8001"
+    set_env_var "BROWSER_ENGINE" "patchright"
+    docker compose --profile standard up -d --build core lightpanda worker-browser
     ;;
   stealth)
     echo "[*] Starting RSSBar in STEALTH mode (4C8G+ VPS: +Camoufox L3b)..."
-    BROWSER_ENGINE=camoufox RSSBAR_WORKER_URL=http://worker-browser:8001 docker compose --profile stealth up -d --build core lightpanda worker-browser
+    set_env_var "RSSBAR_WORKER_URL" "http://worker-browser:8001"
+    set_env_var "BROWSER_ENGINE" "camoufox"
+    docker compose --profile stealth up -d --build core lightpanda worker-browser
     ;;
   *)
     echo "Usage: $0 [lite|standard|stealth]"

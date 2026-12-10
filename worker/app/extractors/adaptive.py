@@ -3,9 +3,10 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import urljoin
+import xml.etree.ElementTree as ET
 
 import yaml
 from bs4 import BeautifulSoup, Tag
@@ -199,6 +200,14 @@ def execute_recipe(page: FetchedPage, recipe_dict: dict[str, Any]) -> tuple[list
     strategy = extract.get("strategy", "adaptive_dom")
     max_items = int(enrich.get("max_items") or 30)
     base_url = page.final_url or page.url
+
+    if strategy == "native_feed":
+        items = _extract_native_feed_xml(page, base_url, max_items)
+        return items, False, recipe_dict
+
+    if strategy == "sitemap":
+        items = _extract_sitemap_xml(page, max_items)
+        return items, False, recipe_dict
 
     if strategy in ("hydration_json", "xhr_intercept", "json_api"):
         items = _extract_json_strategy(page, extract, base_url, max_items)
@@ -446,15 +455,223 @@ def _apply_transforms(raw: str, rule: dict[str, Any]) -> str:
     return val
 
 
+def _local_tag(tag: str) -> str:
+    if "}" in tag:
+        return tag.rsplit("}", 1)[-1].lower()
+    return tag.lower()
+
+
+def _child_text(el: ET.Element, *names: str) -> str:
+    wanted = {n.lower() for n in names}
+    for ch in el:
+        if _local_tag(ch.tag) in wanted:
+            txt = "".join(ch.itertext()).strip()
+            if txt:
+                return txt
+    return ""
+
+
+def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -> list[WorkerItem]:
+    """Parses RSS 2.0, Atom 1.0, or JSON Feed 1.1 in Python when L0 escalated to L1 curl_cffi."""
+    # JSON Feed 1.1
+    if isinstance(page.json_data, dict) and isinstance(page.json_data.get("items"), list):
+        out: list[WorkerItem] = []
+        for raw in page.json_data["items"][:max_items]:
+            if not isinstance(raw, dict):
+                continue
+            title = str(raw.get("title") or "").strip()
+            link = urljoin(base_url, str(raw.get("url") or raw.get("external_url") or ""))
+            if not title and not link:
+                continue
+            html_body = str(raw.get("content_html") or raw.get("summary") or "")
+            txt_body = str(raw.get("content_text") or _strip_text(html_body))
+            out.append(
+                WorkerItem(
+                    guid=str(raw.get("id") or link or title),
+                    canonical_url=link,
+                    title=title or link,
+                    summary=str(raw.get("summary") or txt_body[:240]),
+                    content_html=html_body,
+                    content_text=txt_body,
+                    image_url=str(raw.get("image") or ""),
+                    published_at=_normalize_date(str(raw.get("date_published") or raw.get("date_modified") or "")),
+                )
+            )
+        return out
+
+    raw_xml = (page.html or "").strip()
+    if not raw_xml.startswith("<"):
+        return []
+    try:
+        root = ET.fromstring(raw_xml)
+    except Exception:
+        return []
+
+    out = []
+    root_name = _local_tag(root.tag)
+    if root_name == "rss" or root_name == "rdf":
+        for item_el in root.iter():
+            if _local_tag(item_el.tag) != "item":
+                continue
+            title = _child_text(item_el, "title")
+            link = urljoin(base_url, _child_text(item_el, "link"))
+            if not title and not link:
+                continue
+            guid = _child_text(item_el, "guid") or link or title
+            desc = _child_text(item_el, "description")
+            encoded = _child_text(item_el, "encoded")
+            body_html = encoded or desc
+            author = _child_text(item_el, "creator", "author")
+            pub = _normalize_date(_child_text(item_el, "pubDate", "date"))
+            out.append(
+                WorkerItem(
+                    guid=guid,
+                    canonical_url=link,
+                    title=title or link,
+                    author=author,
+                    summary=desc,
+                    content_html=body_html,
+                    content_text=_strip_text(body_html),
+                    published_at=pub,
+                )
+            )
+            if len(out) >= max_items:
+                break
+    elif root_name == "feed":
+        for entry_el in root:
+            if _local_tag(entry_el.tag) != "entry":
+                continue
+            title = _child_text(entry_el, "title")
+            link = ""
+            for ch in entry_el:
+                if _local_tag(ch.tag) == "link":
+                    href = ch.attrib.get("href", "")
+                    rel = ch.attrib.get("rel", "alternate")
+                    if href and (rel == "alternate" or not link):
+                        link = urljoin(base_url, href)
+            if not title and not link:
+                continue
+            guid = _child_text(entry_el, "id") or link or title
+            summary = _child_text(entry_el, "summary")
+            content = _child_text(entry_el, "content") or summary
+            pub = _normalize_date(_child_text(entry_el, "published", "updated"))
+            author = ""
+            for ch in entry_el:
+                if _local_tag(ch.tag) == "author":
+                    author = _child_text(ch, "name") or "".join(ch.itertext()).strip()
+                    break
+            out.append(
+                WorkerItem(
+                    guid=guid,
+                    canonical_url=link,
+                    title=title or link,
+                    author=author,
+                    summary=summary,
+                    content_html=content,
+                    content_text=_strip_text(content),
+                    published_at=pub,
+                )
+            )
+            if len(out) >= max_items:
+                break
+    return out
+
+
+def _extract_sitemap_xml(page: FetchedPage, max_items: int) -> list[WorkerItem]:
+    """Parses Google News Sitemap or standard Sitemap XML when escalated to L1 curl_cffi."""
+    raw_xml = (page.html or "").strip()
+    if not raw_xml.startswith("<"):
+        return []
+    try:
+        root = ET.fromstring(raw_xml)
+    except Exception:
+        return []
+    out: list[WorkerItem] = []
+    for url_el in root:
+        if _local_tag(url_el.tag) != "url":
+            continue
+        loc = _child_text(url_el, "loc")
+        if not loc:
+            continue
+        lastmod = _child_text(url_el, "lastmod")
+        title = ""
+        pub_date = lastmod
+        author = ""
+        for ch in url_el:
+            if _local_tag(ch.tag) == "news":
+                title = _child_text(ch, "title") or title
+                pub_date = _child_text(ch, "publication_date") or pub_date
+                for nch in ch:
+                    if _local_tag(nch.tag) == "publication":
+                        author = _child_text(nch, "name")
+        if not title:
+            slug = loc.rstrip("/").rsplit("/", 1)[-1]
+            title = re.sub(r"[-_]+", " ", re.sub(r"\.[a-zA-Z0-9]+$", "", slug)).strip() or loc
+        out.append(
+            WorkerItem(
+                guid=loc,
+                canonical_url=loc,
+                title=title,
+                author=author,
+                published_at=_normalize_date(pub_date),
+            )
+        )
+        if len(out) >= max_items:
+            break
+    return out
+
+
 def _normalize_date(raw: str) -> str:
     if not raw:
         return ""
     raw = raw.strip()
-    # Handle Unix epoch seconds or milliseconds
+    now = datetime.now(timezone.utc)
+
+    # Unix epoch seconds or milliseconds
     if re.match(r"^\d{10}$", raw):
         return datetime.fromtimestamp(int(raw), tz=timezone.utc).isoformat()
     if re.match(r"^\d{13}$", raw):
         return datetime.fromtimestamp(int(raw) / 1000.0, tz=timezone.utc).isoformat()
+
+    # Chinese absolute dates: 2026年12月10日 14:30
+    cn_abs = re.match(r"^(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?", raw)
+    if cn_abs:
+        y, mo, d = int(cn_abs.group(1)), int(cn_abs.group(2)), int(cn_abs.group(3))
+        hh = int(cn_abs.group(4) or 0)
+        mm = int(cn_abs.group(5) or 0)
+        ss = int(cn_abs.group(6) or 0)
+        try:
+            return datetime(y, mo, d, hh, mm, ss, tzinfo=timezone.utc).isoformat()
+        except ValueError:
+            pass
+
+    # Chinese & English relative dates: "2小时前", "30分钟前", "3天前", "3 hours ago", "2 days ago"
+    rel_cn = re.match(r"^(\d+)\s*(秒|分钟|小时|天)前$", raw)
+    if rel_cn:
+        n = int(rel_cn.group(1))
+        unit = rel_cn.group(2)
+        delta = {"秒": timedelta(seconds=n), "分钟": timedelta(minutes=n), "小时": timedelta(hours=n), "天": timedelta(days=n)}[unit]
+        return (now - delta).isoformat()
+    if raw in ("刚刚", "just now"):
+        return now.isoformat()
+    if raw.startswith("昨天"):
+        return (now - timedelta(days=1)).isoformat()
+    if raw.startswith("今天"):
+        return now.isoformat()
+
+    rel_en = re.match(r"^(\d+)\s*(second|minute|hour|day|week)s?\s+ago$", raw, re.I)
+    if rel_en:
+        n = int(rel_en.group(1))
+        u = rel_en.group(2).lower()
+        delta = {
+            "second": timedelta(seconds=n),
+            "minute": timedelta(minutes=n),
+            "hour": timedelta(hours=n),
+            "day": timedelta(days=n),
+            "week": timedelta(weeks=n),
+        }[u]
+        return (now - delta).isoformat()
+
     try:
         dt = dateparser.parse(raw)
         if dt is not None:

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26-alpine AS builder
+FROM golang:alpine AS builder
 WORKDIR /src
 
 ENV CGO_ENABLED=0 GOTOOLCHAIN=auto

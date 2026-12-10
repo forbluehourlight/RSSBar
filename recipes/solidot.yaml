@@ -1,9 +1,9 @@
-id: 36kr-latest
-name: 36氪 · 最新科技与创投资讯
-description: 36氪中文科技商业资讯（L0 协议直连 + 防盗链图片反代）
+id: solidot-news
+name: Solidot · 奇客科技资讯
+description: 面向开发者的中文开源、安全与硬核科技资讯
 version: 1
 match:
-  url: https://36kr.com/feed
+  url: https://www.solidot.org/index.rss
 fetch:
   min_level: L0
   max_level: L1
@@ -13,7 +13,7 @@ extract:
 enrich:
   full_text: false
   proxy_media: true
-  max_items: 30
+  max_items: 25
 health:
   min_items: 2
   auto_heal: true

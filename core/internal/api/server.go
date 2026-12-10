@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -222,7 +224,7 @@ func (s *Server) handleFeedDelivery(w http.ResponseWriter, r *http.Request) {
 		IconURL:     src.IconURL,
 		ProxyMedia:  src.ProxyMedia,
 	}
-	s.writeFormattedFeed(w, meta, items, format)
+	s.writeFormattedFeed(w, r, meta, items, format)
 }
 
 func (s *Server) handleVirtualFeedDelivery(w http.ResponseWriter, r *http.Request) {
@@ -251,10 +253,10 @@ func (s *Server) handleVirtualFeedDelivery(w http.ResponseWriter, r *http.Reques
 		FeedURL:     fmt.Sprintf("%s/vfeeds/%s.%s", s.cfg.PublicURL, vf.Slug, format),
 		ProxyMedia:  true,
 	}
-	s.writeFormattedFeed(w, meta, items, format)
+	s.writeFormattedFeed(w, r, meta, items, format)
 }
 
-func (s *Server) writeFormattedFeed(w http.ResponseWriter, meta feed.Meta, items []db.Item, format string) {
+func (s *Server) writeFormattedFeed(w http.ResponseWriter, r *http.Request, meta feed.Meta, items []db.Item, format string) {
 	var out []byte
 	var contentType string
 	var err error
@@ -273,8 +275,20 @@ func (s *Server) writeFormattedFeed(w http.ResponseWriter, meta feed.Meta, items
 		http.Error(w, "render feed error", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", contentType)
+	// Compute stable ETag from item hashes + title so readers save bandwidth via 304 Not Modified.
+	h := sha256.New()
+	h.Write([]byte(meta.Title + "|" + format))
+	for _, it := range items {
+		h.Write([]byte("|" + it.GUID + ":" + it.ContentHash))
+	}
+	etag := `W/"` + hex.EncodeToString(h.Sum(nil)[:12]) + `"`
+	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "public, max-age=60")
+	if r != nil && r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
 	_, _ = w.Write(out)
 }
 
@@ -399,13 +413,19 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no native feed found at L0 and Python extraction worker is unavailable"})
 		return
 	}
+	creds := s.sched.ResolveCredentials(r.Context(), in.URL)
+	proxyURL := s.cfg.DefaultProxy
+	if creds != nil && creds.ProxyURL != "" {
+		proxyURL = creds.ProxyURL
+	}
 	wResp, err := s.worker.Discover(r.Context(), workerclient.DiscoverRequest{
-		URL:        in.URL,
-		Hint:       in.Hint,
-		MinLevel:   in.MinLevel,
-		FullText:   in.FullText,
-		ProxyMedia: in.ProxyMedia,
-		ProxyURL:   s.cfg.DefaultProxy,
+		URL:         in.URL,
+		Hint:        in.Hint,
+		MinLevel:    in.MinLevel,
+		FullText:    in.FullText,
+		ProxyMedia:  in.ProxyMedia,
+		Credentials: creds,
+		ProxyURL:    proxyURL,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -813,11 +833,14 @@ func (s *Server) handleTriggerHeal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker unavailable"})
 		return
 	}
+	creds := s.sched.ResolveCredentials(r.Context(), src.URL)
+	proxyURL := s.sched.ResolveProxyURL(src, creds)
 	healResp, err := s.worker.Heal(r.Context(), workerclient.HealRequest{
 		URL:           src.URL,
 		OldRecipeYAML: src.RecipeYAML,
 		FailureReason: firstNonEmpty(src.LastError, "manual self-heal triggered by operator"),
-		ProxyURL:      s.cfg.DefaultProxy,
+		Credentials:   creds,
+		ProxyURL:      proxyURL,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -1027,6 +1050,8 @@ func (s *Server) handleListPresets(w http.ResponseWriter, r *http.Request) {
 		URL         string `json:"url"`
 		MinLevel    string `json:"min_level"`
 		Strategy    string `json:"strategy"`
+		FullText    bool   `json:"full_text"`
+		ProxyMedia  bool   `json:"proxy_media"`
 		RecipeYAML  string `json:"recipe_yaml"`
 	}
 	out := make([]presetView, 0, len(presets))
@@ -1039,6 +1064,8 @@ func (s *Server) handleListPresets(w http.ResponseWriter, r *http.Request) {
 			URL:         p.Match.URL,
 			MinLevel:    p.Fetch.MinLevel,
 			Strategy:    p.Extract.Strategy,
+			FullText:    p.Enrich.FullText,
+			ProxyMedia:  p.Enrich.ProxyMedia,
 			RecipeYAML:  yml,
 		})
 	}

@@ -114,31 +114,14 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 latency_ms=int((time.monotonic() - t0) * 1000),
             )
 
-        if page.status_code >= 400:
+        if page.status_code >= 400 or page.blocked_reason:
+            hint = ""
+            if page.blocked_reason and settings.profile == "lite":
+                hint = " — target uses JS WAF challenge; enable --profile standard or Edge Companion Relay"
             return FetchResponse(
                 status="error",
                 level_used=page.level_used,
-                error=f"upstream HTTP {page.status_code} ({page.blocked_reason or 'error'})",
-                latency_ms=int((time.monotonic() - t0) * 1000),
-            )
-
-        # Special case: single-article full-text hydration request from Go L0 pipeline
-        if extract_cfg.get("strategy") == "native_feed" and req.full_text:
-            ft = extract_full_text(page.html, page.final_url or req.url)
-            item = WorkerItem(
-                guid=req.url,
-                canonical_url=page.final_url or req.url,
-                title=ft.title or req.url,
-                author=ft.author,
-                content_html=ft.content_html,
-                content_text=ft.content_text,
-                image_url=ft.image_url,
-                published_at=ft.published_at,
-            )
-            return FetchResponse(
-                status="ok",
-                level_used=page.level_used,
-                items=[item],
+                error=f"upstream blocked/error HTTP {page.status_code} ({page.blocked_reason or 'error'}){hint}",
                 latency_ms=int((time.monotonic() - t0) * 1000),
             )
 
@@ -184,10 +167,13 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         except Exception as exc:
             return DiscoverResponse(error=f"fetch failed: {exc}")
 
-        if page.status_code >= 400:
+        if page.status_code >= 400 or page.blocked_reason:
+            hint = ""
+            if page.blocked_reason and settings.profile == "lite":
+                hint = " (JS WAF detected in lite profile — switch to --profile standard or use Edge Companion Relay)"
             return DiscoverResponse(
                 level_used=page.level_used,
-                error=f"target returned HTTP {page.status_code} ({page.blocked_reason or 'blocked'})",
+                error=f"target returned HTTP {page.status_code} ({page.blocked_reason or 'blocked'}){hint}",
             )
 
         res = await synthesizer.discover_and_verify(

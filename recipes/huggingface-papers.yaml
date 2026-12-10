@@ -1,0 +1,38 @@
+id: huggingface-daily-papers
+name: HuggingFace Daily AI Papers
+description: 演示 L1 TLS 指纹模拟 + 自适应 DOM 结构指纹：无原生 RSS 的 AI 每日精选论文页
+version: 1
+match:
+  url: https://huggingface.co/papers
+fetch:
+  min_level: L1
+  max_level: L2
+  tls_profile: chrome124
+  poll_interval: adaptive
+extract:
+  strategy: adaptive_dom
+  item_selector: div.relative > article.relative
+  fields:
+    title:
+      path: h3 a
+    link:
+      path: h3 a
+      attr: href
+  fingerprints:
+    __item__:
+      tag: article
+      classes: ["relative"]
+      parent_tags: ["div", "section", "main"]
+      sibling_count: 30
+      avg_text_len: 110
+      has_link: true
+      extra:
+        child_tags: "a,div"
+enrich:
+  full_text: false
+  proxy_media: true
+  max_items: 25
+health:
+  min_items: 3
+  auto_heal: true
+  fail_threshold_to_heal: 2

@@ -57,7 +57,7 @@ class BrowserPool:
 
         xhr_regex = re.compile(xhr_pattern) if xhr_pattern else None
         xhr_payloads: list[dict[str, Any]] = []
-        pending_req_urls: dict[str, str] = {}
+        pending_cmd_urls: dict[int, str] = {}
         msg_id = 0
 
         async with self._sem:
@@ -94,18 +94,39 @@ class BrowserPool:
                         if "json" in mime and (not xhr_regex or xhr_regex.search(req_url)):
                             req_id = params.get("requestId", "")
                             if req_id:
-                                pending_req_urls[req_id] = req_url
-                                await send_cmd("Network.getResponseBody", {"requestId": req_id})
+                                cmd_id = await send_cmd("Network.getResponseBody", {"requestId": req_id})
+                                pending_cmd_urls[cmd_id] = req_url
                     elif method == "Page.loadEventFired":
                         loaded = True
-                        await asyncio.sleep(0.8)
+                        if wait_selector:
+                            # Poll wait_selector up to 5s via Runtime.evaluate
+                            sel_deadline = asyncio.get_running_loop().time() + 5.0
+                            while asyncio.get_running_loop().time() < sel_deadline:
+                                check_id = await send_cmd(
+                                    "Runtime.evaluate",
+                                    {
+                                        "expression": f"Boolean(document.querySelector({json.dumps(wait_selector)}))",
+                                        "returnByValue": True,
+                                    },
+                                )
+                                try:
+                                    r_raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                                    r_obj = json.loads(r_raw)
+                                    if r_obj.get("id") == check_id and (r_obj.get("result", {}).get("result", {}) or {}).get("value") is True:
+                                        break
+                                except asyncio.TimeoutError:
+                                    pass
+                                await asyncio.sleep(0.3)
+                        else:
+                            await asyncio.sleep(0.8)
                         break
                     elif "id" in data and isinstance(data.get("result"), dict) and "body" in data["result"]:
                         body_txt = data["result"].get("body", "")
+                        actual_xhr_url = pending_cmd_urls.pop(data["id"], url)
                         if body_txt and body_txt.lstrip().startswith(("{", "[")):
                             try:
                                 parsed = json.loads(body_txt)
-                                xhr_payloads.append({"url": url, "data": parsed})
+                                xhr_payloads.append({"url": actual_xhr_url, "data": parsed})
                             except Exception:
                                 pass
 
@@ -248,7 +269,8 @@ class BrowserPool:
             except Exception:
                 pass
 
-        page.on("response", lambda r: asyncio.create_task(on_response(r)))
+        xhr_tasks: list[asyncio.Task[Any]] = []
+        page.on("response", lambda r: xhr_tasks.append(asyncio.create_task(on_response(r))))
 
         resp = await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout * 1000))
         if wait_selector:
@@ -258,6 +280,9 @@ class BrowserPool:
                 pass
         else:
             await asyncio.sleep(1.5)
+
+        if xhr_tasks:
+            await asyncio.gather(*xhr_tasks, return_exceptions=True)
 
         html = await page.content()
         status_code = resp.status if resp else 200

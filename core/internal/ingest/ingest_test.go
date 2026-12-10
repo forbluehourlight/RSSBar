@@ -1,7 +1,10 @@
 package ingest
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 func TestL0NativeFeedAndConditional304(t *testing.T) {
@@ -189,5 +193,71 @@ func TestNewsletterSMTPInboundEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(items[0].ContentHTML, "Full HTML newsletter body") {
 		t.Fatalf("unexpected HTML content: %q", items[0].ContentHTML)
+	}
+
+	// Test Chinese GBK newsletter subject + body decoding!
+	gbkEnc := simplifiedchinese.GBK.NewEncoder()
+	gbkSubj, _ := gbkEnc.Bytes([]byte("财经晨报：人工智能新突破"))
+	gbkBody, _ := gbkEnc.Bytes([]byte("<p>这是 GBK 编码的中文新闻简报正文。</p>"))
+	gbkEmail := strings.Join([]string{
+		"From: editor@finance.cn",
+		"To: <" + inbound + ">",
+		"Subject: =?GBK?B?" + base64.StdEncoding.EncodeToString(gbkSubj) + "?=",
+		"Message-ID: <gbk-issue-99@finance.cn>",
+		"MIME-Version: 1.0",
+		"Content-Type: text/html; charset=GBK",
+		"Content-Transfer-Encoding: base64",
+		"",
+		base64.StdEncoding.EncodeToString(gbkBody),
+	}, "\r\n")
+	if _, err := ns.IngestRawEmail(context.Background(), "<"+inbound+">", []byte(gbkEmail)); err != nil {
+		t.Fatalf("GBK IngestRawEmail failed: %v", err)
+	}
+	items2, _ := store.ListItemsBySource(context.Background(), src.ID, 10)
+	if len(items2) != 2 {
+		t.Fatalf("expected 2 items after GBK email, got %d", len(items2))
+	}
+	foundGBK := false
+	for _, it := range items2 {
+		if it.Title == "财经晨报：人工智能新突破" && strings.Contains(it.ContentHTML, "GBK 编码的中文新闻简报正文") {
+			foundGBK = true
+		}
+	}
+	if !foundGBK {
+		t.Fatalf("GBK newsletter was not decoded to UTF-8 cleanly: %+v", items2)
+	}
+}
+
+func TestL0GzippedNewsSitemap(t *testing.T) {
+	xmlData := `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+  <url>
+    <loc>https://news.example.com/gzip-story</loc>
+    <news:news>
+      <news:publication><news:name>Example Global</news:name></news:publication>
+      <news:publication_date>2026-12-10T09:00:00Z</news:publication_date>
+      <news:title>Gzipped News Sitemap Story</news:title>
+    </news:news>
+  </url>
+</urlset>`
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(xmlData))
+	_ = gw.Close()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write(gzBuf.Bytes())
+	}))
+	defer ts.Close()
+
+	l0 := NewL0Fetcher()
+	res, err := l0.FetchSitemap(context.Background(), ts.URL+"/news.xml.gz", "", "", nil, 10)
+	if err != nil {
+		t.Fatalf("FetchSitemap gzip failed: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].Title != "Gzipped News Sitemap Story" || res.Items[0].Author != "Example Global" {
+		t.Fatalf("unexpected gzip sitemap result: %+v", res.Items)
 	}
 }

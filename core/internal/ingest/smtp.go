@@ -17,10 +17,12 @@ import (
 
 	gosmtp "github.com/emersion/go-smtp"
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
+	"golang.org/x/net/html/charset"
 )
 
 // NewsletterServer runs a lightweight built-in inbound SMTP server
-// that converts incoming Newsletter emails directly into RSS items.
+// that converts incoming Newsletter emails (including GBK/GB18030/ISO-8859-1 charsets)
+// directly into persisted RSS items.
 type NewsletterServer struct {
 	store  *db.Store
 	addr   string
@@ -73,8 +75,15 @@ func (s *smtpSession) Mail(from string, _ *gosmtp.MailOptions) error {
 	return nil
 }
 
+func normalizeSMTPAddr(raw string) string {
+	addr := strings.TrimSpace(raw)
+	addr = strings.TrimPrefix(addr, "<")
+	addr = strings.TrimSuffix(addr, ">")
+	return strings.ToLower(strings.TrimSpace(addr))
+}
+
 func (s *smtpSession) Rcpt(to string, _ *gosmtp.RcptOptions) error {
-	addr := strings.ToLower(strings.TrimSpace(to))
+	addr := normalizeSMTPAddr(to)
 	src, err := s.ns.store.GetSourceByInboundAddress(context.Background(), addr)
 	if err != nil || src == nil {
 		return &gosmtp.SMTPError{
@@ -109,15 +118,16 @@ func (s *smtpSession) Logout() error {
 	return nil
 }
 
-// IngestRawEmail parses a raw RFC 5322 email and persists it as an RSS item
-// under the matching newsletter source. Usable by SMTP, HTTP test endpoints, or IMAP bridges.
+// IngestRawEmail parses a raw RFC 5322 email (UTF-8, GBK, GB18030, ISO-8859-1, etc.)
+// and persists it as an RSS item under the matching newsletter source.
 func (n *NewsletterServer) IngestRawEmail(ctx context.Context, toAddress string, rawMIME []byte) (*db.Item, error) {
-	src, err := n.store.GetSourceByInboundAddress(ctx, toAddress)
+	addr := normalizeSMTPAddr(toAddress)
+	src, err := n.store.GetSourceByInboundAddress(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 	if src == nil {
-		return nil, errors.New("newsletter source not found for address: " + toAddress)
+		return nil, errors.New("newsletter source not found for address: " + addr)
 	}
 
 	msg, err := mail.ReadMessage(bytes.NewReader(rawMIME))
@@ -125,7 +135,12 @@ func (n *NewsletterServer) IngestRawEmail(ctx context.Context, toAddress string,
 		return nil, fmt.Errorf("parse mime message: %w", err)
 	}
 
-	dec := new(mime.WordDecoder)
+	dec := &mime.WordDecoder{
+		CharsetReader: func(label string, input io.Reader) (io.Reader, error) {
+			return charset.NewReaderLabel(label, input)
+		},
+	}
+
 	subject := strings.TrimSpace(msg.Header.Get("Subject"))
 	if decoded, err := dec.DecodeHeader(subject); err == nil && decoded != "" {
 		subject = decoded
@@ -146,6 +161,8 @@ func (n *NewsletterServer) IngestRawEmail(ctx context.Context, toAddress string,
 		} else {
 			author = parsedFrom.Address
 		}
+	} else if decoded, err := dec.DecodeHeader(fromHeader); err == nil && decoded != "" {
+		author = decoded
 	}
 
 	pubAt := time.Now().UTC()
@@ -228,14 +245,31 @@ func extractEmailBodies(contentType, transferEncoding string, body io.Reader) (h
 	}
 
 	decoded := decodeTransfer(body, transferEncoding)
+	textStr := decodeCharsetToUTF8(decoded, params["charset"])
 	switch {
 	case strings.HasPrefix(mediaType, "text/html"):
-		return string(decoded), ""
+		return textStr, ""
 	case strings.HasPrefix(mediaType, "text/plain"):
-		return "", string(decoded)
+		return "", textStr
 	default:
 		return "", ""
 	}
+}
+
+func decodeCharsetToUTF8(data []byte, cs string) string {
+	cs = strings.TrimSpace(cs)
+	if cs == "" || strings.EqualFold(cs, "utf-8") || strings.EqualFold(cs, "utf8") || strings.EqualFold(cs, "us-ascii") {
+		return string(data)
+	}
+	r, err := charset.NewReaderLabel(cs, bytes.NewReader(data))
+	if err != nil {
+		return string(data)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		return string(data)
+	}
+	return string(out)
 }
 
 func decodeTransfer(r io.Reader, encoding string) []byte {

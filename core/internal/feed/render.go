@@ -87,18 +87,18 @@ func RenderRSS2(meta Meta, items []db.Item, proxy *media.Proxy) ([]byte, error) 
 			desc = bodyHTML
 		}
 		ri := rssItem{
-			Title:      it.Title,
-			Link:       it.CanonicalURL,
-			GUID:       rssGUID{IsPermaLink: strings.HasPrefix(it.GUID, "http"), Value: it.GUID},
+			Title:      sanitizeXML(it.Title),
+			Link:       sanitizeXML(it.CanonicalURL),
+			GUID:       rssGUID{IsPermaLink: strings.HasPrefix(it.GUID, "http"), Value: sanitizeXML(it.GUID)},
 			PubDate:    it.PublishedAt.UTC().Format(time.RFC1123Z),
-			Creator:    it.Author,
-			Categories: it.Categories,
+			Creator:    sanitizeXML(it.Author),
+			Categories: sanitizeXMLSlice(it.Categories),
 		}
 		if desc != "" {
-			ri.Description = &rssCDATA{Text: desc}
+			ri.Description = &rssCDATA{Text: sanitizeXML(desc)}
 		}
 		if bodyHTML != "" {
-			ri.ContentEncoded = &rssCDATA{Text: bodyHTML}
+			ri.ContentEncoded = &rssCDATA{Text: sanitizeXML(bodyHTML)}
 		}
 		encURL := it.EnclosureURL
 		encType := it.EnclosureType
@@ -128,9 +128,9 @@ func RenderRSS2(meta Meta, items []db.Item, proxy *media.Proxy) ([]byte, error) 
 		DC:      "http://purl.org/dc/elements/1.1/",
 		Atom:    "http://www.w3.org/2005/Atom",
 		Channel: rssChannel{
-			Title:         meta.Title,
-			Link:          siteURL,
-			Description:   meta.Description,
+			Title:         sanitizeXML(meta.Title),
+			Link:          sanitizeXML(siteURL),
+			Description:   sanitizeXML(meta.Description),
 			Generator:     "RSSBar NextGen Adaptive RSS Core",
 			LastBuildDate: now.Format(time.RFC1123Z),
 			AtomLink: rssAtomLink{
@@ -201,19 +201,19 @@ func RenderAtom(meta Meta, items []db.Item, proxy *media.Proxy) ([]byte, error) 
 	for _, it := range items {
 		bodyHTML := resolveBodyHTML(it, meta.ProxyMedia, proxy)
 		e := atomEntry{
-			Title:   it.Title,
-			ID:      it.GUID,
+			Title:   sanitizeXML(it.Title),
+			ID:      sanitizeXML(it.GUID),
 			Updated: it.PublishedAt.UTC().Format(time.RFC3339),
-			Summary: it.Summary,
+			Summary: sanitizeXML(it.Summary),
 		}
 		if it.CanonicalURL != "" {
-			e.Link = &atomLink{Href: it.CanonicalURL, Rel: "alternate", Type: "text/html"}
+			e.Link = &atomLink{Href: sanitizeXML(it.CanonicalURL), Rel: "alternate", Type: "text/html"}
 		}
 		if it.Author != "" {
-			e.Author = &atomAuthor{Name: it.Author}
+			e.Author = &atomAuthor{Name: sanitizeXML(it.Author)}
 		}
 		if bodyHTML != "" {
-			e.Content = &atomContent{Type: "html", Body: bodyHTML}
+			e.Content = &atomContent{Type: "html", Body: sanitizeXML(bodyHTML)}
 		}
 		entries = append(entries, e)
 	}
@@ -224,9 +224,9 @@ func RenderAtom(meta Meta, items []db.Item, proxy *media.Proxy) ([]byte, error) 
 	}
 	doc := atomFeed{
 		Xmlns:     "http://www.w3.org/2005/Atom",
-		Title:     meta.Title,
-		Subtitle:  meta.Description,
-		ID:        meta.FeedURL,
+		Title:     sanitizeXML(meta.Title),
+		Subtitle:  sanitizeXML(meta.Description),
+		ID:        sanitizeXML(meta.FeedURL),
 		Updated:   updated.Format(time.RFC3339),
 		Generator: "RSSBar NextGen Adaptive RSS Core",
 		Links:     links,
@@ -399,4 +399,31 @@ func resolveBodyHTML(it db.Item, proxyMedia bool, proxy *media.Proxy) string {
 		html = proxy.RewriteHTML(html, it.CanonicalURL)
 	}
 	return html
+}
+
+// sanitizeXML removes control runes illegal in XML 1.0 (0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F)
+// so strict RSS/Atom readers never reject a feed due to dirty upstream text.
+func sanitizeXML(s string) string {
+	if s == "" {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		if r == 0x09 || r == 0x0A || r == 0x0D || (r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF) {
+			return r
+		}
+		return -1
+	}, s)
+}
+
+func sanitizeXMLSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if c := sanitizeXML(s); c != "" {
+			out = append(out, c)
+		}
+	}
+	return out
 }

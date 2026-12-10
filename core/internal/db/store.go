@@ -460,12 +460,12 @@ func (s *Store) UpdateSourceRecipe(ctx context.Context, sourceID, recipeYAML, le
 
 	if level != "" {
 		_, err = tx.ExecContext(ctx, `
-			UPDATE sources SET recipe_yaml = ?, recipe_version = ?, current_level = ?, updated_at = ?
-			WHERE id = ?`, recipeYAML, nextVer, level, now, sourceID)
+			UPDATE sources SET recipe_yaml = ?, recipe_version = ?, current_level = ?, consecutive_errors = 0, last_error = '', next_fetch_at = ?, updated_at = ?
+			WHERE id = ?`, recipeYAML, nextVer, level, now, now, sourceID)
 	} else {
 		_, err = tx.ExecContext(ctx, `
-			UPDATE sources SET recipe_yaml = ?, recipe_version = ?, updated_at = ?
-			WHERE id = ?`, recipeYAML, nextVer, now, sourceID)
+			UPDATE sources SET recipe_yaml = ?, recipe_version = ?, consecutive_errors = 0, last_error = '', next_fetch_at = ?, updated_at = ?
+			WHERE id = ?`, recipeYAML, nextVer, now, now, sourceID)
 	}
 	if err != nil {
 		return 0, err
@@ -578,7 +578,38 @@ func (s *Store) RecordFetchResult(ctx context.Context, sourceID, level, status, 
 	return nil
 }
 
-// UpsertItems deduplicates and inserts items into the persistent store + FTS5 index.
+// FilterNewItems returns the subset of candidate items that do not yet exist in SQLite for sourceID.
+// Used before full-text hydration so we never waste bandwidth re-scraping already-archived articles.
+func (s *Store) FilterNewItems(ctx context.Context, sourceID string, items []Item) []Item {
+	if len(items) == 0 {
+		return nil
+	}
+	var out []Item
+	for _, it := range items {
+		canon := CanonicalizeURL(it.CanonicalURL)
+		guid := it.GUID
+		if guid == "" {
+			if canon != "" {
+				guid = canon
+			} else {
+				guid = ComputeItemHash(it.Title, "", it.ContentText)
+			}
+		}
+		hash := it.ContentHash
+		if hash == "" {
+			hash = ComputeItemHash(it.Title, canon, it.ContentText)
+		}
+		var exists int
+		err := s.db.QueryRowContext(ctx, `SELECT 1 FROM items WHERE source_id = ? AND (guid = ? OR content_hash = ?) LIMIT 1`, sourceID, guid, hash).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// UpsertItems deduplicates and inserts items into the persistent store + FTS5 index,
+// pruning items beyond the per-source retention cap (500) to protect tiny VPS disks.
 // Returns the count of newly inserted items.
 func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) (int, error) {
 	if len(items) == 0 {
@@ -608,6 +639,11 @@ func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) 
 		if it.ContentHash == "" {
 			it.ContentHash = ComputeItemHash(it.Title, it.CanonicalURL, it.ContentText)
 		}
+		// Skip duplicate content_hash under the same source even if upstream rotated GUID format.
+		var dup int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM items WHERE source_id = ? AND content_hash = ? LIMIT 1`, sourceID, it.ContentHash).Scan(&dup); err == nil {
+			continue
+		}
 		if it.PublishedAt.IsZero() {
 			it.PublishedAt = now
 		}
@@ -635,6 +671,21 @@ func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) 
 			_, _ = tx.ExecContext(ctx, `INSERT INTO items_fts (item_id, title, summary, content_text) VALUES (?, ?, ?, ?)`,
 				it.ID, it.Title, it.Summary, it.ContentText)
 		}
+	}
+	// Retain newest 500 items per source so SQLite never grows unbounded on a 1C1G VPS.
+	if inserted > 0 {
+		_, _ = tx.ExecContext(ctx, `
+			DELETE FROM items_fts WHERE item_id IN (
+				SELECT id FROM items WHERE source_id = ?
+				ORDER BY published_at DESC, fetched_at DESC
+				LIMIT -1 OFFSET 500
+			)`, sourceID)
+		_, _ = tx.ExecContext(ctx, `
+			DELETE FROM items WHERE id IN (
+				SELECT id FROM items WHERE source_id = ?
+				ORDER BY published_at DESC, fetched_at DESC
+				LIMIT -1 OFFSET 500
+			)`, sourceID)
 	}
 	if err := tx.Commit(); err != nil {
 		return inserted, err
@@ -738,10 +789,26 @@ func (s *Store) ListItemsForVirtualFeed(ctx context.Context, vf *VirtualFeed) ([
 	return out, nil
 }
 
-// SearchItems performs full-text search via SQLite FTS5.
+// sanitizeFTSQuery safely quotes user input for SQLite FTS5 MATCH so operators like '-', '+', ':', '*' never cause syntax errors.
+func sanitizeFTSQuery(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	quoted := make([]string, 0, len(fields))
+	for _, f := range fields {
+		clean := strings.ReplaceAll(f, `"`, `""`)
+		if clean != "" {
+			quoted = append(quoted, `"`+clean+`"`)
+		}
+	}
+	return strings.Join(quoted, " ")
+}
+
+// SearchItems performs full-text search via SQLite FTS5 with safe query escaping.
 func (s *Store) SearchItems(ctx context.Context, q string, limit int) ([]Item, error) {
-	q = strings.TrimSpace(q)
-	if q == "" {
+	safeQ := sanitizeFTSQuery(q)
+	if safeQ == "" {
 		return []Item{}, nil
 	}
 	if limit <= 0 || limit > 100 {
@@ -755,7 +822,7 @@ func (s *Store) SearchItems(ctx context.Context, q string, limit int) ([]Item, e
 		INNER JOIN items_fts f ON f.item_id = i.id
 		WHERE items_fts MATCH ?
 		ORDER BY i.published_at DESC
-		LIMIT ?`, q, limit)
+		LIMIT ?`, safeQ, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -852,6 +919,11 @@ func (s *Store) CreateVirtualFeed(ctx context.Context, vf *VirtualFeed) error {
 	}
 	if vf.Slug == "" {
 		vf.Slug = MakeSlug(vf.Name)
+	}
+	var exists int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM virtual_feeds WHERE slug = ?`, vf.Slug).Scan(&exists)
+	if exists > 0 {
+		vf.Slug = fmt.Sprintf("%s-%s", vf.Slug, uuid.New().String()[:6])
 	}
 	if vf.MaxItems <= 0 {
 		vf.MaxItems = 50

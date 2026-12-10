@@ -278,6 +278,8 @@
                 url: p.url,
                 site_url: p.url,
                 current_level: p.min_level,
+                full_text: Boolean(p.full_text),
+                proxy_media: p.proxy_media !== false,
                 recipe_yaml: p.recipe_yaml,
               }),
             });
@@ -319,6 +321,7 @@
                   <span class="pill pill-info">${esc(s.current_level)}</span>
                   <span class="pill ${stClass}">${esc(s.last_status)}</span>
                   <span class="pill pill-muted">${s.item_count} 条</span>
+                  ${!s.enabled ? `<span class="pill pill-warn">已暂停</span>` : ""}
                   ${s.full_text ? `<span class="pill pill-muted">全文</span>` : ""}
                 </div>
                 <div class="source-actions">
@@ -333,6 +336,17 @@
                          <button class="btn btn-sm btn-ghost" data-recipe="${s.id}">Recipe v${s.recipe_version}</button>`
                       : ""
                   }
+                  ${
+                    s.type === "newsletter"
+                      ? `<button class="btn btn-sm btn-primary" data-test-nl="${s.id}">发测试邮件</button>`
+                      : ""
+                  }
+                  ${
+                    s.type === "push"
+                      ? `<button class="btn btn-sm btn-primary" data-push-info="${s.id}">Push 接入</button>`
+                      : ""
+                  }
+                  <button class="btn btn-sm btn-ghost" data-settings="${s.id}">设置</button>
                   <button class="btn btn-sm btn-danger" data-del="${s.id}">删除</button>
                 </div>
               </div>
@@ -386,6 +400,20 @@
       $("sources-container").querySelectorAll("[data-recipe]").forEach((b) =>
         b.addEventListener("click", () => openRecipeModal(b.dataset.recipe))
       );
+      $("sources-container").querySelectorAll("[data-settings]").forEach((b) =>
+        b.addEventListener("click", () => openSettingsModal(b.dataset.settings))
+      );
+      $("sources-container").querySelectorAll("[data-test-nl]").forEach((b) =>
+        b.addEventListener("click", async () => {
+          await api(`/api/v1/sources/${b.dataset.testNl}/test-email`, { method: "POST", body: JSON.stringify({}) });
+          toast("测试邮件已投递并入库！");
+          loadSources();
+          loadHealthAndStats();
+        })
+      );
+      $("sources-container").querySelectorAll("[data-push-info]").forEach((b) =>
+        b.addEventListener("click", () => openPushInfoModal(b.dataset.pushInfo))
+      );
       $("sources-container").querySelectorAll("[data-del]").forEach((b) =>
         b.addEventListener("click", async () => {
           if (!confirm("确认删除此订阅源及其归档条目？")) return;
@@ -400,6 +428,60 @@
     }
   }
   $("btn-refresh-sources").addEventListener("click", loadSources);
+
+  function openSettingsModal(sourceID) {
+    const src = state.sources.find((x) => x.id === sourceID);
+    if (!src) return;
+    const pollMin = Math.max(5, Math.round((src.poll_interval_sec || 1800) / 60));
+    openModal(
+      `订阅源设置 · ${src.name}`,
+      `<div class="form-row"><label>名称</label><input id="ms-name" type="text" value="${esc(src.name)}" /></div>
+       <div class="form-row"><label>出口代理策略（direct / residential / proxy:socks5://...）</label><input id="ms-egress" type="text" value="${esc(src.egress_profile || "direct")}" /></div>
+       <div class="form-row"><label>基础轮询间隔（分钟，自适应调度会以此为基线浮动）</label><input id="ms-poll" type="text" value="${pollMin}" /></div>
+       <div class="checkbox-row">
+         <label><input id="ms-enabled" type="checkbox" ${src.enabled ? "checked" : ""} /> 启用自动抓取</label>
+         <label><input id="ms-fulltext" type="checkbox" ${src.full_text ? "checked" : ""} /> 全文补全</label>
+         <label><input id="ms-autoheal" type="checkbox" ${src.auto_heal ? "checked" : ""} /> AI 自动自愈</label>
+         <label><input id="ms-proxy" type="checkbox" ${src.proxy_media ? "checked" : ""} /> 图片防盗链反代</label>
+       </div>
+       <button id="ms-save" class="btn btn-primary">保存设置</button>`
+    );
+    $("ms-save").addEventListener("click", async () => {
+      try {
+        const mins = Math.max(1, parseInt($("ms-poll").value, 10) || 30);
+        await api(`/api/v1/sources/${sourceID}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            name: $("ms-name").value.trim(),
+            egress_profile: $("ms-egress").value.trim() || "direct",
+            poll_interval_sec: mins * 60,
+            enabled: $("ms-enabled").checked,
+            full_text: $("ms-fulltext").checked,
+            auto_heal: $("ms-autoheal").checked,
+            proxy_media: $("ms-proxy").checked,
+          }),
+        });
+        toast("设置已更新");
+        closeModal();
+        loadSources();
+      } catch (e) {
+        toast("更新失败: " + e.message);
+      }
+    });
+  }
+
+  function openPushInfoModal(sourceID) {
+    const src = state.sources.find((x) => x.id === sourceID);
+    if (!src) return;
+    const ingestURL = `${state.publicURL}/api/v1/ingest/${src.id}`;
+    const snippet = `curl -X POST "${ingestURL}" \\\n  -H "Authorization: Bearer ${src.push_token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"items":[{"title":"测试推送条目","canonical_url":"https://example.com/1","summary":"来自边缘扩展或外部适配器"}]}'`;
+    openModal(
+      `Push 源接入指南 · ${src.name}`,
+      `<div class="form-row"><label>Source ID（用于 Edge Companion 浏览器扩展）</label><input type="text" readonly value="${esc(src.id)}" /></div>
+       <div class="form-row"><label>Push Token</label><input type="text" readonly value="${esc(src.push_token)}" /></div>
+       <div class="form-row"><label>Webhook / Curl 示例</label><textarea rows="6" readonly class="code-area">${esc(snippet)}</textarea></div>`
+    );
+  }
 
   async function openItemsModal(sourceID) {
     const res = await api(`/api/v1/sources/${sourceID}/items?limit=30`);

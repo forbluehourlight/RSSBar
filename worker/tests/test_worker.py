@@ -281,3 +281,55 @@ def test_fastapi_health_and_auth() -> None:
     # Unauthorized without bearer token
     r_unauth = client.post("/v1/fetch", json={"url": "https://example.com"})
     assert r_unauth.status_code == 401
+
+
+def test_python_l1_native_feed_sitemap_chinese_dates_and_waf() -> None:
+    from app.extractors.adaptive import _normalize_date
+    from app.fetchers.http_tls import detect_block_or_spa
+
+    # 1. Python L1 fallback RSS 2.0 parsing
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>WAF Protected RSS</title>
+      <item>
+        <title>Escalated RSS Item</title>
+        <link>/story/42</link>
+        <pubDate>Thu, 10 Dec 2026 07:00:00 +0000</pubDate>
+        <description>Parsed cleanly after L0 escalated to L1 curl_cffi.</description>
+      </item>
+    </channel></rss>"""
+    rss_page = FetchedPage(url="https://waf.example.com/feed", final_url="https://waf.example.com/feed", status_code=200, html=rss_xml)
+    items, _, _ = execute_recipe(rss_page, {"extract": {"strategy": "native_feed"}})
+    assert len(items) == 1
+    assert items[0].title == "Escalated RSS Item"
+    assert items[0].canonical_url == "https://waf.example.com/story/42"
+
+    # 2. Python L1 fallback Google News Sitemap parsing
+    sm_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+      <url>
+        <loc>https://waf.example.com/news/99</loc>
+        <news:news>
+          <news:publication><news:name>WAF Daily</news:name></news:publication>
+          <news:publication_date>2026-12-10T08:15:00Z</news:publication_date>
+          <news:title>News Sitemap via L1</news:title>
+        </news:news>
+      </url>
+    </urlset>"""
+    sm_page = FetchedPage(url="https://waf.example.com/news.xml", final_url="https://waf.example.com/news.xml", status_code=200, html=sm_xml)
+    sm_items, _, _ = execute_recipe(sm_page, {"extract": {"strategy": "sitemap"}})
+    assert len(sm_items) == 1
+    assert sm_items[0].title == "News Sitemap via L1"
+    assert sm_items[0].author == "WAF Daily"
+
+    # 3. Chinese absolute & relative dates
+    assert _normalize_date("2026年12月10日 14:30").startswith("2026-12-10T14:30:00")
+    assert _normalize_date("2小时前") != ""
+    assert _normalize_date("30分钟前") != ""
+    assert _normalize_date("昨天") != ""
+    assert _normalize_date("3 hours ago") != ""
+
+    # 4. 2026 WAF interstitial detection (like 36Kr __waf_verification_challenge / Aliyun acw_sc__v2)
+    blocked, needs_js = detect_block_or_spa(200, {}, '<script id="__waf_verification_challenge">{}</script>')
+    assert blocked.startswith("waf_interstitial") and needs_js is True
+    blocked2, needs_js2 = detect_block_or_spa(200, {}, "<script>var acw_sc__v2='abc';</script>")
+    assert blocked2.startswith("waf_interstitial") and needs_js2 is True

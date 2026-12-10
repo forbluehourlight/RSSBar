@@ -23,7 +23,7 @@ import (
 type FetchOutcome struct {
 	SourceID    string `json:"source_id"`
 	Level       string `json:"level"`
-	Status      string `json:"status"` // ok | not_modified | healed | error
+	Status      string `json:"status"` // ok | not_modified | healed | error | skipped
 	ItemsFound  int    `json:"items_found"`
 	ItemsNew    int    `json:"items_new"`
 	LatencyMs   int64  `json:"latency_ms"`
@@ -33,7 +33,7 @@ type FetchOutcome struct {
 }
 
 // Scheduler orchestrates asynchronous polling, per-domain rate limiting,
-// L0-to-L3 escalation, adaptive backoff, and AI self-healing.
+// L0-to-L3 escalation, adaptive backoff, full-text hydration of NEW items only, and AI self-healing.
 type Scheduler struct {
 	cfg       config.Config
 	store     *db.Store
@@ -74,7 +74,6 @@ func (s *Scheduler) Start(ctx context.Context) {
 	log.Printf("[scheduler] started (tick=%s, max_concurrency=%d, domain_interval=%s)",
 		tick, cap(s.sem), s.cfg.DomainMinInterval)
 
-	// Run one immediate check shortly after startup.
 	s.runDueOnce(ctx)
 
 	for {
@@ -89,6 +88,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 }
 
 func (s *Scheduler) runDueOnce(ctx context.Context) {
+	s.pruneDomainHits()
 	due, err := s.store.ListDueSources(ctx, time.Now().UTC(), cap(s.sem)*2)
 	if err != nil {
 		log.Printf("[scheduler] list due sources error: %v", err)
@@ -96,16 +96,13 @@ func (s *Scheduler) runDueOnce(ctx context.Context) {
 	}
 	for _, src := range due {
 		srcCopy := src
-		if _, loaded := s.inflight.LoadOrStore(srcCopy.ID, true); loaded {
+		if _, busy := s.inflight.Load(srcCopy.ID); busy {
 			continue
 		}
 		select {
 		case s.sem <- struct{}{}:
 			go func() {
-				defer func() {
-					<-s.sem
-					s.inflight.Delete(srcCopy.ID)
-				}()
+				defer func() { <-s.sem }()
 				runCtx, cancel := context.WithTimeout(ctx, s.cfg.WorkerTimeout+15*time.Second)
 				defer cancel()
 				out := s.FetchSource(runCtx, &srcCopy)
@@ -113,14 +110,13 @@ func (s *Scheduler) runDueOnce(ctx context.Context) {
 					srcCopy.ID[:8], srcCopy.Slug, out.Level, out.Status, out.ItemsFound, out.ItemsNew, out.LatencyMs)
 			}()
 		default:
-			// All worker slots busy; leave remaining sources for next tick.
-			s.inflight.Delete(srcCopy.ID)
 			return
 		}
 	}
 }
 
-// FetchSource executes the full L0 -> Worker (L1/L2/L3) -> AI Self-Heal pipeline for a single source.
+// FetchSource executes the full L0 -> Worker (L1/L2/L3) -> New-Item FullText -> AI Self-Heal pipeline
+// with per-source concurrency protection so manual & scheduled runs never race.
 func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcome {
 	start := time.Now()
 	if src.Type != db.SourceTypeWeb {
@@ -130,6 +126,16 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			Status:   "ok",
 		}
 	}
+
+	if _, alreadyRunning := s.inflight.LoadOrStore(src.ID, true); alreadyRunning {
+		return FetchOutcome{
+			SourceID: src.ID,
+			Level:    src.CurrentLevel,
+			Status:   "skipped",
+			Error:    "fetch already in progress for this source",
+		}
+	}
+	defer s.inflight.Delete(src.ID)
 
 	s.waitDomainLimit(ctx, src.URL)
 
@@ -141,10 +147,10 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 		}
 	}
 
-	creds := s.resolveCredentials(ctx, src.URL)
-	proxyURL := s.resolveProxyURL(src, creds)
+	creds := s.ResolveCredentials(ctx, src.URL)
+	proxyURL := s.ResolveProxyURL(src, creds)
 
-	// Step 1: Try ultra-lightweight L0 in pure Go if strategy is native_feed or sitemap and no proxy override forces worker.
+	// Step 1: Try ultra-lightweight L0 in pure Go if strategy is native_feed or sitemap and no proxy forces worker.
 	if rec != nil && (rec.Extract.Strategy == "native_feed" || rec.Extract.Strategy == "sitemap") &&
 		(rec.Fetch.MinLevel == "" || rec.Fetch.MinLevel == "L0") && proxyURL == "" {
 		headers := buildAuthHeaders(rec.Fetch.Headers, creds)
@@ -167,12 +173,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 				}
 			}
 
-			items := l0Res.Items
-			// Optional full-text hydration via Python worker if requested and items lack body HTML.
-			if src.FullText && s.worker != nil && len(items) > 0 {
-				items = s.hydrateFullTextIfNeeded(ctx, items, creds, proxyURL)
-			}
-
+			items := s.hydrateOnlyNewItems(ctx, src, l0Res.Items, creds, proxyURL)
 			inserted, err := s.store.UpsertItems(ctx, src.ID, items)
 			if err == nil {
 				nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, inserted > 0, false)
@@ -183,7 +184,6 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 				}
 			}
 		}
-		// If L0 failed (e.g. 403 WAF / TLS block), fall through to Python Worker (L1+)!
 		log.Printf("[scheduler] L0 failed for %s (%v), escalating to Python worker L1+", src.Slug, l0Err)
 	}
 
@@ -192,12 +192,14 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 		return s.recordErrorOutcome(ctx, src, "L0", "worker unavailable and L0 failed", start)
 	}
 
+	// Pass full_text=false to worker /v1/fetch so we filter NEW items against SQLite first
+	// and only run /v1/fulltext on truly unseen articles!
 	fetchResp, err := s.worker.Fetch(ctx, workerclient.FetchRequest{
 		URL:          src.URL,
 		RecipeYAML:   src.RecipeYAML,
 		ETag:         src.ETag,
 		LastModified: src.LastModified,
-		FullText:     src.FullText,
+		FullText:     false,
 		Credentials:  creds,
 		ProxyURL:     proxyURL,
 	})
@@ -218,7 +220,6 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			minItems = rec.Health.MinItems
 		}
 		if fetchResp.Status == "ok" && len(fetchResp.Items) >= minItems {
-			// If Scrapling-inspired adaptive fingerprinting relocated elements, persist the updated recipe!
 			if fetchResp.AdaptiveRelocated && strings.TrimSpace(fetchResp.UpdatedRecipeYAML) != "" {
 				_, _ = s.store.UpdateSourceRecipe(ctx, src.ID, fetchResp.UpdatedRecipeYAML, fetchResp.LevelUsed, "adaptive_relocate")
 			}
@@ -226,6 +227,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			for _, wi := range fetchResp.Items {
 				dbItems = append(dbItems, wi.ToDBItem())
 			}
+			dbItems = s.hydrateOnlyNewItems(ctx, src, dbItems, creds, proxyURL)
 			inserted, upErr := s.store.UpsertItems(ctx, src.ID, dbItems)
 			if upErr == nil {
 				nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, inserted > 0, false)
@@ -253,7 +255,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 	if rec != nil && rec.Health.FailThresholdToHeal > 0 {
 		healThreshold = rec.Health.FailThresholdToHeal
 	}
-	if src.AutoHeal && src.ConsecutiveErrors+1 >= healThreshold && strings.TrimSpace(src.RecipeYAML) != "" {
+	if src.AutoHeal && src.ConsecutiveErrors+1 >= healThreshold {
 		log.Printf("[scheduler] triggering AI auto-heal for source=%s (errors=%d, reason=%s)", src.Slug, src.ConsecutiveErrors+1, failReason)
 		healResp, hErr := s.worker.Heal(ctx, workerclient.HealRequest{
 			URL:           src.URL,
@@ -272,6 +274,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			for _, wi := range healResp.PreviewItems {
 				dbItems = append(dbItems, wi.ToDBItem())
 			}
+			dbItems = s.hydrateOnlyNewItems(ctx, src, dbItems, creds, proxyURL)
 			inserted, _ := s.store.UpsertItems(ctx, src.ID, dbItems)
 			totalLat := time.Since(start).Milliseconds()
 			nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, inserted > 0, false)
@@ -321,7 +324,6 @@ func (s *Scheduler) computeAdaptiveInterval(currentSec int, hadNewItems bool, ha
 		next = next * 1.25
 	}
 
-	// Add ±15% jitter to prevent robotic thundering-herd polling signatures.
 	jitter := 0.85 + rand.Float64()*0.30
 	next = next * jitter
 
@@ -365,7 +367,19 @@ func (s *Scheduler) waitDomainLimit(ctx context.Context, targetURL string) {
 	}
 }
 
-func (s *Scheduler) resolveCredentials(ctx context.Context, targetURL string) *db.CredentialPayload {
+func (s *Scheduler) pruneDomainHits() {
+	cutoff := time.Now().Add(-1 * time.Hour)
+	s.domainMu.Lock()
+	defer s.domainMu.Unlock()
+	for k, t := range s.domainHit {
+		if t.Before(cutoff) {
+			delete(s.domainHit, k)
+		}
+	}
+}
+
+// ResolveCredentials decrypts matching domain or root-domain BYOC credentials from the AES-256-GCM Vault.
+func (s *Scheduler) ResolveCredentials(ctx context.Context, targetURL string) *db.CredentialPayload {
 	u, err := url.Parse(targetURL)
 	if err != nil || u.Hostname() == "" {
 		return nil
@@ -391,14 +405,15 @@ func (s *Scheduler) resolveCredentials(ctx context.Context, targetURL string) *d
 	return nil
 }
 
-func (s *Scheduler) resolveProxyURL(src *db.Source, creds *db.CredentialPayload) string {
+// ResolveProxyURL determines the egress proxy for a source (credential override -> source egress -> default residential proxy).
+func (s *Scheduler) ResolveProxyURL(src *db.Source, creds *db.CredentialPayload) string {
 	if creds != nil && creds.ProxyURL != "" {
 		return creds.ProxyURL
 	}
-	if strings.HasPrefix(src.EgressProfile, "proxy:") {
+	if src != nil && strings.HasPrefix(src.EgressProfile, "proxy:") {
 		return strings.TrimPrefix(src.EgressProfile, "proxy:")
 	}
-	if src.EgressProfile == "residential" && s.cfg.DefaultProxy != "" {
+	if src != nil && src.EgressProfile == "residential" && s.cfg.DefaultProxy != "" {
 		return s.cfg.DefaultProxy
 	}
 	return ""
@@ -420,35 +435,44 @@ func buildAuthHeaders(base map[string]string, creds *db.CredentialPayload) map[s
 	return out
 }
 
-func (s *Scheduler) hydrateFullTextIfNeeded(ctx context.Context, items []db.Item, creds *db.CredentialPayload, proxyURL string) []db.Item {
-	// Cap full-text hydration per run to 5 newest items to protect lite VPS latency/bandwidth.
+// hydrateOnlyNewItems checks SQLite to find genuinely unseen items first,
+// then hydrates full-text via the worker's dedicated /v1/fulltext endpoint (max 5 new items/run).
+func (s *Scheduler) hydrateOnlyNewItems(ctx context.Context, src *db.Source, items []db.Item, creds *db.CredentialPayload, proxyURL string) []db.Item {
+	if !src.FullText || s.worker == nil || len(items) == 0 {
+		return items
+	}
+	newOnes := s.store.FilterNewItems(ctx, src.ID, items)
+	if len(newOnes) == 0 {
+		return items
+	}
+	newSet := make(map[string]bool, len(newOnes))
+	for _, it := range newOnes {
+		newSet[db.CanonicalizeURL(it.CanonicalURL)] = true
+	}
+
 	hydrated := 0
 	for i := range items {
 		if hydrated >= 5 {
 			break
 		}
-		if items[i].CanonicalURL == "" || len([]rune(items[i].ContentText)) > 500 {
+		canon := db.CanonicalizeURL(items[i].CanonicalURL)
+		if canon == "" || !newSet[canon] || len([]rune(items[i].ContentText)) > 600 {
 			continue
 		}
-		// Build a minimal single-page full-text call using worker /v1/fetch? Actually we leave heavy full-text
-		// inside worker Fetch when FullText=true; for L0 items with short summaries, invoke worker Fetch with a single-item hydration recipe.
 		hydrated++
-		singleRecipe := fmt.Sprintf("id: fulltext\nversion: 1\nmatch:\n  url: %q\nfetch:\n  min_level: L1\nextract:\n  strategy: native_feed\nenrich:\n  full_text: true\n", items[i].CanonicalURL)
-		resp, err := s.worker.Fetch(ctx, workerclient.FetchRequest{
+		resp, err := s.worker.FullText(ctx, workerclient.FullTextRequest{
 			URL:         items[i].CanonicalURL,
-			RecipeYAML:  singleRecipe,
-			FullText:    true,
 			Credentials: creds,
 			ProxyURL:    proxyURL,
 		})
-		if err == nil && resp != nil && len(resp.Items) > 0 && resp.Items[0].ContentHTML != "" {
-			items[i].ContentHTML = resp.Items[0].ContentHTML
-			items[i].ContentText = resp.Items[0].ContentText
-			if items[i].Author == "" {
-				items[i].Author = resp.Items[0].Author
+		if err == nil && resp != nil && resp.ContentHTML != "" {
+			items[i].ContentHTML = resp.ContentHTML
+			items[i].ContentText = resp.ContentText
+			if items[i].Author == "" && resp.Author != "" {
+				items[i].Author = resp.Author
 			}
-			if items[i].ImageURL == "" {
-				items[i].ImageURL = resp.Items[0].ImageURL
+			if items[i].ImageURL == "" && resp.ImageURL != "" {
+				items[i].ImageURL = resp.ImageURL
 			}
 		}
 	}

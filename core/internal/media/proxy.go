@@ -1,12 +1,15 @@
 package media
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,14 +25,16 @@ import (
 
 var imgSrcRe = regexp.MustCompile(`(?i)(<img\b[^>]*?\bsrc\s*=\s*["'])(https?://[^"']+)(["'])`)
 
-// Proxy provides HMAC-signed anti-hotlink media proxying with a bounded disk LRU cache.
+// Proxy provides HMAC-signed anti-hotlink media proxying with SSRF protection,
+// strict XSS/MIME sandboxing, and a bounded disk LRU cache.
 type Proxy struct {
-	vault      *crypto.Vault
-	publicURL  string
-	cacheDir   string
-	maxBytes   int64
-	httpClient *http.Client
-	mu         sync.Mutex
+	vault           *crypto.Vault
+	publicURL       string
+	cacheDir        string
+	maxBytes        int64
+	allowPrivateNet bool
+	httpClient      *http.Client
+	mu              sync.Mutex
 }
 
 type cacheMeta struct {
@@ -43,14 +48,98 @@ func NewProxy(vault *crypto.Vault, publicURL, cacheDir string, maxMB int64) *Pro
 		maxMB = 256
 	}
 	_ = os.MkdirAll(cacheDir, 0o755)
-	return &Proxy{
+	p := &Proxy{
 		vault:     vault,
 		publicURL: strings.TrimRight(publicURL, "/"),
 		cacheDir:  cacheDir,
 		maxBytes:  maxMB * 1024 * 1024,
-		httpClient: &http.Client{
-			Timeout: 20 * time.Second,
+	}
+	p.httpClient = &http.Client{
+		Timeout: 20 * time.Second,
+		Transport: &http.Transport{
+			DialContext:           p.safeDialContext,
+			MaxIdleConns:          16,
+			IdleConnTimeout:       30 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
 		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many media redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return errors.New("unsupported redirect scheme")
+			}
+			return nil
+		},
+	}
+	return p
+}
+
+// SetAllowPrivateNet permits loopback/private upstream fetches (intended ONLY for local tests).
+func (p *Proxy) SetAllowPrivateNet(allow bool) {
+	p.allowPrivateNet = allow
+}
+
+func (p *Proxy) safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	if p.allowPrivateNet {
+		return dialer.DialContext(ctx, network, addr)
+	}
+
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	for _, ipAddr := range ips {
+		if isBlockedIP(ipAddr.IP) {
+			return nil, fmt.Errorf("blocked SSRF target IP %s for host %s", ipAddr.IP.String(), host)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP resolved for host %s", host)
+	}
+	return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+}
+
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	// Explicit cloud metadata & CGNAT (100.64.0.0/10) check.
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 169 && ip4[1] == 254 {
+			return true
+		}
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedMediaMIME(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+	if strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/") {
+		return true
+	}
+	return ct == "application/octet-stream"
+}
+
+func setSafeMediaHeaders(w http.ResponseWriter, ct string) {
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// Strict sandbox CSP prevents any active script execution if an SVG/media file is opened directly.
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'")
+	if strings.Contains(strings.ToLower(ct), "svg") {
+		w.Header().Set("Content-Disposition", "attachment")
 	}
 }
 
@@ -123,14 +212,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Try disk cache first.
 	if metaRaw, err := os.ReadFile(metaPath); err == nil {
 		var meta cacheMeta
-		if json.Unmarshal(metaRaw, &meta) == nil {
+		if json.Unmarshal(metaRaw, &meta) == nil && isAllowedMediaMIME(meta.ContentType) {
 			if body, err := os.ReadFile(dataPath); err == nil {
 				now := time.Now()
 				_ = os.Chtimes(dataPath, now, now)
-				if meta.ContentType != "" {
-					w.Header().Set("Content-Type", meta.ContentType)
-				}
-				w.Header().Set("Cache-Control", "public, max-age=86400")
+				setSafeMediaHeaders(w, meta.ContentType)
 				w.Header().Set("X-RSSBar-Cache", "HIT")
 				_, _ = w.Write(body)
 				return
@@ -153,6 +239,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
+		if strings.Contains(err.Error(), "blocked SSRF") {
+			http.Error(w, "blocked unsafe media target", http.StatusForbidden)
+			return
+		}
 		http.Error(w, "upstream media fetch failed", http.StatusBadGateway)
 		return
 	}
@@ -172,16 +262,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ct == "" {
 		ct = http.DetectContentType(body)
 	}
+	if !isAllowedMediaMIME(ct) {
+		http.Error(w, "disallowed upstream media content-type", http.StatusUnsupportedMediaType)
+		return
+	}
 
-	// Store in disk cache asynchronously/safely.
 	go p.writeCache(dataPath, metaPath, body, cacheMeta{
 		ContentType: ct,
 		OriginalURL: mediaURL,
 		CachedAt:    time.Now().Unix(),
 	})
 
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	setSafeMediaHeaders(w, ct)
 	w.Header().Set("X-RSSBar-Cache", "MISS")
 	_, _ = w.Write(body)
 }

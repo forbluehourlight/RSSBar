@@ -141,6 +141,25 @@ type HealResponse struct {
 	Error           string       `json:"error,omitempty"`
 }
 
+// FullTextRequest extracts clean article body HTML/text via Trafilatura / Readability.
+type FullTextRequest struct {
+	URL         string                `json:"url"`
+	Credentials *db.CredentialPayload `json:"credentials,omitempty"`
+	ProxyURL    string                `json:"proxy_url,omitempty"`
+}
+
+type FullTextResponse struct {
+	URL         string `json:"url"`
+	Title       string `json:"title,omitempty"`
+	Author      string `json:"author,omitempty"`
+	PublishedAt string `json:"published_at,omitempty"`
+	ImageURL    string `json:"image_url,omitempty"`
+	ContentHTML string `json:"content_html,omitempty"`
+	ContentText string `json:"content_text,omitempty"`
+	Extractor   string `json:"extractor,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
 // HealthResponse reflects worker capabilities & active escalation tiers.
 type HealthResponse struct {
 	Status          string         `json:"status"`
@@ -198,6 +217,14 @@ func (c *Client) Discover(ctx context.Context, req DiscoverRequest) (*DiscoverRe
 func (c *Client) Heal(ctx context.Context, req HealRequest) (*HealResponse, error) {
 	var resp HealResponse
 	if err := c.postJSON(ctx, "/v1/heal", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) FullText(ctx context.Context, req FullTextRequest) (*FullTextResponse, error) {
+	var resp FullTextResponse
+	if err := c.postJSON(ctx, "/v1/fulltext", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
