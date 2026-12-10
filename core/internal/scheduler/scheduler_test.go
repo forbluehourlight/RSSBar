@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -214,4 +215,74 @@ func TestSocialAuthExpiredHITLAlertAndAutoRevive(t *testing.T) {
 	if len(dueAfter) != 1 {
 		t.Fatalf("expected revived source back in due queue, got %d", len(dueAfter))
 	}
+}
+
+func TestDomainInterleaveAndContinuousBacklogDrain(t *testing.T) {
+	// 1. Verify interleaveByDomain spreads same-host sources round-robin
+	mixed := []db.Source{
+		{ID: "a1", URL: "https://alpha.example/1"},
+		{ID: "a2", URL: "https://alpha.example/2"},
+		{ID: "a3", URL: "https://alpha.example/3"},
+		{ID: "b1", URL: "https://beta.example/1"},
+		{ID: "c1", URL: "https://gamma.example/1"},
+	}
+	ordered := interleaveByDomain(mixed)
+	if len(ordered) != 5 || ordered[0].ID != "a1" || ordered[1].ID != "b1" || ordered[2].ID != "c1" {
+		t.Fatalf("unexpected interleaved order: %+v", ordered)
+	}
+
+	// 2. Verify continuous drain clears 24 due L0 feeds well within 2s even with a 30s tick!
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Fast</title><item><title>Hello</title><link>https://fast.test/1</link></item></channel></rss>`))
+	}))
+	defer feedSrv.Close()
+
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	for i := 0; i < 24; i++ {
+		u := fmt.Sprintf("%s/feed-%d.xml", feedSrv.URL, i)
+		src := &db.Source{
+			Name:         fmt.Sprintf("Feed %d", i),
+			Type:         db.SourceTypeWeb,
+			URL:          u,
+			Enabled:      true,
+			CurrentLevel: "L0",
+			RecipeYAML:   fmt.Sprintf("id: f-%d\nversion: 1\nmatch:\n  url: %s\nfetch:\n  min_level: L0\nextract:\n  strategy: native_feed\n", i, u),
+		}
+		if err := store.CreateSource(context.Background(), src, "initial"); err != nil {
+			t.Fatalf("CreateSource %d: %v", i, err)
+		}
+	}
+
+	cfg := config.Load()
+	cfg.SchedulerTick = 30 * time.Second
+	cfg.L0Concurrency = 8
+	cfg.MaxConcurrentFetch = 4
+	cfg.DomainMinInterval = 0
+	sched := New(cfg, store, crypto.NewVault("drain-sec"), ingest.NewL0Fetcher(), nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go sched.Start(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srcs, _ := store.ListSources(context.Background())
+		done := 0
+		for _, s := range srcs {
+			if s.LastStatus == "ok" && s.ItemCount == 1 {
+				done++
+			}
+		}
+		if done == 24 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("continuous drain did not finish all 24 due L0 sources within 3s")
 }

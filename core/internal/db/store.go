@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,10 +24,11 @@ var slugCleanRe = regexp.MustCompile(`[^a-z0-9-]+`)
 
 // Store manages persistent SQLite WAL storage for RSSBar.
 type Store struct {
-	db *sql.DB
+	db         *sql.DB
+	logWriteCt atomic.Uint64
 }
 
-// Open initializes a SQLite database with WAL mode, foreign keys, and schema migrations.
+// Open initializes a SQLite database with WAL mode, foreign keys, tuned low-RAM VPS pragmas, and schema migrations.
 func Open(dbPath string) (*Store, error) {
 	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
@@ -35,7 +37,7 @@ func Open(dbPath string) (*Store, error) {
 	}
 	dsn := dbPath
 	if dbPath != ":memory:" {
-		dsn = fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", dbPath)
+		dsn = fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)&_pragma=mmap_size(33554432)", dbPath)
 	}
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -121,6 +123,7 @@ CREATE TABLE IF NOT EXISTS items (
 
 CREATE INDEX IF NOT EXISTS idx_items_source_pub ON items(source_id, published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_items_hash ON items(content_hash);
+CREATE INDEX IF NOT EXISTS idx_items_source_hash ON items(source_id, content_hash);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
 	item_id UNINDEXED,
@@ -573,19 +576,30 @@ func (s *Store) RecordFetchResult(ctx context.Context, sourceID, level, status, 
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		sourceID, level, status, itemsFound, itemsNew, latencyMs, errMsg, now,
 	)
-	// Prune old fetch logs to keep SQLite tiny on 1C1G VPS.
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM fetch_logs WHERE created_at < ?`, now.Add(-14*24*time.Hour))
+	// Periodically prune old fetch logs (1 in every 64 writes) to avoid extra DELETE scans on every fetch.
+	if s.logWriteCt.Add(1)%64 == 0 {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM fetch_logs WHERE created_at < ?`, now.Add(-14*24*time.Hour))
+	}
 	return nil
 }
 
-// FilterNewItems returns the subset of candidate items that do not yet exist in SQLite for sourceID.
-// Used before full-text hydration so we never waste bandwidth re-scraping already-archived articles.
+// FilterNewItems returns the subset of candidate items that do not yet exist in SQLite for sourceID
+// using a single batched SQL lookup instead of N per-item queries.
 func (s *Store) FilterNewItems(ctx context.Context, sourceID string, items []Item) []Item {
 	if len(items) == 0 {
 		return nil
 	}
-	var out []Item
-	for _, it := range items {
+	type candKey struct {
+		guid string
+		hash string
+	}
+	keys := make([]candKey, len(items))
+	guids := make([]any, 0, len(items))
+	hashes := make([]any, 0, len(items))
+	seenG := make(map[string]struct{}, len(items))
+	seenH := make(map[string]struct{}, len(items))
+
+	for i, it := range items {
 		canon := CanonicalizeURL(it.CanonicalURL)
 		guid := it.GUID
 		if guid == "" {
@@ -599,30 +613,80 @@ func (s *Store) FilterNewItems(ctx context.Context, sourceID string, items []Ite
 		if hash == "" {
 			hash = ComputeItemHash(it.Title, canon, it.ContentText)
 		}
-		var exists int
-		err := s.db.QueryRowContext(ctx, `SELECT 1 FROM items WHERE source_id = ? AND (guid = ? OR content_hash = ?) LIMIT 1`, sourceID, guid, hash).Scan(&exists)
-		if errors.Is(err, sql.ErrNoRows) {
-			out = append(out, it)
+		keys[i] = candKey{guid: guid, hash: hash}
+		if _, ok := seenG[guid]; !ok {
+			seenG[guid] = struct{}{}
+			guids = append(guids, guid)
 		}
+		if _, ok := seenH[hash]; !ok {
+			seenH[hash] = struct{}{}
+			hashes = append(hashes, hash)
+		}
+	}
+
+	existingG := make(map[string]struct{}, len(guids))
+	existingH := make(map[string]struct{}, len(hashes))
+	args := make([]any, 0, 1+len(guids)+len(hashes))
+	args = append(args, sourceID)
+	args = append(args, guids...)
+	args = append(args, hashes...)
+	query := fmt.Sprintf(
+		`SELECT guid, content_hash FROM items WHERE source_id = ? AND (guid IN (%s) OR content_hash IN (%s))`,
+		sqlPlaceholders(len(guids)),
+		sqlPlaceholders(len(hashes)),
+	)
+	if rows, err := s.db.QueryContext(ctx, query, args...); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var g, h string
+			if rows.Scan(&g, &h) == nil {
+				existingG[g] = struct{}{}
+				existingH[h] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]Item, 0, len(items))
+	for i, it := range items {
+		if _, ok := existingG[keys[i].guid]; ok {
+			continue
+		}
+		if _, ok := existingH[keys[i].hash]; ok {
+			continue
+		}
+		out = append(out, it)
 	}
 	return out
 }
 
-// UpsertItems deduplicates and inserts items into the persistent store + FTS5 index,
-// pruning items beyond the per-source retention cap (500) to protect tiny VPS disks.
-// Returns the count of newly inserted items.
+func sqlPlaceholders(n int) string {
+	if n <= 0 {
+		return "''"
+	}
+	var b strings.Builder
+	b.Grow(n * 2)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+	}
+	return b.String()
+}
+
+// UpsertItems deduplicates and inserts items into the persistent store + FTS5 index
+// using a single batched duplicate lookup inside the transaction, pruning beyond 500 items per source.
 func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) (int, error) {
 	if len(items) == 0 {
 		return 0, nil
 	}
 	now := time.Now().UTC()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
+	normalized := make([]Item, 0, len(items))
+	hashes := make([]any, 0, len(items))
+	guids := make([]any, 0, len(items))
+	batchSeenH := make(map[string]struct{}, len(items))
+	batchSeenG := make(map[string]struct{}, len(items))
 
-	inserted := 0
 	for _, it := range items {
 		it.Title = strings.TrimSpace(it.Title)
 		if it.Title == "" {
@@ -639,9 +703,57 @@ func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) 
 		if it.ContentHash == "" {
 			it.ContentHash = ComputeItemHash(it.Title, it.CanonicalURL, it.ContentText)
 		}
-		// Skip duplicate content_hash under the same source even if upstream rotated GUID format.
-		var dup int
-		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM items WHERE source_id = ? AND content_hash = ? LIMIT 1`, sourceID, it.ContentHash).Scan(&dup); err == nil {
+		if _, dup := batchSeenH[it.ContentHash]; dup {
+			continue
+		}
+		if _, dup := batchSeenG[it.GUID]; dup {
+			continue
+		}
+		batchSeenH[it.ContentHash] = struct{}{}
+		batchSeenG[it.GUID] = struct{}{}
+		normalized = append(normalized, it)
+		hashes = append(hashes, it.ContentHash)
+		guids = append(guids, it.GUID)
+	}
+	if len(normalized) == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	// Single batched lookup for already-existing GUIDs & content hashes!
+	existingG := make(map[string]struct{}, len(guids))
+	existingH := make(map[string]struct{}, len(hashes))
+	qArgs := make([]any, 0, 1+len(guids)+len(hashes))
+	qArgs = append(qArgs, sourceID)
+	qArgs = append(qArgs, guids...)
+	qArgs = append(qArgs, hashes...)
+	dupQuery := fmt.Sprintf(
+		`SELECT guid, content_hash FROM items WHERE source_id = ? AND (guid IN (%s) OR content_hash IN (%s))`,
+		sqlPlaceholders(len(guids)),
+		sqlPlaceholders(len(hashes)),
+	)
+	if rows, qErr := tx.QueryContext(ctx, dupQuery, qArgs...); qErr == nil {
+		for rows.Next() {
+			var g, h string
+			if rows.Scan(&g, &h) == nil {
+				existingG[g] = struct{}{}
+				existingH[h] = struct{}{}
+			}
+		}
+		rows.Close()
+	}
+
+	inserted := 0
+	for _, it := range normalized {
+		if _, ok := existingG[it.GUID]; ok {
+			continue
+		}
+		if _, ok := existingH[it.ContentHash]; ok {
 			continue
 		}
 		if it.PublishedAt.IsZero() {

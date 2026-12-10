@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html as html_lib
 import logging
 import re
 from collections import Counter
@@ -709,10 +710,15 @@ def _normalize_date(raw: str) -> str:
     return ""
 
 
+_SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", re.I | re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
 def _strip_text(html_or_text: str) -> str:
     if not html_or_text:
         return ""
     if "<" not in html_or_text:
-        return " ".join(html_or_text.split())
-    soup = BeautifulSoup(html_or_text, "lxml")
-    return " ".join(soup.get_text(" ", strip=True).split())
+        return " ".join(html_lib.unescape(html_or_text).split()) if "&" in html_or_text else " ".join(html_or_text.split())
+    cleaned = _SCRIPT_STYLE_RE.sub(" ", html_or_text)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    return " ".join(html_lib.unescape(cleaned).split())

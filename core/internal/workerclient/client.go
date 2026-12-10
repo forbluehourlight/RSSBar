@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -24,11 +25,22 @@ func New(baseURL, token string, timeout time.Duration) *Client {
 	if timeout <= 0 {
 		timeout = 45 * time.Second
 	}
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 60 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
 		httpClient: &http.Client{
-			Timeout: timeout,
+			Timeout:   timeout,
+			Transport: transport,
 		},
 	}
 }
@@ -99,15 +111,18 @@ type FetchResponse struct {
 	LatencyMs         int64        `json:"latency_ms"`
 }
 
-// DiscoverRequest triggers One-Click URL-to-RSS (Protocol Probe -> L1/L2 -> AI Recipe Synthesis & Verification).
+// DiscoverRequest triggers One-Click URL-to-RSS (Protocol Probe -> L1/L2 -> Deterministic / Optional AI Recipe Synthesis).
 type DiscoverRequest struct {
-	URL         string                `json:"url"`
-	Hint        string                `json:"hint,omitempty"`
-	MinLevel    string                `json:"min_level,omitempty"`
-	FullText    bool                  `json:"full_text"`
-	ProxyMedia  bool                  `json:"proxy_media"`
-	Credentials *db.CredentialPayload `json:"credentials,omitempty"`
-	ProxyURL    string                `json:"proxy_url,omitempty"`
+	URL                   string                `json:"url"`
+	Hint                  string                `json:"hint,omitempty"`
+	MinLevel              string                `json:"min_level,omitempty"`
+	FullText              bool                  `json:"full_text"`
+	ProxyMedia            bool                  `json:"proxy_media"`
+	Credentials           *db.CredentialPayload `json:"credentials,omitempty"`
+	ProxyURL              string                `json:"proxy_url,omitempty"`
+	PrefetchedHTML        string                `json:"prefetched_html,omitempty"`
+	PrefetchedFinalURL    string                `json:"prefetched_final_url,omitempty"`
+	PrefetchedContentType string                `json:"prefetched_content_type,omitempty"`
 }
 
 type DiscoverResponse struct {
@@ -160,6 +175,17 @@ type FullTextResponse struct {
 	ContentText string `json:"content_text,omitempty"`
 	Extractor   string `json:"extractor,omitempty"`
 	Error       string `json:"error,omitempty"`
+}
+
+type BatchFullTextRequest struct {
+	URLs           []string              `json:"urls"`
+	Credentials    *db.CredentialPayload `json:"credentials,omitempty"`
+	ProxyURL       string                `json:"proxy_url,omitempty"`
+	MaxConcurrency int                   `json:"max_concurrency,omitempty"`
+}
+
+type BatchFullTextResponse struct {
+	Results []FullTextResponse `json:"results"`
 }
 
 type WeChatSearchRequest struct {
@@ -248,6 +274,14 @@ func (c *Client) Heal(ctx context.Context, req HealRequest) (*HealResponse, erro
 func (c *Client) FullText(ctx context.Context, req FullTextRequest) (*FullTextResponse, error) {
 	var resp FullTextResponse
 	if err := c.postJSON(ctx, "/v1/fulltext", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) FullTextBatch(ctx context.Context, req BatchFullTextRequest) (*BatchFullTextResponse, error) {
+	var resp BatchFullTextResponse
+	if err := c.postJSON(ctx, "/v1/fulltext/batch", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

@@ -392,3 +392,27 @@ async def test_zero_llm_mode_works_without_any_llm_config() -> None:
     assert res["used_ai"] is False
     assert len(res["items"]) == 2
     assert any("Zero-LLM deterministic mode" in n for n in res["validation_notes"])
+
+
+def test_discover_prefetched_html_zero_double_fetch_and_batch_fulltext() -> None:
+    """Verifies /v1/discover reuses Go L0 prefetched_html without re-downloading, and /v1/fulltext/batch schema works."""
+    app = create_app(Settings(llm_base_url="", llm_api_key="", llm_model="", profile="lite"))
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/discover",
+            json={
+                "url": "https://unreachable.invalid/news",
+                "prefetched_html": SAMPLE_NEXT_HTML,
+                "prefetched_final_url": "https://nextnews.example.com",
+                "prefetched_content_type": "text/html; charset=utf-8",
+            },
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["error"] == ""
+        assert body["strategy"] == "hydration_json"
+        assert len(body["preview_items"]) == 2
+
+        rb = client.post("/v1/fulltext/batch", json={"urls": []})
+        assert rb.status_code == 200
+        assert rb.json() == {"results": []}

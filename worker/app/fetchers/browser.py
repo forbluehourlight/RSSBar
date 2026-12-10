@@ -30,6 +30,9 @@ class BrowserPool:
         self._sem = asyncio.Semaphore(settings.max_browser_concurrency)
         self._tasks_run = 0
 
+    async def close(self) -> None:
+        return None
+
     async def fetch_l2_lightpanda(
         self,
         url: str,

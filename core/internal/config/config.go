@@ -30,6 +30,7 @@ type Config struct {
 
 	SchedulerEnabled    bool
 	SchedulerTick       time.Duration
+	L0Concurrency       int
 	MaxConcurrentFetch  int
 	DomainMinInterval   time.Duration
 	DefaultPollInterval time.Duration
@@ -77,7 +78,8 @@ func Load() Config {
 
 		SchedulerEnabled:    envBool("RSSBAR_SCHEDULER_ENABLED", true),
 		SchedulerTick:       time.Duration(envInt("RSSBAR_SCHEDULER_TICK_SECONDS", 30)) * time.Second,
-		MaxConcurrentFetch:  envInt("RSSBAR_MAX_CONCURRENT_FETCHES", 4),
+		L0Concurrency:       envInt("RSSBAR_L0_CONCURRENCY", 16),
+		MaxConcurrentFetch:  envInt("RSSBAR_MAX_CONCURRENT_FETCHES", 6),
 		DomainMinInterval:   time.Duration(envInt("RSSBAR_DOMAIN_MIN_INTERVAL_SECONDS", 3)) * time.Second,
 		DefaultPollInterval: time.Duration(envInt("RSSBAR_DEFAULT_POLL_MINUTES", 30)) * time.Minute,
 		MinPollInterval:     time.Duration(envInt("RSSBAR_MIN_POLL_MINUTES", 5)) * time.Minute,

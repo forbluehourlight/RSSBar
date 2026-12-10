@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import hmac
 import logging
 import time
@@ -14,8 +15,10 @@ from app.config import Settings, load_settings
 from app.extractors.adaptive import execute_recipe
 from app.extractors.fulltext import extract_full_text
 from app.fetchers.browser import BrowserPool, fetch_with_escalation
-from app.fetchers.http_tls import HAS_CURL_CFFI, fetch_l1_tls
+from app.fetchers.http_tls import HAS_CURL_CFFI, build_prefetched_page, close_http_pools, fetch_l1_tls
 from app.models.schemas import (
+    BatchFullTextRequest,
+    BatchFullTextResponse,
     DiscoverRequest,
     DiscoverResponse,
     FetchRequest,
@@ -39,7 +42,13 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     pool = BrowserPool(settings)
     synthesizer = RecipeSynthesizer(settings)
 
-    app = FastAPI(title="RSSBar Extraction & AI Worker", version="1.0.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        await close_http_pools()
+        await pool.close()
+
+    app = FastAPI(title="RSSBar Extraction & Adaptive Worker", version="1.1.0", lifespan=lifespan)
 
     def verify_token(authorization: Optional[str] = Header(default=None)) -> None:
         if not settings.worker_token:
@@ -163,7 +172,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 latency_ms=int((time.monotonic() - t0) * 1000),
             )
 
-        items, relocated, updated_rec = execute_recipe(page, rec_dict)
+        items, relocated, updated_rec = await asyncio.to_thread(execute_recipe, page, rec_dict)
 
         want_fulltext = req.full_text or bool(enrich_cfg.get("full_text"))
         if want_fulltext and items:
@@ -224,19 +233,33 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 error=sres.error,
             )
 
-        try:
-            page = await fetch_with_escalation(
-                req.url,
-                settings,
-                pool,
-                min_level=min_level,
-                max_level="L3b" if settings.browser_enabled else ("L2" if settings.lightpanda_cdp_url else "L1"),
-                headers=headers,
-                cookies=cookies,
-                proxy_url=proxy_url,
+        page = None
+        # Zero-double-fetch fast path: reuse clean HTML already fetched by Go L0 if not WAF/SPA-blocked.
+        if req.prefetched_html and min_level == "L1" and not cookies and not proxy_url:
+            cand = build_prefetched_page(
+                req_url=req.url,
+                final_url=req.prefetched_final_url or req.url,
+                content_type=req.prefetched_content_type,
+                html=req.prefetched_html,
+                level_used="L1",
             )
-        except Exception as exc:
-            return DiscoverResponse(error=f"fetch failed: {exc}")
+            if not cand.blocked_reason and not cand.needs_js:
+                page = cand
+
+        if page is None:
+            try:
+                page = await fetch_with_escalation(
+                    req.url,
+                    settings,
+                    pool,
+                    min_level=min_level,
+                    max_level="L3b" if settings.browser_enabled else ("L2" if settings.lightpanda_cdp_url else "L1"),
+                    headers=headers,
+                    cookies=cookies,
+                    proxy_url=proxy_url,
+                )
+            except Exception as exc:
+                return DiscoverResponse(error=f"fetch failed: {exc}")
 
         if page.status_code >= 400 or page.blocked_reason:
             hint = ""
@@ -315,23 +338,24 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         headers = req.credentials.headers if req.credentials else None
         cookies = req.credentials.cookies if req.credentials else ""
         proxy_url = req.proxy_url or settings.default_proxy
-        try:
-            page = await fetch_l1_tls(req.url, headers=headers, cookies=cookies, proxy_url=proxy_url)
-            if page.status_code >= 400:
-                return FullTextResponse(url=req.url, error=f"HTTP {page.status_code}")
-            ft = extract_full_text(page.html, page.final_url or req.url)
-            return FullTextResponse(
-                url=page.final_url or req.url,
-                title=ft.title,
-                author=ft.author,
-                published_at=ft.published_at,
-                image_url=ft.image_url,
-                content_html=ft.content_html,
-                content_text=ft.content_text,
-                extractor=ft.extractor,
-            )
-        except Exception as exc:
-            return FullTextResponse(url=req.url, error=str(exc))
+        return await _fetch_and_extract_fulltext(req.url, headers=headers, cookies=cookies, proxy_url=proxy_url)
+
+    @app.post("/v1/fulltext/batch", response_model=BatchFullTextResponse, dependencies=[Depends(verify_token)])
+    async def handle_fulltext_batch(req: BatchFullTextRequest) -> BatchFullTextResponse:
+        headers = req.credentials.headers if req.credentials else None
+        cookies = req.credentials.cookies if req.credentials else ""
+        proxy_url = req.proxy_url or settings.default_proxy
+        urls = [u for u in req.urls[:10] if u]
+        if not urls:
+            return BatchFullTextResponse(results=[])
+        sem = asyncio.Semaphore(max(1, min(req.max_concurrency, 6)))
+
+        async def run_one(u: str) -> FullTextResponse:
+            async with sem:
+                return await _fetch_and_extract_fulltext(u, headers=headers, cookies=cookies, proxy_url=proxy_url, timeout=10.0)
+
+        results = await asyncio.gather(*(run_one(u) for u in urls))
+        return BatchFullTextResponse(results=list(results))
 
     @app.post("/v1/social/wechat/search", dependencies=[Depends(verify_token)])
     async def handle_wechat_search(req: WeChatSearchRequest) -> dict[str, Any]:
@@ -410,6 +434,33 @@ def _build_social_recipe_yaml(
     return yaml.safe_dump(rec, sort_keys=False, allow_unicode=True)
 
 
+async def _fetch_and_extract_fulltext(
+    url: str,
+    *,
+    headers: Optional[dict[str, str]] = None,
+    cookies: str = "",
+    proxy_url: str = "",
+    timeout: float = 12.0,
+) -> FullTextResponse:
+    try:
+        page = await fetch_l1_tls(url, headers=headers, cookies=cookies, proxy_url=proxy_url, timeout=timeout)
+        if page.status_code >= 400:
+            return FullTextResponse(url=url, error=f"HTTP {page.status_code}")
+        ft = await asyncio.to_thread(extract_full_text, page.html, page.final_url or url)
+        return FullTextResponse(
+            url=page.final_url or url,
+            title=ft.title,
+            author=ft.author,
+            published_at=ft.published_at,
+            image_url=ft.image_url,
+            content_html=ft.content_html,
+            content_text=ft.content_text,
+            extractor=ft.extractor,
+        )
+    except Exception as exc:
+        return FullTextResponse(url=url, error=str(exc))
+
+
 async def _enrich_items_fulltext(
     items: list[WorkerItem],
     *,
@@ -417,25 +468,23 @@ async def _enrich_items_fulltext(
     cookies: str = "",
     proxy_url: str = "",
 ) -> None:
-    sem = asyncio.Semaphore(3)
+    sem = asyncio.Semaphore(4)
 
     async def enrich_one(item: WorkerItem) -> None:
         if not item.canonical_url or len(item.content_text) > 600:
             return
         async with sem:
             try:
-                page = await fetch_l1_tls(
+                res = await _fetch_and_extract_fulltext(
                     item.canonical_url, headers=headers, cookies=cookies, proxy_url=proxy_url, timeout=12.0
                 )
-                if page.status_code < 400 and page.html:
-                    ft = extract_full_text(page.html, page.final_url or item.canonical_url)
-                    if ft.content_html:
-                        item.content_html = ft.content_html
-                        item.content_text = ft.content_text
-                    if not item.author and ft.author:
-                        item.author = ft.author
-                    if not item.image_url and ft.image_url:
-                        item.image_url = ft.image_url
+                if res.content_html:
+                    item.content_html = res.content_html
+                    item.content_text = res.content_text
+                if not item.author and res.author:
+                    item.author = res.author
+                if not item.image_url and res.image_url:
+                    item.image_url = res.image_url
             except Exception as exc:
                 logger.debug("fulltext enrich failed for %s: %s", item.canonical_url, exc)
 

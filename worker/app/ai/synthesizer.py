@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -96,12 +97,18 @@ class RecipeSynthesizer:
         else:
             notes.append("Zero-LLM deterministic mode active (optional Cloud LLM not configured); running heuristic synthesizer")
 
-        # Path B: Deterministic zero-LLM heuristic synthesizer + sandbox verification.
-        heur = synthesize_heuristic_recipe(page, full_text=full_text, proxy_media=proxy_media)
+        # Path B: Deterministic zero-LLM heuristic synthesizer + sandbox verification (offloaded off event loop).
+        def _run_heuristic() -> tuple[Optional[dict[str, Any]], list[WorkerItem], bool, str]:
+            h = synthesize_heuristic_recipe(page, full_text=full_text, proxy_media=proxy_media)
+            if h is None:
+                return None, [], False, ""
+            h = compute_recipe_fingerprints(page.html, h)
+            its, _, h = execute_recipe(page, h)
+            valid, rsn = _validate_items(its, min_items=1)
+            return h, its, valid, rsn
+
+        heur, items, ok, reason = await asyncio.to_thread(_run_heuristic)
         if heur is not None:
-            heur = compute_recipe_fingerprints(page.html, heur)
-            items, _, heur = execute_recipe(page, heur)
-            ok, reason = _validate_items(items, min_items=1)
             if ok:
                 notes.append(f"Heuristic synthesizer verified {len(items)} items via strategy={heur['extract']['strategy']}")
                 return {

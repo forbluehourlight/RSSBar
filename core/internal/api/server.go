@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/forbluehourlight/RSSBar/core/internal/config"
@@ -460,82 +461,53 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		in.URL = "https://" + in.URL
 	}
 
-	// Step 1: L0 Protocol-First Probe (skip L0 for walled-garden/federated social URLs routed directly to Python Social Adapters).
+	// Step 1: L0 Protocol-First Fast Probe (skip L0 for walled-garden/federated social URLs routed directly to Python Social Adapters).
+	var prefetchedHTML, prefetchedFinalURL, prefetchedCT string
 	if !in.ForceAI && !isSocialAdapterURL(in.URL) && (in.MinLevel == "" || in.MinLevel == "auto" || in.MinLevel == "L0") {
-		probe, err := s.l0.ProbeWebsite(r.Context(), in.URL)
+		probe, err := s.l0.ProbeWebsiteFast(r.Context(), in.URL)
 		if err == nil && probe != nil {
-			// Prefer native feeds first!
-			for _, feedURL := range probe.NativeFeeds {
-				if l0Res, err := s.l0.FetchNativeFeed(r.Context(), feedURL, "", "", nil); err == nil && len(l0Res.Items) > 0 {
-					rec := recipe.Recipe{
-						ID:          db.MakeSlug(firstNonEmpty(l0Res.Title, probe.Title, hostOf(in.URL))),
-						Name:        firstNonEmpty(l0Res.Title, probe.Title, hostOf(in.URL)),
-						Description: firstNonEmpty(l0Res.Description, probe.Description),
-						Version:     1,
-						Match:       recipe.MatchSpec{URL: feedURL},
-						Fetch:       recipe.FetchSpec{MinLevel: "L0", MaxLevel: "L1", PollInterval: "adaptive"},
-						Extract:     recipe.ExtractSpec{Strategy: "native_feed"},
-						Enrich:      recipe.EnrichSpec{FullText: in.FullText, ProxyMedia: in.ProxyMedia, MaxItems: 30},
-						Health:      recipe.HealthSpec{MinItems: 1, AutoHeal: true},
-					}
-					rec.Normalize()
-					yml, _ := rec.ToYAML()
-					writeJSON(w, http.StatusOK, map[string]any{
-						"name":             rec.Name,
-						"description":      rec.Description,
-						"site_url":         firstNonEmpty(l0Res.SiteURL, in.URL),
-						"resolved_url":     feedURL,
-						"level_used":       "L0",
-						"strategy":         "native_feed",
-						"used_ai":          false,
-						"recipe_yaml":      yml,
-						"preview_items":    l0Res.Items[:min(len(l0Res.Items), 10)],
-						"validation_notes": []string{fmt.Sprintf("L0 Protocol-First discovered native feed (%d items)", len(l0Res.Items))},
-					})
+			// Zero-double-fetch fast path: target URL itself was already parsed as a native feed!
+			if probe.DirectFeed != nil && len(probe.DirectFeed.Items) > 0 {
+				s.writeDiscoveredL0Feed(w, in, probe, in.URL, probe.DirectFeed, "L0 Protocol-First parsed direct feed in single round-trip")
+				return
+			}
+			// Zero-double-fetch fast path: target URL itself was already parsed as a sitemap!
+			explicitSitemap := strings.Contains(strings.ToLower(in.URL), "sitemap") || strings.HasSuffix(strings.ToLower(in.URL), ".xml") || strings.HasSuffix(strings.ToLower(in.URL), ".xml.gz")
+			if probe.DirectSitemap != nil && len(probe.DirectSitemap.Items) >= 3 && (explicitSitemap || probe.DirectSitemap.HasNewsMetadata) {
+				s.writeDiscoveredL0Sitemap(w, in, probe, in.URL, probe.DirectSitemap, "L0 Protocol-First parsed direct sitemap in single round-trip")
+				return
+			}
+
+			// Validate up to 3 candidate native feeds concurrently (preferring highest-priority primary feed)!
+			if len(probe.NativeFeeds) > 0 {
+				if bestURL, bestRes := s.validateNativeFeedsFast(r.Context(), probe.NativeFeeds); bestRes != nil {
+					s.writeDiscoveredL0Feed(w, in, probe, bestURL, bestRes, "L0 Protocol-First discovered native feed")
 					return
 				}
 			}
+
 			// Only auto-select a Sitemap if user pasted a sitemap URL directly OR it actually carries Google News <news:news> items.
-			// Generic root sitemaps (listing /about, /models, /privacy) should escalate to L1 page extraction instead!
-			explicitSitemap := strings.Contains(strings.ToLower(in.URL), "sitemap") || strings.HasSuffix(strings.ToLower(in.URL), ".xml") || strings.HasSuffix(strings.ToLower(in.URL), ".xml.gz")
 			for _, smURL := range probe.Sitemaps {
 				low := strings.ToLower(smURL)
 				if !explicitSitemap && !strings.Contains(low, "news") {
 					continue
 				}
 				if l0Res, err := s.l0.FetchSitemap(r.Context(), smURL, "", "", nil, 25); err == nil && len(l0Res.Items) >= 3 && (explicitSitemap || l0Res.HasNewsMetadata) {
-					rec := recipe.Recipe{
-						ID:          db.MakeSlug(firstNonEmpty(probe.Title, l0Res.Title, hostOf(in.URL))),
-						Name:        firstNonEmpty(probe.Title, l0Res.Title, hostOf(in.URL)),
-						Description: probe.Description,
-						Version:     1,
-						Match:       recipe.MatchSpec{URL: smURL},
-						Fetch:       recipe.FetchSpec{MinLevel: "L0", MaxLevel: "L1", PollInterval: "adaptive"},
-						Extract:     recipe.ExtractSpec{Strategy: "sitemap"},
-						Enrich:      recipe.EnrichSpec{FullText: in.FullText, ProxyMedia: in.ProxyMedia, MaxItems: 30},
-						Health:      recipe.HealthSpec{MinItems: 1, AutoHeal: true},
-					}
-					rec.Normalize()
-					yml, _ := rec.ToYAML()
-					writeJSON(w, http.StatusOK, map[string]any{
-						"name":             rec.Name,
-						"description":      rec.Description,
-						"site_url":         in.URL,
-						"resolved_url":     smURL,
-						"level_used":       "L0",
-						"strategy":         "sitemap",
-						"used_ai":          false,
-						"recipe_yaml":      yml,
-						"preview_items":    l0Res.Items[:min(len(l0Res.Items), 10)],
-						"validation_notes": []string{fmt.Sprintf("L0 Protocol-First discovered News Sitemap (%d items)", len(l0Res.Items))},
-					})
+					s.writeDiscoveredL0Sitemap(w, in, probe, smURL, l0Res, "L0 Protocol-First discovered News Sitemap")
 					return
 				}
+			}
+
+			// Carry clean HTML already fetched by Go L0 so Python Worker skips redundant 2nd download!
+			if probe.FetchedHTML != "" {
+				prefetchedHTML = probe.FetchedHTML
+				prefetchedFinalURL = probe.FinalURL
+				prefetchedCT = probe.ContentType
 			}
 		}
 	}
 
-	// Step 2: Escalate to Python Worker (L1 TLS -> Hydration JSON -> AI / Heuristic Recipe Synthesizer + Sandbox Validator).
+	// Step 2: Escalate to Python Worker (L1 TLS -> Hydration JSON -> Deterministic / Optional AI Recipe Synthesizer).
 	if s.worker == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no native feed found at L0 and Python extraction worker is unavailable"})
 		return
@@ -546,13 +518,16 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		proxyURL = creds.ProxyURL
 	}
 	wResp, err := s.worker.Discover(r.Context(), workerclient.DiscoverRequest{
-		URL:         in.URL,
-		Hint:        in.Hint,
-		MinLevel:    in.MinLevel,
-		FullText:    in.FullText,
-		ProxyMedia:  in.ProxyMedia,
-		Credentials: creds,
-		ProxyURL:    proxyURL,
+		URL:                   in.URL,
+		Hint:                  in.Hint,
+		MinLevel:              in.MinLevel,
+		FullText:              in.FullText,
+		ProxyMedia:            in.ProxyMedia,
+		Credentials:           creds,
+		ProxyURL:              proxyURL,
+		PrefetchedHTML:        prefetchedHTML,
+		PrefetchedFinalURL:    prefetchedFinalURL,
+		PrefetchedContentType: prefetchedCT,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -571,6 +546,114 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		"preview_items":    wResp.PreviewItems,
 		"validation_notes": wResp.ValidationNotes,
 		"error":            wResp.Error,
+	})
+}
+
+func (s *Server) validateNativeFeedsFast(ctx context.Context, candidates []string) (string, *ingest.L0Result) {
+	if len(candidates) == 0 {
+		return "", nil
+	}
+	if len(candidates) == 1 {
+		if res, err := s.l0.FetchNativeFeed(ctx, candidates[0], "", "", nil); err == nil && res != nil && len(res.Items) > 0 {
+			return candidates[0], res
+		}
+		return "", nil
+	}
+	limit := min(len(candidates), 3)
+	vCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type feedRes struct {
+		idx int
+		url string
+		res *ingest.L0Result
+	}
+	ch := make(chan feedRes, limit)
+	var wg sync.WaitGroup
+	for i := 0; i < limit; i++ {
+		wg.Add(1)
+		go func(idx int, u string) {
+			defer wg.Done()
+			if r, err := s.l0.FetchNativeFeed(vCtx, u, "", "", nil); err == nil && r != nil && len(r.Items) > 0 {
+				ch <- feedRes{idx: idx, url: u, res: r}
+			}
+		}(i, candidates[i])
+	}
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+
+	var best *feedRes
+	for fr := range ch {
+		copyFR := fr
+		if fr.idx == 0 {
+			cancel()
+			return fr.url, fr.res
+		}
+		if best == nil || fr.idx < best.idx {
+			best = &copyFR
+		}
+	}
+	if best != nil {
+		return best.url, best.res
+	}
+	return "", nil
+}
+
+func (s *Server) writeDiscoveredL0Feed(w http.ResponseWriter, in discoverInput, probe *ingest.L0ProbeResult, feedURL string, l0Res *ingest.L0Result, notePrefix string) {
+	rec := recipe.Recipe{
+		ID:          db.MakeSlug(firstNonEmpty(l0Res.Title, probe.Title, hostOf(in.URL))),
+		Name:        firstNonEmpty(l0Res.Title, probe.Title, hostOf(in.URL)),
+		Description: firstNonEmpty(l0Res.Description, probe.Description),
+		Version:     1,
+		Match:       recipe.MatchSpec{URL: feedURL},
+		Fetch:       recipe.FetchSpec{MinLevel: "L0", MaxLevel: "L1", PollInterval: "adaptive"},
+		Extract:     recipe.ExtractSpec{Strategy: "native_feed"},
+		Enrich:      recipe.EnrichSpec{FullText: in.FullText, ProxyMedia: in.ProxyMedia, MaxItems: 30},
+		Health:      recipe.HealthSpec{MinItems: 1, AutoHeal: true},
+	}
+	rec.Normalize()
+	yml, _ := rec.ToYAML()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":             rec.Name,
+		"description":      rec.Description,
+		"site_url":         firstNonEmpty(l0Res.SiteURL, in.URL),
+		"resolved_url":     feedURL,
+		"level_used":       "L0",
+		"strategy":         "native_feed",
+		"used_ai":          false,
+		"recipe_yaml":      yml,
+		"preview_items":    l0Res.Items[:min(len(l0Res.Items), 10)],
+		"validation_notes": []string{fmt.Sprintf("%s (%d items)", notePrefix, len(l0Res.Items))},
+	})
+}
+
+func (s *Server) writeDiscoveredL0Sitemap(w http.ResponseWriter, in discoverInput, probe *ingest.L0ProbeResult, smURL string, l0Res *ingest.L0Result, notePrefix string) {
+	rec := recipe.Recipe{
+		ID:          db.MakeSlug(firstNonEmpty(probe.Title, l0Res.Title, hostOf(in.URL))),
+		Name:        firstNonEmpty(probe.Title, l0Res.Title, hostOf(in.URL)),
+		Description: probe.Description,
+		Version:     1,
+		Match:       recipe.MatchSpec{URL: smURL},
+		Fetch:       recipe.FetchSpec{MinLevel: "L0", MaxLevel: "L1", PollInterval: "adaptive"},
+		Extract:     recipe.ExtractSpec{Strategy: "sitemap"},
+		Enrich:      recipe.EnrichSpec{FullText: in.FullText, ProxyMedia: in.ProxyMedia, MaxItems: 30},
+		Health:      recipe.HealthSpec{MinItems: 1, AutoHeal: true},
+	}
+	rec.Normalize()
+	yml, _ := rec.ToYAML()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":             rec.Name,
+		"description":      rec.Description,
+		"site_url":         in.URL,
+		"resolved_url":     smURL,
+		"level_used":       "L0",
+		"strategy":         "sitemap",
+		"used_ai":          false,
+		"recipe_yaml":      yml,
+		"preview_items":    l0Res.Items[:min(len(l0Res.Items), 10)],
+		"validation_notes": []string{fmt.Sprintf("%s (%d items)", notePrefix, len(l0Res.Items))},
 	})
 }
 

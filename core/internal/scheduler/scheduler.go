@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/forbluehourlight/RSSBar/core/internal/config"
@@ -33,25 +34,39 @@ type FetchOutcome struct {
 	NextPollSec int    `json:"next_poll_sec"`
 }
 
+type cachedRecipe struct {
+	version int
+	parsed  *recipe.Recipe
+}
+
 // Scheduler orchestrates asynchronous polling, per-domain rate limiting,
-// L0-to-L3 escalation, adaptive backoff, full-text hydration of NEW items only, and AI self-healing.
+// two-tier L0/Worker concurrency, domain-interleaved continuous drain,
+// L0-to-L3 escalation, adaptive backoff, batch full-text hydration of NEW items only, and self-healing.
 type Scheduler struct {
-	cfg       config.Config
-	store     *db.Store
-	vault     *crypto.Vault
-	l0        *ingest.L0Fetcher
-	worker    *workerclient.Client
-	alerter   *notify.Alerter
-	sem       chan struct{}
-	domainMu  sync.Mutex
-	domainHit map[string]time.Time
-	inflight  sync.Map // sourceID -> bool
+	cfg         config.Config
+	store       *db.Store
+	vault       *crypto.Vault
+	l0          *ingest.L0Fetcher
+	worker      *workerclient.Client
+	alerter     *notify.Alerter
+	l0Sem       chan struct{}
+	sem         chan struct{}
+	drainCh     chan struct{}
+	hasBacklog  atomic.Bool
+	domainMu    sync.Mutex
+	domainHit   map[string]time.Time
+	inflight    sync.Map // sourceID -> bool
+	recipeCache sync.Map // sourceID -> cachedRecipe
 }
 
 func New(cfg config.Config, store *db.Store, vault *crypto.Vault, l0 *ingest.L0Fetcher, worker *workerclient.Client) *Scheduler {
 	conc := cfg.MaxConcurrentFetch
 	if conc <= 0 {
-		conc = 4
+		conc = 6
+	}
+	l0Conc := cfg.L0Concurrency
+	if l0Conc <= 0 {
+		l0Conc = 16
 	}
 	return &Scheduler{
 		cfg:       cfg,
@@ -60,7 +75,9 @@ func New(cfg config.Config, store *db.Store, vault *crypto.Vault, l0 *ingest.L0F
 		l0:        l0,
 		worker:    worker,
 		alerter:   notify.NewAlerter(cfg.AlertWebhookURL),
+		l0Sem:     make(chan struct{}, l0Conc),
 		sem:       make(chan struct{}, conc),
+		drainCh:   make(chan struct{}, 1),
 		domainHit: make(map[string]time.Time),
 	}
 }
@@ -79,8 +96,8 @@ func (s *Scheduler) Start(ctx context.Context) {
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 
-	log.Printf("[scheduler] started (tick=%s, max_concurrency=%d, domain_interval=%s)",
-		tick, cap(s.sem), s.cfg.DomainMinInterval)
+	log.Printf("[scheduler] started (tick=%s, l0_concurrency=%d, worker_concurrency=%d, domain_interval=%s)",
+		tick, cap(s.l0Sem), cap(s.sem), s.cfg.DomainMinInterval)
 
 	s.runDueOnce(ctx)
 
@@ -91,36 +108,122 @@ func (s *Scheduler) Start(ctx context.Context) {
 			return
 		case <-ticker.C:
 			s.runDueOnce(ctx)
+		case <-s.drainCh:
+			s.runDueOnce(ctx)
 		}
 	}
 }
 
+func (s *Scheduler) signalDrainIfBacklog() {
+	if s.hasBacklog.CompareAndSwap(true, false) {
+		select {
+		case s.drainCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// interleaveByDomain reorders due sources round-robin across hosts so concurrent slots
+// crawl distinct domains in parallel instead of colliding on the same domain rate limiter.
+func interleaveByDomain(sources []db.Source) []db.Source {
+	if len(sources) <= 2 {
+		return sources
+	}
+	order := make([]string, 0, len(sources))
+	buckets := make(map[string][]db.Source, len(sources))
+	for _, src := range sources {
+		dom := extractDomainForAuth(src.URL)
+		if _, exists := buckets[dom]; !exists {
+			order = append(order, dom)
+		}
+		buckets[dom] = append(buckets[dom], src)
+	}
+	out := make([]db.Source, 0, len(sources))
+	for len(out) < len(sources) {
+		progressed := false
+		for _, dom := range order {
+			b := buckets[dom]
+			if len(b) > 0 {
+				out = append(out, b[0])
+				buckets[dom] = b[1:]
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return out
+}
+
+func isL0Candidate(src *db.Source) bool {
+	return (src.CurrentLevel == "" || src.CurrentLevel == "L0") && src.EgressProfile == "direct"
+}
+
 func (s *Scheduler) runDueOnce(ctx context.Context) {
 	s.pruneDomainHits()
-	due, err := s.store.ListDueSources(ctx, time.Now().UTC(), cap(s.sem)*2)
+	batchLimit := max(cap(s.l0Sem)+cap(s.sem), 32)
+	if batchLimit > 64 {
+		batchLimit = 64
+	}
+	due, err := s.store.ListDueSources(ctx, time.Now().UTC(), batchLimit)
 	if err != nil {
 		log.Printf("[scheduler] list due sources error: %v", err)
 		return
 	}
+	if len(due) == 0 {
+		return
+	}
+	due = interleaveByDomain(due)
+
 	for _, src := range due {
 		srcCopy := src
 		if _, busy := s.inflight.Load(srcCopy.ID); busy {
 			continue
 		}
+		targetSem := s.sem
+		if isL0Candidate(&srcCopy) {
+			targetSem = s.l0Sem
+		}
 		select {
-		case s.sem <- struct{}{}:
-			go func() {
-				defer func() { <-s.sem }()
+		case targetSem <- struct{}{}:
+			go func(sem chan struct{}) {
+				defer func() {
+					<-sem
+					s.signalDrainIfBacklog()
+				}()
 				runCtx, cancel := context.WithTimeout(ctx, s.cfg.WorkerTimeout+15*time.Second)
 				defer cancel()
 				out := s.FetchSource(runCtx, &srcCopy)
 				log.Printf("[scheduler] source=%s slug=%s level=%s status=%s found=%d new=%d latency=%dms",
 					srcCopy.ID[:8], srcCopy.Slug, out.Level, out.Status, out.ItemsFound, out.ItemsNew, out.LatencyMs)
-			}()
+			}(targetSem)
 		default:
-			return
+			// Pool full while more due sources remain: mark backlog so freeing a slot triggers immediate drain.
+			s.hasBacklog.Store(true)
 		}
 	}
+	if len(due) >= batchLimit {
+		s.hasBacklog.Store(true)
+	}
+}
+
+func (s *Scheduler) getParsedRecipe(src *db.Source) *recipe.Recipe {
+	if strings.TrimSpace(src.RecipeYAML) == "" {
+		return nil
+	}
+	if val, ok := s.recipeCache.Load(src.ID); ok {
+		cr := val.(cachedRecipe)
+		if cr.version == src.RecipeVersion && cr.parsed != nil {
+			return cr.parsed
+		}
+	}
+	parsed, err := recipe.ParseYAML(src.RecipeYAML)
+	if err != nil {
+		return nil
+	}
+	s.recipeCache.Store(src.ID, cachedRecipe{version: src.RecipeVersion, parsed: parsed})
+	return parsed
 }
 
 // FetchSource executes the full L0 -> Worker (L1/L2/L3) -> New-Item FullText -> AI Self-Heal pipeline
@@ -147,13 +250,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 
 	s.waitDomainLimit(ctx, src.URL)
 
-	var rec *recipe.Recipe
-	if strings.TrimSpace(src.RecipeYAML) != "" {
-		parsed, err := recipe.ParseYAML(src.RecipeYAML)
-		if err == nil {
-			rec = parsed
-		}
-	}
+	rec := s.getParsedRecipe(src)
 
 	creds := s.ResolveCredentials(ctx, src.URL)
 	proxyURL := s.ResolveProxyURL(src, creds)
@@ -517,7 +614,7 @@ func (s *Scheduler) hydrateOnlyNewItems(ctx context.Context, src *db.Source, ite
 
 	var targetIndices []int
 	for i := range items {
-		if len(targetIndices) >= 5 {
+		if len(targetIndices) >= 8 {
 			break
 		}
 		canon := db.CanonicalizeURL(items[i].CanonicalURL)
@@ -533,7 +630,35 @@ func (s *Scheduler) hydrateOnlyNewItems(ctx context.Context, src *db.Source, ite
 	totalCtx, totalCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer totalCancel()
 
-	sem := make(chan struct{}, 3)
+	// Fast path: single HTTP round-trip batch full-text hydration over worker's pooled HTTP/2 sessions!
+	urls := make([]string, len(targetIndices))
+	for j, idx := range targetIndices {
+		urls[j] = items[idx].CanonicalURL
+	}
+	if batchResp, err := s.worker.FullTextBatch(totalCtx, workerclient.BatchFullTextRequest{
+		URLs:           urls,
+		Credentials:    creds,
+		ProxyURL:       proxyURL,
+		MaxConcurrency: 5,
+	}); err == nil && batchResp != nil && len(batchResp.Results) == len(targetIndices) {
+		for j, idx := range targetIndices {
+			resp := batchResp.Results[j]
+			if resp.ContentHTML != "" {
+				items[idx].ContentHTML = resp.ContentHTML
+				items[idx].ContentText = resp.ContentText
+				if items[idx].Author == "" && resp.Author != "" {
+					items[idx].Author = resp.Author
+				}
+				if items[idx].ImageURL == "" && resp.ImageURL != "" {
+					items[idx].ImageURL = resp.ImageURL
+				}
+			}
+		}
+		return items
+	}
+
+	// Graceful fallback to per-article /v1/fulltext (compatible with older/mock workers).
+	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	for _, idx := range targetIndices {
 		i := idx

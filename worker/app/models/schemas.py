@@ -56,6 +56,9 @@ class DiscoverRequest(BaseModel):
     proxy_media: bool = True
     credentials: Optional[CredentialPayload] = None
     proxy_url: str = ""
+    prefetched_html: str = ""
+    prefetched_final_url: str = ""
+    prefetched_content_type: str = ""
 
 
 class DiscoverResponse(BaseModel):
@@ -106,6 +109,17 @@ class FullTextResponse(BaseModel):
     content_text: str = ""
     extractor: str = ""
     error: str = ""
+
+
+class BatchFullTextRequest(BaseModel):
+    urls: list[str]
+    credentials: Optional[CredentialPayload] = None
+    proxy_url: str = ""
+    max_concurrency: int = 5
+
+
+class BatchFullTextResponse(BaseModel):
+    results: list[FullTextResponse] = Field(default_factory=list)
 
 
 class WeChatSearchRequest(BaseModel):
