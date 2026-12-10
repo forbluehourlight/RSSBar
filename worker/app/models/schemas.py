@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+from typing import Any, Optional
+from pydantic import BaseModel, Field
+
+
+class CredentialPayload(BaseModel):
+    cookies: str = ""
+    headers: dict[str, str] = Field(default_factory=dict)
+    proxy_url: str = ""
+
+
+class WorkerItem(BaseModel):
+    guid: str = ""
+    canonical_url: str = ""
+    title: str
+    author: str = ""
+    summary: str = ""
+    content_html: str = ""
+    content_text: str = ""
+    image_url: str = ""
+    enclosure_url: str = ""
+    enclosure_type: str = ""
+    categories: list[str] = Field(default_factory=list)
+    published_at: str = ""
+
+
+class FetchRequest(BaseModel):
+    url: str
+    recipe_yaml: str = ""
+    etag: str = ""
+    last_modified: str = ""
+    full_text: bool = False
+    credentials: Optional[CredentialPayload] = None
+    proxy_url: str = ""
+
+
+class FetchResponse(BaseModel):
+    status: str = "ok"  # ok | not_modified | error
+    level_used: str = "L1"
+    etag: str = ""
+    last_modified: str = ""
+    updated_recipe_yaml: str = ""
+    adaptive_relocated: bool = False
+    items: list[WorkerItem] = Field(default_factory=list)
+    error: str = ""
+    latency_ms: int = 0
+
+
+class DiscoverRequest(BaseModel):
+    url: str
+    hint: str = ""
+    min_level: str = "auto"
+    full_text: bool = False
+    proxy_media: bool = True
+    credentials: Optional[CredentialPayload] = None
+    proxy_url: str = ""
+
+
+class DiscoverResponse(BaseModel):
+    name: str = ""
+    description: str = ""
+    site_url: str = ""
+    level_used: str = "L1"
+    strategy: str = "adaptive_dom"
+    used_ai: bool = False
+    recipe_yaml: str = ""
+    preview_items: list[WorkerItem] = Field(default_factory=list)
+    validation_notes: list[str] = Field(default_factory=list)
+    error: str = ""
+
+
+class HealRequest(BaseModel):
+    url: str
+    old_recipe_yaml: str
+    failure_reason: str = ""
+    credentials: Optional[CredentialPayload] = None
+    proxy_url: str = ""
+
+
+class HealResponse(BaseModel):
+    healed: bool = False
+    used_ai: bool = False
+    level_used: str = "L1"
+    new_recipe_yaml: str = ""
+    preview_items: list[WorkerItem] = Field(default_factory=list)
+    validation_notes: list[str] = Field(default_factory=list)
+    error: str = ""
+
+
+class FullTextRequest(BaseModel):
+    url: str
+    credentials: Optional[CredentialPayload] = None
+    proxy_url: str = ""
+
+
+class FullTextResponse(BaseModel):
+    url: str
+    title: str = ""
+    author: str = ""
+    published_at: str = ""
+    image_url: str = ""
+    content_html: str = ""
+    content_text: str = ""
+    extractor: str = ""
+    error: str = ""
+
+
+class HealthResponse(BaseModel):
+    status: str = "ok"
+    profile: str = "lite"
+    llm_configured: bool = False
+    llm_model: str = ""
+    available_levels: list[str] = Field(default_factory=list)
+    extra: dict[str, Any] = Field(default_factory=dict)

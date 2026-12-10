@@ -1,0 +1,20 @@
+id: techcrunch-ai
+name: TechCrunch AI
+description: TechCrunch 人工智能频道最新报道
+version: 1
+match:
+  url: https://techcrunch.com/category/artificial-intelligence/feed/
+fetch:
+  min_level: L0
+  max_level: L1
+  poll_interval: adaptive
+extract:
+  strategy: native_feed
+enrich:
+  full_text: true
+  extractor: trafilatura
+  proxy_media: true
+  max_items: 25
+health:
+  min_items: 1
+  auto_heal: true

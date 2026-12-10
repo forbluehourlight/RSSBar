@@ -1,0 +1,224 @@
+package workerclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/forbluehourlight/RSSBar/core/internal/db"
+)
+
+// Client communicates with the Python Extraction & AI Worker over HTTP.
+type Client struct {
+	baseURL    string
+	token      string
+	httpClient *http.Client
+}
+
+func New(baseURL, token string, timeout time.Duration) *Client {
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	return &Client{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		token:   token,
+		httpClient: &http.Client{
+			Timeout: timeout,
+		},
+	}
+}
+
+// WorkerItem mirrors an extracted feed item returned by the Python worker.
+type WorkerItem struct {
+	GUID          string   `json:"guid,omitempty"`
+	CanonicalURL  string   `json:"canonical_url,omitempty"`
+	Title         string   `json:"title"`
+	Author        string   `json:"author,omitempty"`
+	Summary       string   `json:"summary,omitempty"`
+	ContentHTML   string   `json:"content_html,omitempty"`
+	ContentText   string   `json:"content_text,omitempty"`
+	ImageURL      string   `json:"image_url,omitempty"`
+	EnclosureURL  string   `json:"enclosure_url,omitempty"`
+	EnclosureType string   `json:"enclosure_type,omitempty"`
+	Categories    []string `json:"categories,omitempty"`
+	PublishedAt   string   `json:"published_at,omitempty"`
+}
+
+func (wi WorkerItem) ToDBItem() db.Item {
+	pub := time.Now().UTC()
+	if wi.PublishedAt != "" {
+		for _, layout := range []string{time.RFC3339, time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02"} {
+			if t, err := time.Parse(layout, wi.PublishedAt); err == nil {
+				pub = t.UTC()
+				break
+			}
+		}
+	}
+	return db.Item{
+		GUID:          wi.GUID,
+		CanonicalURL:  wi.CanonicalURL,
+		Title:         wi.Title,
+		Author:        wi.Author,
+		Summary:       wi.Summary,
+		ContentHTML:   wi.ContentHTML,
+		ContentText:   wi.ContentText,
+		ImageURL:      wi.ImageURL,
+		EnclosureURL:  wi.EnclosureURL,
+		EnclosureType: wi.EnclosureType,
+		Categories:    wi.Categories,
+		PublishedAt:   pub,
+	}
+}
+
+// FetchRequest invokes the Python L1-L3 fetcher + deterministic/adaptive extractor.
+type FetchRequest struct {
+	URL          string                `json:"url"`
+	RecipeYAML   string                `json:"recipe_yaml"`
+	ETag         string                `json:"etag,omitempty"`
+	LastModified string                `json:"last_modified,omitempty"`
+	FullText     bool                  `json:"full_text"`
+	Credentials  *db.CredentialPayload `json:"credentials,omitempty"`
+	ProxyURL     string                `json:"proxy_url,omitempty"`
+}
+
+type FetchResponse struct {
+	Status             string       `json:"status"` // ok | not_modified | error
+	LevelUsed          string       `json:"level_used"`
+	ETag               string       `json:"etag,omitempty"`
+	LastModified       string       `json:"last_modified,omitempty"`
+	UpdatedRecipeYAML  string       `json:"updated_recipe_yaml,omitempty"` // populated if adaptive fingerprint updated
+	AdaptiveRelocated  bool         `json:"adaptive_relocated,omitempty"`
+	Items              []WorkerItem `json:"items"`
+	Error              string       `json:"error,omitempty"`
+	LatencyMs          int64        `json:"latency_ms"`
+}
+
+// DiscoverRequest triggers One-Click URL-to-RSS (Protocol Probe -> L1/L2 -> AI Recipe Synthesis & Verification).
+type DiscoverRequest struct {
+	URL         string                `json:"url"`
+	Hint        string                `json:"hint,omitempty"`
+	MinLevel    string                `json:"min_level,omitempty"`
+	FullText    bool                  `json:"full_text"`
+	ProxyMedia  bool                  `json:"proxy_media"`
+	Credentials *db.CredentialPayload `json:"credentials,omitempty"`
+	ProxyURL    string                `json:"proxy_url,omitempty"`
+}
+
+type DiscoverResponse struct {
+	Name            string       `json:"name"`
+	Description     string       `json:"description"`
+	SiteURL         string       `json:"site_url"`
+	LevelUsed       string       `json:"level_used"`
+	Strategy        string       `json:"strategy"`
+	UsedAI          bool         `json:"used_ai"`
+	RecipeYAML      string       `json:"recipe_yaml"`
+	PreviewItems    []WorkerItem `json:"preview_items"`
+	ValidationNotes []string     `json:"validation_notes,omitempty"`
+	Error           string       `json:"error,omitempty"`
+}
+
+// HealRequest asks the AI Self-Healing loop to repair a broken Recipe.
+type HealRequest struct {
+	URL           string                `json:"url"`
+	OldRecipeYAML string                `json:"old_recipe_yaml"`
+	FailureReason string                `json:"failure_reason"`
+	Credentials   *db.CredentialPayload `json:"credentials,omitempty"`
+	ProxyURL      string                `json:"proxy_url,omitempty"`
+}
+
+type HealResponse struct {
+	Healed          bool         `json:"healed"`
+	UsedAI          bool         `json:"used_ai"`
+	LevelUsed       string       `json:"level_used"`
+	NewRecipeYAML   string       `json:"new_recipe_yaml"`
+	PreviewItems    []WorkerItem `json:"preview_items"`
+	ValidationNotes []string     `json:"validation_notes,omitempty"`
+	Error           string       `json:"error,omitempty"`
+}
+
+// HealthResponse reflects worker capabilities & active escalation tiers.
+type HealthResponse struct {
+	Status          string         `json:"status"`
+	Profile         string         `json:"profile"`
+	LLMConfigured   bool           `json:"llm_configured"`
+	LLMModel        string         `json:"llm_model,omitempty"`
+	AvailableLevels []string       `json:"available_levels"`
+	Extra           map[string]any `json:"extra,omitempty"`
+}
+
+func (c *Client) postJSON(ctx context.Context, path string, in any, out any) error {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("worker call %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("worker %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return json.Unmarshal(body, out)
+}
+
+func (c *Client) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
+	var resp FetchResponse
+	if err := c.postJSON(ctx, "/v1/fetch", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) Discover(ctx context.Context, req DiscoverRequest) (*DiscoverResponse, error) {
+	var resp DiscoverResponse
+	if err := c.postJSON(ctx, "/v1/discover", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) Heal(ctx context.Context, req HealRequest) (*HealResponse, error) {
+	var resp HealResponse
+	if err := c.postJSON(ctx, "/v1/heal", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/health", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("worker health HTTP %d", resp.StatusCode)
+	}
+	var hr HealthResponse
+	if err := json.NewDecoder(resp.Body).Decode(&hr); err != nil {
+		return nil, err
+	}
+	return &hr, nil
+}

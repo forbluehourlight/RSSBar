@@ -1,0 +1,19 @@
+id: the-verge
+name: The Verge
+description: The Verge 全球科技与消费电子资讯
+version: 1
+match:
+  url: https://www.theverge.com/rss/index.xml
+fetch:
+  min_level: L0
+  max_level: L1
+  poll_interval: adaptive
+extract:
+  strategy: native_feed
+enrich:
+  full_text: false
+  proxy_media: true
+  max_items: 30
+health:
+  min_items: 2
+  auto_heal: true

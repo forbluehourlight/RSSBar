@@ -1,0 +1,140 @@
+# ============================================================
+# RSSBar - Deploy-Anywhere VPS Docker Compose
+#
+# Usage:
+#   1) 1C1G–1C2G VPS (Lite, Default):
+#        docker compose up -d
+#   2) 2C4G VPS (Standard: +Lightpanda L2 + Patchright L3a):
+#        docker compose --profile standard up -d
+#   3) 4C8G+ VPS (Stealth: +Camoufox L3b):
+#        docker compose --profile stealth up -d
+#   4) Auto HTTPS via Caddy:
+#        docker compose --profile caddy up -d
+# ============================================================
+
+services:
+  core:
+    build:
+      context: ./core
+      dockerfile: Dockerfile
+    container_name: rssbar-core
+    restart: unless-stopped
+    mem_limit: 160m
+    ports:
+      - "${RSSBAR_PORT:-8080}:8080"
+      - "${RSSBAR_SMTP_PORT:-2525}:2525"
+    environment:
+      RSSBAR_HOST: 0.0.0.0
+      RSSBAR_PORT: 8080
+      RSSBAR_PUBLIC_URL: ${RSSBAR_PUBLIC_URL:-http://localhost:8080}
+      RSSBAR_DB_PATH: /app/data/rssbar.db
+      RSSBAR_MEDIA_CACHE_DIR: /app/data/media_cache
+      RSSBAR_MEDIA_CACHE_MAX_MB: ${RSSBAR_MEDIA_CACHE_MAX_MB:-256}
+      RSSBAR_ADMIN_TOKEN: ${RSSBAR_ADMIN_TOKEN:-}
+      RSSBAR_SECRET_KEY: ${RSSBAR_SECRET_KEY:-change-me-in-production}
+      RSSBAR_SMTP_ENABLED: ${RSSBAR_SMTP_ENABLED:-true}
+      RSSBAR_SMTP_ADDR: :2525
+      RSSBAR_SMTP_DOMAIN: ${RSSBAR_SMTP_DOMAIN:-in.rss.local}
+      RSSBAR_SCHEDULER_ENABLED: ${RSSBAR_SCHEDULER_ENABLED:-true}
+      RSSBAR_SCHEDULER_TICK_SECONDS: ${RSSBAR_SCHEDULER_TICK_SECONDS:-30}
+      RSSBAR_MAX_CONCURRENT_FETCHES: ${RSSBAR_MAX_CONCURRENT_FETCHES:-4}
+      RSSBAR_DOMAIN_MIN_INTERVAL_SECONDS: ${RSSBAR_DOMAIN_MIN_INTERVAL_SECONDS:-3}
+      RSSBAR_DEFAULT_POLL_MINUTES: ${RSSBAR_DEFAULT_POLL_MINUTES:-30}
+      RSSBAR_WORKER_URL: ${RSSBAR_WORKER_URL:-http://worker:8001}
+      RSSBAR_WORKER_TOKEN: ${RSSBAR_WORKER_TOKEN:-internal-worker-shared-secret}
+      RSSBAR_WORKER_TIMEOUT_SECONDS: ${RSSBAR_WORKER_TIMEOUT_SECONDS:-45}
+      RSSBAR_RECIPES_DIR: /app/recipes
+      DEFAULT_RESIDENTIAL_PROXY: ${DEFAULT_RESIDENTIAL_PROXY:-}
+    volumes:
+      - ./data:/app/data
+      - ./recipes:/app/recipes:ro
+      - ./plugins:/app/plugins:ro
+    depends_on:
+      - worker
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+      target: lite
+    container_name: rssbar-worker-lite
+    restart: unless-stopped
+    mem_limit: 384m
+    environment:
+      RSSBAR_PROFILE: lite
+      RSSBAR_WORKER_TOKEN: ${RSSBAR_WORKER_TOKEN:-internal-worker-shared-secret}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-40}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-2048}
+      LIGHTPANDA_CDP_URL: ${LIGHTPANDA_CDP_URL:-}
+      BROWSER_ENABLED: "false"
+      DEFAULT_RESIDENTIAL_PROXY: ${DEFAULT_RESIDENTIAL_PROXY:-}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # --- Optional Profile: standard (2C4G VPS — adds L2 Lightpanda + L3a Patchright) ---
+  lightpanda:
+    image: lightpanda/browser:nightly
+    container_name: rssbar-lightpanda
+    profiles: ["standard", "stealth"]
+    restart: unless-stopped
+    mem_limit: 256m
+    command: ["serve", "--host", "0.0.0.0", "--port", "9222"]
+
+  worker-browser:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+      target: stealth
+    container_name: rssbar-worker-browser
+    profiles: ["standard", "stealth"]
+    restart: unless-stopped
+    mem_limit: 1024m
+    shm_size: 512m
+    environment:
+      RSSBAR_PROFILE: standard
+      RSSBAR_WORKER_TOKEN: ${RSSBAR_WORKER_TOKEN:-internal-worker-shared-secret}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      LIGHTPANDA_CDP_URL: ws://lightpanda:9222
+      BROWSER_ENABLED: "true"
+      BROWSER_ENGINE: ${BROWSER_ENGINE:-patchright}
+      MAX_BROWSER_CONCURRENCY: ${MAX_BROWSER_CONCURRENCY:-1}
+      BROWSER_RECYCLE_AFTER: ${BROWSER_RECYCLE_AFTER:-30}
+      DEFAULT_RESIDENTIAL_PROXY: ${DEFAULT_RESIDENTIAL_PROXY:-}
+    depends_on:
+      - lightpanda
+
+  # --- Optional Profile: caddy (Automatic HTTPS reverse proxy) ---
+  caddy:
+    image: caddy:2-alpine
+    container_name: rssbar-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    mem_limit: 96m
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      RSSBAR_DOMAIN: ${RSSBAR_DOMAIN:-localhost}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - core
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,1127 @@
+package api
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/forbluehourlight/RSSBar/core/internal/config"
+	"github.com/forbluehourlight/RSSBar/core/internal/crypto"
+	"github.com/forbluehourlight/RSSBar/core/internal/db"
+	"github.com/forbluehourlight/RSSBar/core/internal/feed"
+	"github.com/forbluehourlight/RSSBar/core/internal/ingest"
+	"github.com/forbluehourlight/RSSBar/core/internal/media"
+	"github.com/forbluehourlight/RSSBar/core/internal/plugin"
+	"github.com/forbluehourlight/RSSBar/core/internal/recipe"
+	"github.com/forbluehourlight/RSSBar/core/internal/scheduler"
+	"github.com/forbluehourlight/RSSBar/core/internal/workerclient"
+)
+
+// Server wires all public feed endpoints, Push Ingest API, Media Proxy, Admin REST API, and Web UI.
+type Server struct {
+	cfg        config.Config
+	store      *db.Store
+	vault      *crypto.Vault
+	mediaProxy *media.Proxy
+	l0         *ingest.L0Fetcher
+	smtpSrv    *ingest.NewsletterServer
+	worker     *workerclient.Client
+	sched      *scheduler.Scheduler
+	plugins    *plugin.Manager
+	uiFS       fs.FS
+	startedAt  time.Time
+}
+
+func NewServer(
+	cfg config.Config,
+	store *db.Store,
+	vault *crypto.Vault,
+	mediaProxy *media.Proxy,
+	l0 *ingest.L0Fetcher,
+	smtpSrv *ingest.NewsletterServer,
+	worker *workerclient.Client,
+	sched *scheduler.Scheduler,
+	plugins *plugin.Manager,
+	uiFS fs.FS,
+) *Server {
+	return &Server{
+		cfg:        cfg,
+		store:      store,
+		vault:      vault,
+		mediaProxy: mediaProxy,
+		l0:         l0,
+		smtpSrv:    smtpSrv,
+		worker:     worker,
+		sched:      sched,
+		plugins:    plugins,
+		uiFS:       uiFS,
+		startedAt:  time.Now().UTC(),
+	}
+}
+
+// Handler builds the HTTP router using Go 1.22+ ServeMux pattern matching.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// --- Public Feed & Utility Endpoints (no admin token required so any RSS reader works) ---
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("GET /feeds/{slug}", s.handleFeedDelivery)
+	mux.HandleFunc("GET /vfeeds/{slug}", s.handleVirtualFeedDelivery)
+	mux.HandleFunc("GET /opml.xml", s.handleOPML)
+	mux.Handle("/media/", s.mediaProxy)
+
+	// --- Push Ingest Endpoint (authenticated by per-source push_token OR admin token) ---
+	mux.HandleFunc("POST /api/v1/ingest/{id}", s.handlePushIngest)
+
+	// --- Admin REST API (protected by Bearer token if RSSBAR_ADMIN_TOKEN is set) ---
+	mux.HandleFunc("GET /api/v1/stats", s.requireAdmin(s.handleStats))
+	mux.HandleFunc("GET /api/v1/presets", s.requireAdmin(s.handleListPresets))
+	mux.HandleFunc("GET /api/v1/search", s.requireAdmin(s.handleSearch))
+	mux.HandleFunc("GET /api/v1/logs", s.requireAdmin(s.handleLogs))
+
+	// One-click Discovery (URL -> L0 Probe -> Worker L1/L2 -> AI Recipe Synthesis)
+	mux.HandleFunc("POST /api/v1/discover", s.requireAdmin(s.handleDiscover))
+
+	// Sources CRUD & Operations
+	mux.HandleFunc("GET /api/v1/sources", s.requireAdmin(s.handleListSources))
+	mux.HandleFunc("POST /api/v1/sources", s.requireAdmin(s.handleCreateSource))
+	mux.HandleFunc("POST /api/v1/sources/newsletter", s.requireAdmin(s.handleCreateNewsletter))
+	mux.HandleFunc("POST /api/v1/sources/push", s.requireAdmin(s.handleCreatePushSource))
+	mux.HandleFunc("GET /api/v1/sources/{id}", s.requireAdmin(s.handleGetSource))
+	mux.HandleFunc("PUT /api/v1/sources/{id}", s.requireAdmin(s.handleUpdateSource))
+	mux.HandleFunc("DELETE /api/v1/sources/{id}", s.requireAdmin(s.handleDeleteSource))
+	mux.HandleFunc("GET /api/v1/sources/{id}/items", s.requireAdmin(s.handleSourceItems))
+	mux.HandleFunc("POST /api/v1/sources/{id}/fetch", s.requireAdmin(s.handleTriggerFetch))
+	mux.HandleFunc("POST /api/v1/sources/{id}/heal", s.requireAdmin(s.handleTriggerHeal))
+	mux.HandleFunc("GET /api/v1/sources/{id}/recipes", s.requireAdmin(s.handleListRecipeVersions))
+	mux.HandleFunc("PUT /api/v1/sources/{id}/recipe", s.requireAdmin(s.handleUpdateRecipe))
+	mux.HandleFunc("POST /api/v1/sources/{id}/recipes/{version}/rollback", s.requireAdmin(s.handleRollbackRecipe))
+	mux.HandleFunc("POST /api/v1/sources/{id}/test-email", s.requireAdmin(s.handleTestNewsletterEmail))
+
+	// Virtual Feeds CRUD
+	mux.HandleFunc("GET /api/v1/vfeeds", s.requireAdmin(s.handleListVirtualFeeds))
+	mux.HandleFunc("POST /api/v1/vfeeds", s.requireAdmin(s.handleCreateVirtualFeed))
+	mux.HandleFunc("DELETE /api/v1/vfeeds/{id}", s.requireAdmin(s.handleDeleteVirtualFeed))
+
+	// Encrypted BYOC Credential Vault
+	mux.HandleFunc("GET /api/v1/credentials", s.requireAdmin(s.handleListCredentials))
+	mux.HandleFunc("POST /api/v1/credentials", s.requireAdmin(s.handleUpsertCredential))
+	mux.HandleFunc("DELETE /api/v1/credentials/{id}", s.requireAdmin(s.handleDeleteCredential))
+
+	// Embedded Web Dashboard UI
+	if s.uiFS != nil {
+		fileServer := http.FileServer(http.FS(s.uiFS))
+		mux.Handle("/", fileServer)
+	}
+
+	return withCORS(mux)
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.AdminToken == "" {
+			next(w, r)
+			return
+		}
+		token := extractBearer(r)
+		if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminToken)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: valid admin Bearer token required"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func extractBearer(r *http.Request) string {
+	auth := r.Header.Get("Authorization")
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	if q := r.URL.Query().Get("token"); q != "" {
+		return q
+	}
+	return ""
+}
+
+// --- Public Handlers ---
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+
+	resp := map[string]any{
+		"status":         "ok",
+		"service":        "rssbar-core",
+		"uptime_seconds": int64(time.Since(s.startedAt).Seconds()),
+		"go_alloc_mb":    float64(m.Alloc) / (1024 * 1024),
+		"smtp_enabled":   s.cfg.SMTPEnabled,
+		"smtp_domain":    s.cfg.SMTPDomain,
+		"auth_required":  s.cfg.AdminToken != "",
+		"plugins":        s.plugins.List(),
+	}
+	if s.worker != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if wh, err := s.worker.Health(ctx); err == nil {
+			resp["worker"] = wh
+		} else {
+			resp["worker"] = map[string]any{"status": "unreachable", "error": err.Error()}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleFeedDelivery(w http.ResponseWriter, r *http.Request) {
+	slugParam := r.PathValue("slug")
+	slug, format := splitSlugFormat(slugParam)
+
+	src, err := s.store.GetSource(r.Context(), slug)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if src == nil {
+		http.Error(w, "feed not found", http.StatusNotFound)
+		return
+	}
+
+	limit := parseIntQuery(r, "limit", 50)
+	items, err := s.store.ListItemsBySource(r.Context(), src.ID, limit)
+	if err != nil {
+		http.Error(w, "failed to load feed items", http.StatusInternalServerError)
+		return
+	}
+
+	meta := feed.Meta{
+		Title:       src.Name,
+		Description: src.Description,
+		SiteURL:     src.SiteURL,
+		FeedURL:     fmt.Sprintf("%s/feeds/%s.%s", s.cfg.PublicURL, src.Slug, format),
+		IconURL:     src.IconURL,
+		ProxyMedia:  src.ProxyMedia,
+	}
+	s.writeFormattedFeed(w, meta, items, format)
+}
+
+func (s *Server) handleVirtualFeedDelivery(w http.ResponseWriter, r *http.Request) {
+	slugParam := r.PathValue("slug")
+	slug, format := splitSlugFormat(slugParam)
+
+	vf, err := s.store.GetVirtualFeed(r.Context(), slug)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if vf == nil {
+		http.Error(w, "virtual feed not found", http.StatusNotFound)
+		return
+	}
+	items, err := s.store.ListItemsForVirtualFeed(r.Context(), vf)
+	if err != nil {
+		http.Error(w, "failed to query virtual feed", http.StatusInternalServerError)
+		return
+	}
+
+	meta := feed.Meta{
+		Title:       vf.Name,
+		Description: vf.Description,
+		SiteURL:     s.cfg.PublicURL,
+		FeedURL:     fmt.Sprintf("%s/vfeeds/%s.%s", s.cfg.PublicURL, vf.Slug, format),
+		ProxyMedia:  true,
+	}
+	s.writeFormattedFeed(w, meta, items, format)
+}
+
+func (s *Server) writeFormattedFeed(w http.ResponseWriter, meta feed.Meta, items []db.Item, format string) {
+	var out []byte
+	var contentType string
+	var err error
+	switch format {
+	case "atom":
+		out, err = feed.RenderAtom(meta, items, s.mediaProxy)
+		contentType = "application/atom+xml; charset=utf-8"
+	case "json":
+		out, err = feed.RenderJSONFeed(meta, items, s.mediaProxy)
+		contentType = "application/feed+json; charset=utf-8"
+	default:
+		out, err = feed.RenderRSS2(meta, items, s.mediaProxy)
+		contentType = "application/rss+xml; charset=utf-8"
+	}
+	if err != nil {
+		http.Error(w, "render feed error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	_, _ = w.Write(out)
+}
+
+func (s *Server) handleOPML(w http.ResponseWriter, r *http.Request) {
+	sources, err := s.store.ListSources(r.Context())
+	if err != nil {
+		http.Error(w, "failed to load sources", http.StatusInternalServerError)
+		return
+	}
+	vfeeds, _ := s.store.ListVirtualFeeds(r.Context())
+	data, err := feed.RenderOPML(s.cfg.PublicURL, sources, vfeeds)
+	if err != nil {
+		http.Error(w, "failed to render OPML", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/x-opml; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="rssbar.opml"`)
+	_, _ = w.Write(data)
+}
+
+// --- Discovery (One-Click URL-to-RSS) ---
+
+type discoverInput struct {
+	URL        string `json:"url"`
+	Hint       string `json:"hint"`
+	MinLevel   string `json:"min_level"`
+	FullText   bool   `json:"full_text"`
+	ProxyMedia bool   `json:"proxy_media"`
+	ForceAI    bool   `json:"force_ai"`
+}
+
+func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
+	var in discoverInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	in.URL = strings.TrimSpace(in.URL)
+	if in.URL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url is required"})
+		return
+	}
+	if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") {
+		in.URL = "https://" + in.URL
+	}
+
+	// Step 1: L0 Protocol-First Probe (Native RSS/Atom/JSON Feed & Google News Sitemap) unless user asks to skip L0 or ForceAI.
+	if !in.ForceAI && (in.MinLevel == "" || in.MinLevel == "auto" || in.MinLevel == "L0") {
+		probe, err := s.l0.ProbeWebsite(r.Context(), in.URL)
+		if err == nil && probe != nil {
+			// Prefer native feeds first!
+			for _, feedURL := range probe.NativeFeeds {
+				if l0Res, err := s.l0.FetchNativeFeed(r.Context(), feedURL, "", "", nil); err == nil && len(l0Res.Items) > 0 {
+					rec := recipe.Recipe{
+						ID:          db.MakeSlug(firstNonEmpty(l0Res.Title, probe.Title, hostOf(in.URL))),
+						Name:        firstNonEmpty(l0Res.Title, probe.Title, hostOf(in.URL)),
+						Description: firstNonEmpty(l0Res.Description, probe.Description),
+						Version:     1,
+						Match:       recipe.MatchSpec{URL: feedURL},
+						Fetch:       recipe.FetchSpec{MinLevel: "L0", MaxLevel: "L1", PollInterval: "adaptive"},
+						Extract:     recipe.ExtractSpec{Strategy: "native_feed"},
+						Enrich:      recipe.EnrichSpec{FullText: in.FullText, ProxyMedia: in.ProxyMedia, MaxItems: 30},
+						Health:      recipe.HealthSpec{MinItems: 1, AutoHeal: true},
+					}
+					rec.Normalize()
+					yml, _ := rec.ToYAML()
+					writeJSON(w, http.StatusOK, map[string]any{
+						"name":             rec.Name,
+						"description":      rec.Description,
+						"site_url":         firstNonEmpty(l0Res.SiteURL, in.URL),
+						"resolved_url":     feedURL,
+						"level_used":       "L0",
+						"strategy":         "native_feed",
+						"used_ai":          false,
+						"recipe_yaml":      yml,
+						"preview_items":    l0Res.Items[:min(len(l0Res.Items), 10)],
+						"validation_notes": []string{fmt.Sprintf("L0 Protocol-First discovered native feed (%d items)", len(l0Res.Items))},
+					})
+					return
+				}
+			}
+			// Prefer Google News Sitemaps before heavier HTML extraction!
+			for _, smURL := range probe.Sitemaps {
+				low := strings.ToLower(smURL)
+				if !strings.Contains(low, "news") && len(probe.Sitemaps) > 1 {
+					continue
+				}
+				if l0Res, err := s.l0.FetchSitemap(r.Context(), smURL, "", "", nil, 25); err == nil && len(l0Res.Items) >= 3 {
+					rec := recipe.Recipe{
+						ID:          db.MakeSlug(firstNonEmpty(probe.Title, l0Res.Title, hostOf(in.URL))),
+						Name:        firstNonEmpty(probe.Title, l0Res.Title, hostOf(in.URL)),
+						Description: probe.Description,
+						Version:     1,
+						Match:       recipe.MatchSpec{URL: smURL},
+						Fetch:       recipe.FetchSpec{MinLevel: "L0", MaxLevel: "L1", PollInterval: "adaptive"},
+						Extract:     recipe.ExtractSpec{Strategy: "sitemap"},
+						Enrich:      recipe.EnrichSpec{FullText: in.FullText, ProxyMedia: in.ProxyMedia, MaxItems: 30},
+						Health:      recipe.HealthSpec{MinItems: 1, AutoHeal: true},
+					}
+					rec.Normalize()
+					yml, _ := rec.ToYAML()
+					writeJSON(w, http.StatusOK, map[string]any{
+						"name":             rec.Name,
+						"description":      rec.Description,
+						"site_url":         in.URL,
+						"resolved_url":     smURL,
+						"level_used":       "L0",
+						"strategy":         "sitemap",
+						"used_ai":          false,
+						"recipe_yaml":      yml,
+						"preview_items":    l0Res.Items[:min(len(l0Res.Items), 10)],
+						"validation_notes": []string{fmt.Sprintf("L0 Protocol-First discovered News Sitemap (%d items)", len(l0Res.Items))},
+					})
+					return
+				}
+			}
+		}
+	}
+
+	// Step 2: Escalate to Python Worker (L1 TLS -> Hydration JSON -> AI / Heuristic Recipe Synthesizer + Sandbox Validator).
+	if s.worker == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no native feed found at L0 and Python extraction worker is unavailable"})
+		return
+	}
+	wResp, err := s.worker.Discover(r.Context(), workerclient.DiscoverRequest{
+		URL:        in.URL,
+		Hint:       in.Hint,
+		MinLevel:   in.MinLevel,
+		FullText:   in.FullText,
+		ProxyMedia: in.ProxyMedia,
+		ProxyURL:   s.cfg.DefaultProxy,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":             wResp.Name,
+		"description":      wResp.Description,
+		"site_url":         firstNonEmpty(wResp.SiteURL, in.URL),
+		"resolved_url":     in.URL,
+		"level_used":       wResp.LevelUsed,
+		"strategy":         wResp.Strategy,
+		"used_ai":          wResp.UsedAI,
+		"recipe_yaml":      wResp.RecipeYAML,
+		"preview_items":    wResp.PreviewItems,
+		"validation_notes": wResp.ValidationNotes,
+		"error":            wResp.Error,
+	})
+}
+
+// --- Sources Handlers ---
+
+func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListSources(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"public_url": s.cfg.PublicURL,
+		"sources":    list,
+	})
+}
+
+type createSourceInput struct {
+	Name          string                    `json:"name"`
+	Slug          string                    `json:"slug"`
+	Description   string                    `json:"description"`
+	URL           string                    `json:"url"`
+	SiteURL       string                    `json:"site_url"`
+	Tags          []string                  `json:"tags"`
+	CurrentLevel  string                    `json:"current_level"`
+	RecipeYAML    string                    `json:"recipe_yaml"`
+	AutoHeal      *bool                     `json:"auto_heal"`
+	FullText      bool                      `json:"full_text"`
+	ProxyMedia    *bool                     `json:"proxy_media"`
+	EgressProfile string                    `json:"egress_profile"`
+	PollMinutes   int                       `json:"poll_minutes"`
+	InitialItems  []workerclient.WorkerItem `json:"initial_items"`
+}
+
+func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
+	var in createSourceInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if strings.TrimSpace(in.Name) == "" || strings.TrimSpace(in.URL) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name and url are required"})
+		return
+	}
+	if strings.TrimSpace(in.RecipeYAML) != "" {
+		if _, err := recipe.ParseYAML(in.RecipeYAML); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid recipe_yaml: " + err.Error()})
+			return
+		}
+	}
+
+	autoHeal := true
+	if in.AutoHeal != nil {
+		autoHeal = *in.AutoHeal
+	}
+	proxyMedia := true
+	if in.ProxyMedia != nil {
+		proxyMedia = *in.ProxyMedia
+	}
+	pollSec := int(s.cfg.DefaultPollInterval.Seconds())
+	if in.PollMinutes > 0 {
+		pollSec = in.PollMinutes * 60
+	}
+
+	src := &db.Source{
+		Slug:            in.Slug,
+		Name:            strings.TrimSpace(in.Name),
+		Description:     strings.TrimSpace(in.Description),
+		Type:            db.SourceTypeWeb,
+		URL:             strings.TrimSpace(in.URL),
+		SiteURL:         firstNonEmpty(in.SiteURL, in.URL),
+		Tags:            in.Tags,
+		Enabled:         true,
+		CurrentLevel:    firstNonEmpty(in.CurrentLevel, "L0"),
+		RecipeYAML:      in.RecipeYAML,
+		AutoHeal:        autoHeal,
+		FullText:        in.FullText,
+		ProxyMedia:      proxyMedia,
+		EgressProfile:   firstNonEmpty(in.EgressProfile, "direct"),
+		PollIntervalSec: pollSec,
+	}
+	if err := s.store.CreateSource(r.Context(), src, "initial"); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	// Seed initial preview items if provided so the feed is non-empty immediately!
+	if len(in.InitialItems) > 0 {
+		dbItems := make([]db.Item, 0, len(in.InitialItems))
+		for _, wi := range in.InitialItems {
+			dbItems = append(dbItems, wi.ToDBItem())
+		}
+		inserted, _ := s.store.UpsertItems(r.Context(), src.ID, dbItems)
+		_ = s.store.RecordFetchResult(r.Context(), src.ID, src.CurrentLevel, "ok", "", "", "", len(dbItems), inserted, 0, pollSec, time.Now().UTC().Add(time.Duration(pollSec)*time.Second))
+	} else if s.cfg.SchedulerEnabled {
+		// Trigger immediate background fetch.
+		srcCopy := *src
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), s.cfg.WorkerTimeout+10*time.Second)
+			defer cancel()
+			s.sched.FetchSource(ctx, &srcCopy)
+		}()
+	}
+
+	fresh, _ := s.store.GetSource(r.Context(), src.ID)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"source":    fresh,
+		"feed_urls": s.feedURLsFor(fresh.Slug),
+	})
+}
+
+func (s *Server) handleCreateNewsletter(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name        string   `json:"name"`
+		Description string   `json:"description"`
+		Slug        string   `json:"slug"`
+		Tags        []string `json:"tags"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if strings.TrimSpace(in.Name) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	localPart := "sub-" + crypto.RandomHex(5)
+	inboundAddr := fmt.Sprintf("%s@%s", localPart, s.cfg.SMTPDomain)
+
+	src := &db.Source{
+		Slug:           in.Slug,
+		Name:           strings.TrimSpace(in.Name),
+		Description:    strings.TrimSpace(in.Description),
+		Type:           db.SourceTypeNewsletter,
+		Tags:           in.Tags,
+		Enabled:        true,
+		CurrentLevel:   "SMTP",
+		ProxyMedia:     true,
+		InboundAddress: inboundAddr,
+		LastStatus:     "ok",
+	}
+	if err := s.store.CreateSource(r.Context(), src, "newsletter"); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"source":          src,
+		"inbound_address": inboundAddr,
+		"feed_urls":       s.feedURLsFor(src.Slug),
+	})
+}
+
+func (s *Server) handleCreatePushSource(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name        string   `json:"name"`
+		Description string   `json:"description"`
+		SiteURL     string   `json:"site_url"`
+		Slug        string   `json:"slug"`
+		Tags        []string `json:"tags"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if strings.TrimSpace(in.Name) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	pushToken := "push_" + crypto.RandomHex(16)
+	src := &db.Source{
+		Slug:         in.Slug,
+		Name:         strings.TrimSpace(in.Name),
+		Description:  strings.TrimSpace(in.Description),
+		SiteURL:      strings.TrimSpace(in.SiteURL),
+		Type:         db.SourceTypePush,
+		Tags:         in.Tags,
+		Enabled:      true,
+		CurrentLevel: "PUSH",
+		ProxyMedia:   true,
+		PushToken:    pushToken,
+		LastStatus:   "ok",
+	}
+	if err := s.store.CreateSource(r.Context(), src, "push"); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"source":     src,
+		"ingest_url": fmt.Sprintf("%s/api/v1/ingest/%s", s.cfg.PublicURL, src.ID),
+		"push_token": pushToken,
+		"feed_urls":  s.feedURLsFor(src.Slug),
+	})
+}
+
+func (s *Server) handlePushIngest(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	src, err := s.store.GetSource(r.Context(), id)
+	if err != nil || src == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	token := extractBearer(r)
+	okAdmin := s.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminToken)) == 1
+	okPush := src.PushToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(src.PushToken)) == 1
+	if s.cfg.AdminToken != "" || src.PushToken != "" {
+		if !okAdmin && !okPush {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid push token"})
+			return
+		}
+	}
+
+	var payload struct {
+		Items []workerclient.WorkerItem `json:"items"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON items payload"})
+		return
+	}
+	dbItems := make([]db.Item, 0, len(payload.Items))
+	for _, wi := range payload.Items {
+		dbItems = append(dbItems, wi.ToDBItem())
+	}
+	inserted, err := s.store.UpsertItems(r.Context(), src.ID, dbItems)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.store.RecordFetchResult(r.Context(), src.ID, "PUSH", "ok", "", "", "", len(dbItems), inserted, 0, src.PollIntervalSec, time.Now().UTC().Add(24*time.Hour))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         "ok",
+		"items_received": len(dbItems),
+		"items_inserted": inserted,
+	})
+}
+
+func (s *Server) handleTestNewsletterEmail(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	src, err := s.store.GetSource(r.Context(), id)
+	if err != nil || src == nil || src.InboundAddress == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "newsletter source not found"})
+		return
+	}
+	var in struct {
+		From    string `json:"from"`
+		Subject string `json:"subject"`
+		HTML    string `json:"html"`
+		RawMIME string `json:"raw_mime"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	raw := in.RawMIME
+	if raw == "" {
+		from := firstNonEmpty(in.From, "Newsletter Demo <digest@example.com>")
+		subj := firstNonEmpty(in.Subject, "Test Newsletter Issue")
+		body := firstNonEmpty(in.HTML, "<h2>Hello from RSSBar Newsletter-to-RSS</h2><p>This email was converted directly into an RSS item.</p>")
+		raw = fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n%s",
+			from, src.InboundAddress, subj, time.Now().UTC().Format(time.RFC1123Z), body)
+	}
+	item, err := s.smtpSrv.IngestRawEmail(r.Context(), src.InboundAddress, []byte(raw))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "item": item})
+}
+
+func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
+	src, err := s.store.GetSource(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if src == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"source":    src,
+		"feed_urls": s.feedURLsFor(src.Slug),
+	})
+}
+
+func (s *Server) handleUpdateSource(w http.ResponseWriter, r *http.Request) {
+	src, err := s.store.GetSource(r.Context(), r.PathValue("id"))
+	if err != nil || src == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	var in struct {
+		Name            *string  `json:"name"`
+		Description     *string  `json:"description"`
+		URL             *string  `json:"url"`
+		SiteURL         *string  `json:"site_url"`
+		Tags            []string `json:"tags"`
+		Enabled         *bool    `json:"enabled"`
+		AutoHeal        *bool    `json:"auto_heal"`
+		FullText        *bool    `json:"full_text"`
+		ProxyMedia      *bool    `json:"proxy_media"`
+		EgressProfile   *string  `json:"egress_profile"`
+		PollIntervalSec *int     `json:"poll_interval_sec"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if in.Name != nil {
+		src.Name = strings.TrimSpace(*in.Name)
+	}
+	if in.Description != nil {
+		src.Description = strings.TrimSpace(*in.Description)
+	}
+	if in.URL != nil {
+		src.URL = strings.TrimSpace(*in.URL)
+	}
+	if in.SiteURL != nil {
+		src.SiteURL = strings.TrimSpace(*in.SiteURL)
+	}
+	if in.Tags != nil {
+		src.Tags = in.Tags
+	}
+	if in.Enabled != nil {
+		src.Enabled = *in.Enabled
+	}
+	if in.AutoHeal != nil {
+		src.AutoHeal = *in.AutoHeal
+	}
+	if in.FullText != nil {
+		src.FullText = *in.FullText
+	}
+	if in.ProxyMedia != nil {
+		src.ProxyMedia = *in.ProxyMedia
+	}
+	if in.EgressProfile != nil {
+		src.EgressProfile = *in.EgressProfile
+	}
+	if in.PollIntervalSec != nil && *in.PollIntervalSec >= 60 {
+		src.PollIntervalSec = *in.PollIntervalSec
+	}
+	if err := s.store.UpdateSourceMeta(r.Context(), src); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"source": src})
+}
+
+func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteSource(r.Context(), r.PathValue("id")); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleSourceItems(w http.ResponseWriter, r *http.Request) {
+	src, err := s.store.GetSource(r.Context(), r.PathValue("id"))
+	if err != nil || src == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	limit := parseIntQuery(r, "limit", 50)
+	items, err := s.store.ListItemsBySource(r.Context(), src.ID, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleTriggerFetch(w http.ResponseWriter, r *http.Request) {
+	src, err := s.store.GetSource(r.Context(), r.PathValue("id"))
+	if err != nil || src == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	out := s.sched.FetchSource(r.Context(), src)
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleTriggerHeal(w http.ResponseWriter, r *http.Request) {
+	src, err := s.store.GetSource(r.Context(), r.PathValue("id"))
+	if err != nil || src == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	if s.worker == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker unavailable"})
+		return
+	}
+	healResp, err := s.worker.Heal(r.Context(), workerclient.HealRequest{
+		URL:           src.URL,
+		OldRecipeYAML: src.RecipeYAML,
+		FailureReason: firstNonEmpty(src.LastError, "manual self-heal triggered by operator"),
+		ProxyURL:      s.cfg.DefaultProxy,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if healResp.Healed && strings.TrimSpace(healResp.NewRecipeYAML) != "" {
+		reason := "ai_heal_manual"
+		if !healResp.UsedAI {
+			reason = "heuristic_heal_manual"
+		}
+		newVer, err := s.store.UpdateSourceRecipe(r.Context(), src.ID, healResp.NewRecipeYAML, healResp.LevelUsed, reason)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		dbItems := make([]db.Item, 0, len(healResp.PreviewItems))
+		for _, wi := range healResp.PreviewItems {
+			dbItems = append(dbItems, wi.ToDBItem())
+		}
+		inserted, _ := s.store.UpsertItems(r.Context(), src.ID, dbItems)
+		_ = s.store.RecordFetchResult(r.Context(), src.ID, healResp.LevelUsed, "healed", "", "", "", len(dbItems), inserted, 0, src.PollIntervalSec, time.Now().UTC().Add(time.Duration(src.PollIntervalSec)*time.Second))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"healed":           true,
+			"used_ai":          healResp.UsedAI,
+			"new_version":      newVer,
+			"level_used":       healResp.LevelUsed,
+			"new_recipe_yaml":  healResp.NewRecipeYAML,
+			"items_inserted":   inserted,
+			"preview_items":    healResp.PreviewItems,
+			"validation_notes": healResp.ValidationNotes,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, healResp)
+}
+
+func (s *Server) handleListRecipeVersions(w http.ResponseWriter, r *http.Request) {
+	src, err := s.store.GetSource(r.Context(), r.PathValue("id"))
+	if err != nil || src == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	vers, err := s.store.ListRecipeVersions(r.Context(), src.ID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"versions": vers})
+}
+
+func (s *Server) handleUpdateRecipe(w http.ResponseWriter, r *http.Request) {
+	src, err := s.store.GetSource(r.Context(), r.PathValue("id"))
+	if err != nil || src == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	var in struct {
+		RecipeYAML string `json:"recipe_yaml"`
+		Reason     string `json:"reason"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	parsed, err := recipe.ParseYAML(in.RecipeYAML)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid recipe YAML: " + err.Error()})
+		return
+	}
+	ver, err := s.store.UpdateSourceRecipe(r.Context(), src.ID, in.RecipeYAML, parsed.Fetch.MinLevel, firstNonEmpty(in.Reason, "manual_edit"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"version": ver, "status": "updated"})
+}
+
+func (s *Server) handleRollbackRecipe(w http.ResponseWriter, r *http.Request) {
+	src, err := s.store.GetSource(r.Context(), r.PathValue("id"))
+	if err != nil || src == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	targetVer, err := strconv.Atoi(r.PathValue("version"))
+	if err != nil || targetVer <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid version number"})
+		return
+	}
+	newVer, err := s.store.RollbackRecipeVersion(r.Context(), src.ID, targetVer)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "recipe version not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rolled_back_to": targetVer, "new_version": newVer})
+}
+
+// --- Virtual Feeds ---
+
+func (s *Server) handleListVirtualFeeds(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListVirtualFeeds(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"virtual_feeds": list})
+}
+
+func (s *Server) handleCreateVirtualFeed(w http.ResponseWriter, r *http.Request) {
+	var in db.VirtualFeed
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if strings.TrimSpace(in.Name) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	if err := s.store.CreateVirtualFeed(r.Context(), &in); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"virtual_feed": in,
+		"feed_urls": map[string]string{
+			"rss":  fmt.Sprintf("%s/vfeeds/%s.xml", s.cfg.PublicURL, in.Slug),
+			"atom": fmt.Sprintf("%s/vfeeds/%s.atom", s.cfg.PublicURL, in.Slug),
+			"json": fmt.Sprintf("%s/vfeeds/%s.json", s.cfg.PublicURL, in.Slug),
+		},
+	})
+}
+
+func (s *Server) handleDeleteVirtualFeed(w http.ResponseWriter, r *http.Request) {
+	_ = s.store.DeleteVirtualFeed(r.Context(), r.PathValue("id"))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// --- Encrypted Credentials Vault ---
+
+func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListCredentials(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"credentials": list})
+}
+
+func (s *Server) handleUpsertCredential(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Domain   string            `json:"domain"`
+		Label    string            `json:"label"`
+		Cookies  string            `json:"cookies"`
+		Headers  map[string]string `json:"headers"`
+		ProxyURL string            `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if strings.TrimSpace(in.Domain) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain is required"})
+		return
+	}
+	payloadBytes, _ := json.Marshal(db.CredentialPayload{
+		Cookies:  in.Cookies,
+		Headers:  in.Headers,
+		ProxyURL: in.ProxyURL,
+	})
+	enc, err := s.vault.Encrypt(payloadBytes)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "encrypt credential failed"})
+		return
+	}
+	cred, err := s.store.UpsertCredential(r.Context(), in.Domain, in.Label, enc)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"credential": cred})
+}
+
+func (s *Server) handleDeleteCredential(w http.ResponseWriter, r *http.Request) {
+	_ = s.store.DeleteCredential(r.Context(), r.PathValue("id"))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// --- Stats, Presets, Search, Logs ---
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	st, err := s.store.GetStats(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleListPresets(w http.ResponseWriter, r *http.Request) {
+	presets, _ := recipe.LoadPresets(s.cfg.RecipesDir)
+	if presets == nil {
+		presets = []recipe.Recipe{}
+	}
+	type presetView struct {
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		URL         string `json:"url"`
+		MinLevel    string `json:"min_level"`
+		Strategy    string `json:"strategy"`
+		RecipeYAML  string `json:"recipe_yaml"`
+	}
+	out := make([]presetView, 0, len(presets))
+	for _, p := range presets {
+		yml, _ := p.ToYAML()
+		out = append(out, presetView{
+			ID:          p.ID,
+			Name:        firstNonEmpty(p.Name, p.ID),
+			Description: p.Description,
+			URL:         p.Match.URL,
+			MinLevel:    p.Fetch.MinLevel,
+			Strategy:    p.Extract.Strategy,
+			RecipeYAML:  yml,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"presets": out})
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	limit := parseIntQuery(r, "limit", 30)
+	items, err := s.store.SearchItems(r.Context(), q, limit)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	srcID := r.URL.Query().Get("source_id")
+	limit := parseIntQuery(r, "limit", 40)
+	logs, err := s.store.ListFetchLogs(r.Context(), srcID, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+// --- Helpers ---
+
+func (s *Server) feedURLsFor(slug string) map[string]string {
+	return map[string]string{
+		"rss":  fmt.Sprintf("%s/feeds/%s.xml", s.cfg.PublicURL, slug),
+		"atom": fmt.Sprintf("%s/feeds/%s.atom", s.cfg.PublicURL, slug),
+		"json": fmt.Sprintf("%s/feeds/%s.json", s.cfg.PublicURL, slug),
+	}
+}
+
+func splitSlugFormat(param string) (string, string) {
+	switch {
+	case strings.HasSuffix(param, ".xml"):
+		return strings.TrimSuffix(param, ".xml"), "rss"
+	case strings.HasSuffix(param, ".rss"):
+		return strings.TrimSuffix(param, ".rss"), "rss"
+	case strings.HasSuffix(param, ".atom"):
+		return strings.TrimSuffix(param, ".atom"), "atom"
+	case strings.HasSuffix(param, ".json"):
+		return strings.TrimSuffix(param, ".json"), "json"
+	default:
+		return param, "rss"
+	}
+}
+
+func parseIntQuery(r *http.Request, key string, def int) int {
+	v := r.URL.Query().Get(key)
+	if v == "" {
+		return def
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return n
+	}
+	return def
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func hostOf(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return rawURL
+	}
+	return u.Host
+}

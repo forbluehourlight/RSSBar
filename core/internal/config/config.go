@@ -1,0 +1,105 @@
+package config
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config holds all runtime settings for the RSSBar Go Control Plane.
+// Defaults are tuned for a 1C1G–1C2G VPS ("lite" profile).
+type Config struct {
+	Host            string
+	Port            int
+	PublicURL       string
+	DBPath          string
+	MediaCacheDir   string
+	MediaCacheMaxMB int64
+
+	AdminToken string
+	SecretKey  string
+
+	SMTPEnabled bool
+	SMTPAddr    string
+	SMTPDomain  string
+
+	SchedulerEnabled    bool
+	SchedulerTick       time.Duration
+	MaxConcurrentFetch  int
+	DomainMinInterval   time.Duration
+	DefaultPollInterval time.Duration
+	MinPollInterval     time.Duration
+	MaxPollInterval     time.Duration
+
+	WorkerURL     string
+	WorkerToken   string
+	WorkerTimeout time.Duration
+
+	RecipesDir     string
+	DefaultProxy   string
+	PluginsDir     string
+}
+
+// Load reads configuration from environment variables with safe lite-VPS defaults.
+func Load() Config {
+	publicURL := strings.TrimRight(envStr("RSSBAR_PUBLIC_URL", "http://localhost:8080"), "/")
+	return Config{
+		Host:            envStr("RSSBAR_HOST", "0.0.0.0"),
+		Port:            envInt("RSSBAR_PORT", 8080),
+		PublicURL:       publicURL,
+		DBPath:          envStr("RSSBAR_DB_PATH", "./data/rssbar.db"),
+		MediaCacheDir:   envStr("RSSBAR_MEDIA_CACHE_DIR", "./data/media_cache"),
+		MediaCacheMaxMB: int64(envInt("RSSBAR_MEDIA_CACHE_MAX_MB", 256)),
+
+		AdminToken: envStr("RSSBAR_ADMIN_TOKEN", ""),
+		SecretKey:  envStr("RSSBAR_SECRET_KEY", "rssbar-dev-insecure-secret-change-in-prod"),
+
+		SMTPEnabled: envBool("RSSBAR_SMTP_ENABLED", true),
+		SMTPAddr:    envStr("RSSBAR_SMTP_ADDR", ":2525"),
+		SMTPDomain:  envStr("RSSBAR_SMTP_DOMAIN", "in.rss.local"),
+
+		SchedulerEnabled:    envBool("RSSBAR_SCHEDULER_ENABLED", true),
+		SchedulerTick:       time.Duration(envInt("RSSBAR_SCHEDULER_TICK_SECONDS", 30)) * time.Second,
+		MaxConcurrentFetch:  envInt("RSSBAR_MAX_CONCURRENT_FETCHES", 4),
+		DomainMinInterval:   time.Duration(envInt("RSSBAR_DOMAIN_MIN_INTERVAL_SECONDS", 3)) * time.Second,
+		DefaultPollInterval: time.Duration(envInt("RSSBAR_DEFAULT_POLL_MINUTES", 30)) * time.Minute,
+		MinPollInterval:     time.Duration(envInt("RSSBAR_MIN_POLL_MINUTES", 5)) * time.Minute,
+		MaxPollInterval:     time.Duration(envInt("RSSBAR_MAX_POLL_MINUTES", 360)) * time.Minute,
+
+		WorkerURL:     strings.TrimRight(envStr("RSSBAR_WORKER_URL", "http://127.0.0.1:8001"), "/"),
+		WorkerToken:   envStr("RSSBAR_WORKER_TOKEN", ""),
+		WorkerTimeout: time.Duration(envInt("RSSBAR_WORKER_TIMEOUT_SECONDS", 45)) * time.Second,
+
+		RecipesDir:   envStr("RSSBAR_RECIPES_DIR", "./recipes"),
+		DefaultProxy: envStr("DEFAULT_RESIDENTIAL_PROXY", ""),
+		PluginsDir:   envStr("RSSBAR_PLUGINS_DIR", "./plugins"),
+	}
+}
+
+func envStr(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	v := envStr(key, "")
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.ToLower(envStr(key, ""))
+	if v == "" {
+		return fallback
+	}
+	return v == "1" || v == "true" || v == "yes" || v == "on"
+}

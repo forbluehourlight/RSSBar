@@ -1,0 +1,19 @@
+id: hacker-news-frontpage
+name: Hacker News Frontpage
+description: Hacker News 首页热门科技与工程讨论（L0 协议直连 + 可选全文补全）
+version: 1
+match:
+  url: https://hnrss.org/frontpage
+fetch:
+  min_level: L0
+  max_level: L1
+  poll_interval: adaptive
+extract:
+  strategy: native_feed
+enrich:
+  full_text: false
+  proxy_media: true
+  max_items: 30
+health:
+  min_items: 3
+  auto_heal: true

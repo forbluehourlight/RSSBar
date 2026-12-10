@@ -1,0 +1,989 @@
+package db
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+)
+
+var slugCleanRe = regexp.MustCompile(`[^a-z0-9-]+`)
+
+// Store manages persistent SQLite WAL storage for RSSBar.
+type Store struct {
+	db *sql.DB
+}
+
+// Open initializes a SQLite database with WAL mode, foreign keys, and schema migrations.
+func Open(dbPath string) (*Store, error) {
+	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create db dir: %w", err)
+		}
+	}
+	dsn := dbPath
+	if dbPath != ":memory:" {
+		dsn = fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", dbPath)
+	}
+	conn, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// SQLite WAL works best with a single writer connection pool on low-RAM VPS.
+	conn.SetMaxOpenConns(1)
+	conn.SetMaxIdleConns(1)
+
+	if err := migrate(conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("migrate sqlite: %w", err)
+	}
+	return &Store{db: conn}, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func migrate(conn *sql.DB) error {
+	schema := `
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS sources (
+	id TEXT PRIMARY KEY,
+	slug TEXT NOT NULL UNIQUE,
+	name TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	type TEXT NOT NULL DEFAULT 'web',
+	url TEXT NOT NULL DEFAULT '',
+	site_url TEXT NOT NULL DEFAULT '',
+	icon_url TEXT NOT NULL DEFAULT '',
+	tags_json TEXT NOT NULL DEFAULT '[]',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	current_level TEXT NOT NULL DEFAULT 'L0',
+	recipe_yaml TEXT NOT NULL DEFAULT '',
+	recipe_version INTEGER NOT NULL DEFAULT 1,
+	auto_heal INTEGER NOT NULL DEFAULT 1,
+	full_text INTEGER NOT NULL DEFAULT 0,
+	proxy_media INTEGER NOT NULL DEFAULT 1,
+	egress_profile TEXT NOT NULL DEFAULT 'direct',
+	inbound_address TEXT NOT NULL DEFAULT '',
+	push_token TEXT NOT NULL DEFAULT '',
+	etag TEXT NOT NULL DEFAULT '',
+	last_modified TEXT NOT NULL DEFAULT '',
+	poll_interval_sec INTEGER NOT NULL DEFAULT 1800,
+	next_fetch_at DATETIME NOT NULL,
+	last_fetch_at DATETIME,
+	last_success_at DATETIME,
+	last_status TEXT NOT NULL DEFAULT 'pending',
+	last_error TEXT NOT NULL DEFAULT '',
+	last_latency_ms INTEGER NOT NULL DEFAULT 0,
+	consecutive_errors INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sources_next_fetch ON sources(enabled, type, next_fetch_at);
+CREATE INDEX IF NOT EXISTS idx_sources_inbound ON sources(inbound_address);
+
+CREATE TABLE IF NOT EXISTS items (
+	id TEXT PRIMARY KEY,
+	source_id TEXT NOT NULL,
+	guid TEXT NOT NULL,
+	canonical_url TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL,
+	author TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	content_html TEXT NOT NULL DEFAULT '',
+	content_text TEXT NOT NULL DEFAULT '',
+	image_url TEXT NOT NULL DEFAULT '',
+	enclosure_url TEXT NOT NULL DEFAULT '',
+	enclosure_type TEXT NOT NULL DEFAULT '',
+	categories_json TEXT NOT NULL DEFAULT '[]',
+	content_hash TEXT NOT NULL,
+	published_at DATETIME NOT NULL,
+	fetched_at DATETIME NOT NULL,
+	FOREIGN KEY(source_id) REFERENCES sources(id) ON DELETE CASCADE,
+	UNIQUE(source_id, guid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_items_source_pub ON items(source_id, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_items_hash ON items(content_hash);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+	item_id UNINDEXED,
+	title,
+	summary,
+	content_text,
+	tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS recipe_versions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	source_id TEXT NOT NULL,
+	version INTEGER NOT NULL,
+	recipe_yaml TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT 'manual',
+	created_at DATETIME NOT NULL,
+	FOREIGN KEY(source_id) REFERENCES sources(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_recipe_versions_source ON recipe_versions(source_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS credentials (
+	id TEXT PRIMARY KEY,
+	domain TEXT NOT NULL UNIQUE,
+	label TEXT NOT NULL DEFAULT '',
+	encrypted_blob TEXT NOT NULL,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fetch_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	source_id TEXT NOT NULL,
+	level TEXT NOT NULL DEFAULT 'L0',
+	status TEXT NOT NULL,
+	items_found INTEGER NOT NULL DEFAULT 0,
+	items_new INTEGER NOT NULL DEFAULT 0,
+	latency_ms INTEGER NOT NULL DEFAULT 0,
+	error_msg TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	FOREIGN KEY(source_id) REFERENCES sources(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_fetch_logs_source ON fetch_logs(source_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_fetch_logs_created ON fetch_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS virtual_feeds (
+	id TEXT PRIMARY KEY,
+	slug TEXT NOT NULL UNIQUE,
+	name TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	source_ids_json TEXT NOT NULL DEFAULT '[]',
+	include_keywords_json TEXT NOT NULL DEFAULT '[]',
+	exclude_keywords_json TEXT NOT NULL DEFAULT '[]',
+	deduplicate INTEGER NOT NULL DEFAULT 1,
+	max_items INTEGER NOT NULL DEFAULT 50,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+`
+	_, err := conn.Exec(schema)
+	return err
+}
+
+// MakeSlug turns a human title into a clean URL slug.
+func MakeSlug(input string) string {
+	s := strings.ToLower(strings.TrimSpace(input))
+	s = strings.ReplaceAll(s, " ", "-")
+	s = strings.ReplaceAll(s, "_", "-")
+	s = slugCleanRe.ReplaceAllString(s, "")
+	s = strings.Trim(s, "-")
+	if len(s) > 48 {
+		s = strings.Trim(s[:48], "-")
+	}
+	if s == "" {
+		s = "feed-" + uuid.New().String()[:8]
+	}
+	return s
+}
+
+// CanonicalizeURL normalizes tracking params so duplicate articles share a URL key.
+func CanonicalizeURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.Fragment = ""
+	u.Host = strings.ToLower(u.Host)
+	q := u.Query()
+	for key := range q {
+		lk := strings.ToLower(key)
+		if strings.HasPrefix(lk, "utm_") || lk == "spm" || lk == "ref" || lk == "fbclid" || lk == "gclid" || lk == "source" {
+			q.Del(key)
+		}
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// ComputeItemHash builds a stable deduplication hash from title and URL/content.
+func ComputeItemHash(title, canonicalURL, content string) string {
+	normTitle := strings.ToLower(strings.TrimSpace(title))
+	h := sha256.New()
+	h.Write([]byte(normTitle))
+	h.Write([]byte("|"))
+	if canonicalURL != "" {
+		h.Write([]byte(canonicalURL))
+	} else {
+		if len(content) > 512 {
+			content = content[:512]
+		}
+		h.Write([]byte(content))
+	}
+	return hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// CreateSource inserts a new source and records its initial Recipe version if present.
+func (s *Store) CreateSource(ctx context.Context, src *Source, versionReason string) error {
+	now := time.Now().UTC()
+	if src.ID == "" {
+		src.ID = uuid.New().String()
+	}
+	if src.Slug == "" {
+		src.Slug = MakeSlug(src.Name)
+	}
+	if src.Type == "" {
+		src.Type = SourceTypeWeb
+	}
+	if src.CurrentLevel == "" {
+		switch src.Type {
+		case SourceTypeNewsletter:
+			src.CurrentLevel = "SMTP"
+		case SourceTypePush:
+			src.CurrentLevel = "PUSH"
+		default:
+			src.CurrentLevel = "L0"
+		}
+	}
+	if src.RecipeVersion <= 0 {
+		src.RecipeVersion = 1
+	}
+	if src.PollIntervalSec <= 0 {
+		src.PollIntervalSec = 1800
+	}
+	if src.NextFetchAt.IsZero() {
+		src.NextFetchAt = now
+	}
+	if src.LastStatus == "" {
+		src.LastStatus = "pending"
+	}
+	if src.EgressProfile == "" {
+		src.EgressProfile = "direct"
+	}
+	src.CreatedAt = now
+	src.UpdatedAt = now
+
+	tagsJSON, _ := json.Marshal(src.Tags)
+
+	// Ensure unique slug on collision.
+	var exists int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE slug = ?`, src.Slug).Scan(&exists)
+	if exists > 0 {
+		src.Slug = fmt.Sprintf("%s-%s", src.Slug, uuid.New().String()[:6])
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO sources (
+			id, slug, name, description, type, url, site_url, icon_url, tags_json,
+			enabled, current_level, recipe_yaml, recipe_version, auto_heal, full_text,
+			proxy_media, egress_profile, inbound_address, push_token, etag, last_modified,
+			poll_interval_sec, next_fetch_at, last_status, last_error, last_latency_ms,
+			consecutive_errors, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		src.ID, src.Slug, src.Name, src.Description, string(src.Type), src.URL, src.SiteURL, src.IconURL, string(tagsJSON),
+		boolToInt(src.Enabled), src.CurrentLevel, src.RecipeYAML, src.RecipeVersion, boolToInt(src.AutoHeal), boolToInt(src.FullText),
+		boolToInt(src.ProxyMedia), src.EgressProfile, strings.ToLower(src.InboundAddress), src.PushToken, src.ETag, src.LastModified,
+		src.PollIntervalSec, src.NextFetchAt, src.LastStatus, src.LastError, src.LastLatencyMs,
+		src.ConsecutiveErrors, src.CreatedAt, src.UpdatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(src.RecipeYAML) != "" {
+		if versionReason == "" {
+			versionReason = "initial"
+		}
+		_, _ = s.db.ExecContext(ctx, `
+			INSERT INTO recipe_versions (source_id, version, recipe_yaml, reason, created_at)
+			VALUES (?, ?, ?, ?, ?)`,
+			src.ID, src.RecipeVersion, src.RecipeYAML, versionReason, now,
+		)
+	}
+	return nil
+}
+
+func (s *Store) scanSource(scanner interface{ Scan(...any) error }) (*Source, error) {
+	var src Source
+	var tagsJSON string
+	var enabled, autoHeal, fullText, proxyMedia int
+	var lastFetch, lastSuccess sql.NullTime
+	var srcType string
+
+	err := scanner.Scan(
+		&src.ID, &src.Slug, &src.Name, &src.Description, &srcType, &src.URL, &src.SiteURL, &src.IconURL, &tagsJSON,
+		&enabled, &src.CurrentLevel, &src.RecipeYAML, &src.RecipeVersion, &autoHeal, &fullText,
+		&proxyMedia, &src.EgressProfile, &src.InboundAddress, &src.PushToken, &src.ETag, &src.LastModified,
+		&src.PollIntervalSec, &src.NextFetchAt, &lastFetch, &lastSuccess, &src.LastStatus, &src.LastError,
+		&src.LastLatencyMs, &src.ConsecutiveErrors, &src.CreatedAt, &src.UpdatedAt, &src.ItemCount,
+	)
+	if err != nil {
+		return nil, err
+	}
+	src.Type = SourceType(srcType)
+	src.Enabled = enabled == 1
+	src.AutoHeal = autoHeal == 1
+	src.FullText = fullText == 1
+	src.ProxyMedia = proxyMedia == 1
+	_ = json.Unmarshal([]byte(tagsJSON), &src.Tags)
+	if src.Tags == nil {
+		src.Tags = []string{}
+	}
+	if lastFetch.Valid {
+		t := lastFetch.Time
+		src.LastFetchAt = &t
+	}
+	if lastSuccess.Valid {
+		t := lastSuccess.Time
+		src.LastSuccessAt = &t
+	}
+	return &src, nil
+}
+
+const sourceSelectColumns = `
+	s.id, s.slug, s.name, s.description, s.type, s.url, s.site_url, s.icon_url, s.tags_json,
+	s.enabled, s.current_level, s.recipe_yaml, s.recipe_version, s.auto_heal, s.full_text,
+	s.proxy_media, s.egress_profile, s.inbound_address, s.push_token, s.etag, s.last_modified,
+	s.poll_interval_sec, s.next_fetch_at, s.last_fetch_at, s.last_success_at, s.last_status,
+	s.last_error, s.last_latency_ms, s.consecutive_errors, s.created_at, s.updated_at,
+	(SELECT COUNT(1) FROM items i WHERE i.source_id = s.id) AS item_count
+`
+
+func (s *Store) GetSource(ctx context.Context, idOrSlug string) (*Source, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources s WHERE s.id = ? OR s.slug = ? LIMIT 1`, idOrSlug, idOrSlug)
+	src, err := s.scanSource(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return src, err
+}
+
+func (s *Store) GetSourceByInboundAddress(ctx context.Context, addr string) (*Source, error) {
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	row := s.db.QueryRowContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources s WHERE s.inbound_address = ? LIMIT 1`, addr)
+	src, err := s.scanSource(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return src, err
+}
+
+func (s *Store) ListSources(ctx context.Context) ([]Source, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources s ORDER BY s.created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Source
+	for rows.Next() {
+		src, err := s.scanSource(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *src)
+	}
+	if out == nil {
+		out = []Source{}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListDueSources(ctx context.Context, now time.Time, limit int) ([]Source, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+sourceSelectColumns+`
+		FROM sources s
+		WHERE s.enabled = 1 AND s.type = 'web' AND s.next_fetch_at <= ?
+		ORDER BY s.next_fetch_at ASC
+		LIMIT ?`, now.UTC(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Source
+	for rows.Next() {
+		src, err := s.scanSource(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *src)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateSourceMeta(ctx context.Context, src *Source) error {
+	src.UpdatedAt = time.Now().UTC()
+	tagsJSON, _ := json.Marshal(src.Tags)
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE sources SET
+			name = ?, description = ?, url = ?, site_url = ?, tags_json = ?,
+			enabled = ?, auto_heal = ?, full_text = ?, proxy_media = ?,
+			egress_profile = ?, poll_interval_sec = ?, updated_at = ?
+		WHERE id = ?`,
+		src.Name, src.Description, src.URL, src.SiteURL, string(tagsJSON),
+		boolToInt(src.Enabled), boolToInt(src.AutoHeal), boolToInt(src.FullText), boolToInt(src.ProxyMedia),
+		src.EgressProfile, src.PollIntervalSec, src.UpdatedAt, src.ID,
+	)
+	return err
+}
+
+// UpdateSourceRecipe atomically updates a source's Recipe YAML and records a version snapshot.
+func (s *Store) UpdateSourceRecipe(ctx context.Context, sourceID, recipeYAML, level, reason string) (int, error) {
+	now := time.Now().UTC()
+	var currentVer int
+	if err := s.db.QueryRowContext(ctx, `SELECT recipe_version FROM sources WHERE id = ?`, sourceID).Scan(&currentVer); err != nil {
+		return 0, err
+	}
+	nextVer := currentVer + 1
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	if level != "" {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE sources SET recipe_yaml = ?, recipe_version = ?, current_level = ?, updated_at = ?
+			WHERE id = ?`, recipeYAML, nextVer, level, now, sourceID)
+	} else {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE sources SET recipe_yaml = ?, recipe_version = ?, updated_at = ?
+			WHERE id = ?`, recipeYAML, nextVer, now, sourceID)
+	}
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO recipe_versions (source_id, version, recipe_yaml, reason, created_at)
+		VALUES (?, ?, ?, ?, ?)`, sourceID, nextVer, recipeYAML, reason, now)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return nextVer, nil
+}
+
+func (s *Store) ListRecipeVersions(ctx context.Context, sourceID string) ([]RecipeVersion, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, source_id, version, recipe_yaml, reason, created_at
+		FROM recipe_versions WHERE source_id = ? ORDER BY version DESC LIMIT 20`, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RecipeVersion
+	for rows.Next() {
+		var rv RecipeVersion
+		if err := rows.Scan(&rv.ID, &rv.SourceID, &rv.Version, &rv.RecipeYAML, &rv.Reason, &rv.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, rv)
+	}
+	if out == nil {
+		out = []RecipeVersion{}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RollbackRecipeVersion(ctx context.Context, sourceID string, version int) (int, error) {
+	var yamlStr string
+	err := s.db.QueryRowContext(ctx, `SELECT recipe_yaml FROM recipe_versions WHERE source_id = ? AND version = ?`, sourceID, version).Scan(&yamlStr)
+	if err != nil {
+		return 0, err
+	}
+	return s.UpdateSourceRecipe(ctx, sourceID, yamlStr, "", fmt.Sprintf("rollback_to_v%d", version))
+}
+
+func (s *Store) DeleteSource(ctx context.Context, idOrSlug string) error {
+	src, err := s.GetSource(ctx, idOrSlug)
+	if err != nil {
+		return err
+	}
+	if src == nil {
+		return sql.ErrNoRows
+	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM items_fts WHERE item_id IN (SELECT id FROM items WHERE source_id = ?)`, src.ID)
+	_, err = s.db.ExecContext(ctx, `DELETE FROM sources WHERE id = ?`, src.ID)
+	return err
+}
+
+// RecordFetchResult updates source health, conditional HTTP headers, adaptive poll interval, and logs telemetry.
+func (s *Store) RecordFetchResult(ctx context.Context, sourceID, level, status, errMsg, etag, lastMod string, itemsFound, itemsNew int, latencyMs int64, nextPollSec int, nextFetchAt time.Time) error {
+	now := time.Now().UTC()
+	var err error
+	if status == "ok" || status == "not_modified" || status == "healed" {
+		_, err = s.db.ExecContext(ctx, `
+			UPDATE sources SET
+				current_level = CASE WHEN ? != '' THEN ? ELSE current_level END,
+				etag = CASE WHEN ? != '' THEN ? ELSE etag END,
+				last_modified = CASE WHEN ? != '' THEN ? ELSE last_modified END,
+				poll_interval_sec = ?,
+				next_fetch_at = ?,
+				last_fetch_at = ?,
+				last_success_at = ?,
+				last_status = ?,
+				last_error = '',
+				last_latency_ms = ?,
+				consecutive_errors = 0,
+				updated_at = ?
+			WHERE id = ?`,
+			level, level, etag, etag, lastMod, lastMod,
+			nextPollSec, nextFetchAt.UTC(), now, now, status, latencyMs, now, sourceID,
+		)
+	} else {
+		_, err = s.db.ExecContext(ctx, `
+			UPDATE sources SET
+				current_level = CASE WHEN ? != '' THEN ? ELSE current_level END,
+				poll_interval_sec = ?,
+				next_fetch_at = ?,
+				last_fetch_at = ?,
+				last_status = ?,
+				last_error = ?,
+				last_latency_ms = ?,
+				consecutive_errors = consecutive_errors + 1,
+				updated_at = ?
+			WHERE id = ?`,
+			level, level, nextPollSec, nextFetchAt.UTC(), now, status, errMsg, latencyMs, now, sourceID,
+		)
+	}
+	if err != nil {
+		return err
+	}
+	_, _ = s.db.ExecContext(ctx, `
+		INSERT INTO fetch_logs (source_id, level, status, items_found, items_new, latency_ms, error_msg, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		sourceID, level, status, itemsFound, itemsNew, latencyMs, errMsg, now,
+	)
+	// Prune old fetch logs to keep SQLite tiny on 1C1G VPS.
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM fetch_logs WHERE created_at < ?`, now.Add(-14*24*time.Hour))
+	return nil
+}
+
+// UpsertItems deduplicates and inserts items into the persistent store + FTS5 index.
+// Returns the count of newly inserted items.
+func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) (int, error) {
+	if len(items) == 0 {
+		return 0, nil
+	}
+	now := time.Now().UTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	inserted := 0
+	for _, it := range items {
+		it.Title = strings.TrimSpace(it.Title)
+		if it.Title == "" {
+			continue
+		}
+		it.CanonicalURL = CanonicalizeURL(it.CanonicalURL)
+		if it.GUID == "" {
+			if it.CanonicalURL != "" {
+				it.GUID = it.CanonicalURL
+			} else {
+				it.GUID = ComputeItemHash(it.Title, "", it.ContentText)
+			}
+		}
+		if it.ContentHash == "" {
+			it.ContentHash = ComputeItemHash(it.Title, it.CanonicalURL, it.ContentText)
+		}
+		if it.PublishedAt.IsZero() {
+			it.PublishedAt = now
+		}
+		if it.ID == "" {
+			it.ID = uuid.New().String()
+		}
+		catsJSON, _ := json.Marshal(it.Categories)
+
+		res, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO items (
+				id, source_id, guid, canonical_url, title, author, summary,
+				content_html, content_text, image_url, enclosure_url, enclosure_type,
+				categories_json, content_hash, published_at, fetched_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			it.ID, sourceID, it.GUID, it.CanonicalURL, it.Title, it.Author, it.Summary,
+			it.ContentHTML, it.ContentText, it.ImageURL, it.EnclosureURL, it.EnclosureType,
+			string(catsJSON), it.ContentHash, it.PublishedAt.UTC(), now,
+		)
+		if err != nil {
+			return inserted, err
+		}
+		n, _ := res.RowsAffected()
+		if n > 0 {
+			inserted++
+			_, _ = tx.ExecContext(ctx, `INSERT INTO items_fts (item_id, title, summary, content_text) VALUES (?, ?, ?, ?)`,
+				it.ID, it.Title, it.Summary, it.ContentText)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return inserted, err
+	}
+	return inserted, nil
+}
+
+// ListItemsBySource returns newest items for a source.
+func (s *Store) ListItemsBySource(ctx context.Context, sourceID string, limit int) ([]Item, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, source_id, guid, canonical_url, title, author, summary,
+			content_html, content_text, image_url, enclosure_url, enclosure_type,
+			categories_json, content_hash, published_at, fetched_at
+		FROM items
+		WHERE source_id = ?
+		ORDER BY published_at DESC, fetched_at DESC
+		LIMIT ?`, sourceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanItems(rows)
+}
+
+// ListItemsForVirtualFeed gathers, filters, and optionally deduplicates items across multiple sources.
+func (s *Store) ListItemsForVirtualFeed(ctx context.Context, vf *VirtualFeed) ([]Item, error) {
+	limit := vf.MaxItems
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	query := `
+		SELECT id, source_id, guid, canonical_url, title, author, summary,
+			content_html, content_text, image_url, enclosure_url, enclosure_type,
+			categories_json, content_hash, published_at, fetched_at
+		FROM items`
+	var args []any
+	if len(vf.SourceIDs) > 0 {
+		ph := make([]string, len(vf.SourceIDs))
+		for i, id := range vf.SourceIDs {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		query += ` WHERE source_id IN (` + strings.Join(ph, ",") + `)`
+	}
+	query += ` ORDER BY published_at DESC, fetched_at DESC LIMIT ?`
+	// Fetch extra rows to accommodate keyword filtering & dedup.
+	args = append(args, limit*4)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	raw, err := scanItems(rows)
+	if err != nil {
+		return nil, err
+	}
+
+	seenHashes := make(map[string]struct{}, len(raw))
+	out := make([]Item, 0, limit)
+	for _, it := range raw {
+		haystack := strings.ToLower(it.Title + " " + it.Summary + " " + it.ContentText)
+		if len(vf.IncludeKeywords) > 0 {
+			matched := false
+			for _, kw := range vf.IncludeKeywords {
+				kw = strings.ToLower(strings.TrimSpace(kw))
+				if kw != "" && strings.Contains(haystack, kw) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		excluded := false
+		for _, kw := range vf.ExcludeKeywords {
+			kw = strings.ToLower(strings.TrimSpace(kw))
+			if kw != "" && strings.Contains(haystack, kw) {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		if vf.Deduplicate {
+			if _, ok := seenHashes[it.ContentHash]; ok {
+				continue
+			}
+			seenHashes[it.ContentHash] = struct{}{}
+		}
+		out = append(out, it)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// SearchItems performs full-text search via SQLite FTS5.
+func (s *Store) SearchItems(ctx context.Context, q string, limit int) ([]Item, error) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return []Item{}, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT i.id, i.source_id, i.guid, i.canonical_url, i.title, i.author, i.summary,
+			i.content_html, i.content_text, i.image_url, i.enclosure_url, i.enclosure_type,
+			i.categories_json, i.content_hash, i.published_at, i.fetched_at
+		FROM items i
+		INNER JOIN items_fts f ON f.item_id = i.id
+		WHERE items_fts MATCH ?
+		ORDER BY i.published_at DESC
+		LIMIT ?`, q, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanItems(rows)
+}
+
+func scanItems(rows *sql.Rows) ([]Item, error) {
+	var out []Item
+	for rows.Next() {
+		var it Item
+		var catsJSON string
+		if err := rows.Scan(
+			&it.ID, &it.SourceID, &it.GUID, &it.CanonicalURL, &it.Title, &it.Author, &it.Summary,
+			&it.ContentHTML, &it.ContentText, &it.ImageURL, &it.EnclosureURL, &it.EnclosureType,
+			&catsJSON, &it.ContentHash, &it.PublishedAt, &it.FetchedAt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(catsJSON), &it.Categories)
+		out = append(out, it)
+	}
+	if out == nil {
+		out = []Item{}
+	}
+	return out, rows.Err()
+}
+
+// --- Credentials Vault persistence ---
+
+func (s *Store) UpsertCredential(ctx context.Context, domain, label, encryptedBlob string) (*Credential, error) {
+	now := time.Now().UTC()
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	id := uuid.New().String()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO credentials (id, domain, label, encrypted_blob, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(domain) DO UPDATE SET
+			label = excluded.label,
+			encrypted_blob = excluded.encrypted_blob,
+			updated_at = excluded.updated_at`,
+		id, domain, label, encryptedBlob, now, now)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetCredentialByDomain(ctx, domain)
+}
+
+func (s *Store) GetCredentialByDomain(ctx context.Context, domain string) (*Credential, error) {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	var c Credential
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, domain, label, encrypted_blob, created_at, updated_at
+		FROM credentials WHERE domain = ? LIMIT 1`, domain).Scan(
+		&c.ID, &c.Domain, &c.Label, &c.EncryptedBlob, &c.CreatedAt, &c.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &c, err
+}
+
+func (s *Store) ListCredentials(ctx context.Context) ([]Credential, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, domain, label, encrypted_blob, created_at, updated_at FROM credentials ORDER BY domain ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Credential
+	for rows.Next() {
+		var c Credential
+		if err := rows.Scan(&c.ID, &c.Domain, &c.Label, &c.EncryptedBlob, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	if out == nil {
+		out = []Credential{}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteCredential(ctx context.Context, idOrDomain string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM credentials WHERE id = ? OR domain = ?`, idOrDomain, strings.ToLower(idOrDomain))
+	return err
+}
+
+// --- Virtual Feeds ---
+
+func (s *Store) CreateVirtualFeed(ctx context.Context, vf *VirtualFeed) error {
+	now := time.Now().UTC()
+	if vf.ID == "" {
+		vf.ID = uuid.New().String()
+	}
+	if vf.Slug == "" {
+		vf.Slug = MakeSlug(vf.Name)
+	}
+	if vf.MaxItems <= 0 {
+		vf.MaxItems = 50
+	}
+	vf.CreatedAt = now
+	vf.UpdatedAt = now
+	srcJSON, _ := json.Marshal(vf.SourceIDs)
+	incJSON, _ := json.Marshal(vf.IncludeKeywords)
+	excJSON, _ := json.Marshal(vf.ExcludeKeywords)
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO virtual_feeds (id, slug, name, description, source_ids_json, include_keywords_json, exclude_keywords_json, deduplicate, max_items, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		vf.ID, vf.Slug, vf.Name, vf.Description, string(srcJSON), string(incJSON), string(excJSON),
+		boolToInt(vf.Deduplicate), vf.MaxItems, vf.CreatedAt, vf.UpdatedAt,
+	)
+	return err
+}
+
+func (s *Store) GetVirtualFeed(ctx context.Context, idOrSlug string) (*VirtualFeed, error) {
+	var vf VirtualFeed
+	var srcJSON, incJSON, excJSON string
+	var dedup int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, slug, name, description, source_ids_json, include_keywords_json, exclude_keywords_json, deduplicate, max_items, created_at, updated_at
+		FROM virtual_feeds WHERE id = ? OR slug = ? LIMIT 1`, idOrSlug, idOrSlug).Scan(
+		&vf.ID, &vf.Slug, &vf.Name, &vf.Description, &srcJSON, &incJSON, &excJSON, &dedup, &vf.MaxItems, &vf.CreatedAt, &vf.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	vf.Deduplicate = dedup == 1
+	_ = json.Unmarshal([]byte(srcJSON), &vf.SourceIDs)
+	_ = json.Unmarshal([]byte(incJSON), &vf.IncludeKeywords)
+	_ = json.Unmarshal([]byte(excJSON), &vf.ExcludeKeywords)
+	return &vf, nil
+}
+
+func (s *Store) ListVirtualFeeds(ctx context.Context) ([]VirtualFeed, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, slug, name, description, source_ids_json, include_keywords_json, exclude_keywords_json, deduplicate, max_items, created_at, updated_at
+		FROM virtual_feeds ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []VirtualFeed
+	for rows.Next() {
+		var vf VirtualFeed
+		var srcJSON, incJSON, excJSON string
+		var dedup int
+		if err := rows.Scan(&vf.ID, &vf.Slug, &vf.Name, &vf.Description, &srcJSON, &incJSON, &excJSON, &dedup, &vf.MaxItems, &vf.CreatedAt, &vf.UpdatedAt); err != nil {
+			return nil, err
+		}
+		vf.Deduplicate = dedup == 1
+		_ = json.Unmarshal([]byte(srcJSON), &vf.SourceIDs)
+		_ = json.Unmarshal([]byte(incJSON), &vf.IncludeKeywords)
+		_ = json.Unmarshal([]byte(excJSON), &vf.ExcludeKeywords)
+		out = append(out, vf)
+	}
+	if out == nil {
+		out = []VirtualFeed{}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteVirtualFeed(ctx context.Context, idOrSlug string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM virtual_feeds WHERE id = ? OR slug = ?`, idOrSlug, idOrSlug)
+	return err
+}
+
+// --- Fetch Logs & Dashboard Stats ---
+
+func (s *Store) ListFetchLogs(ctx context.Context, sourceID string, limit int) ([]FetchLog, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	var rows *sql.Rows
+	var err error
+	if sourceID != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, source_id, level, status, items_found, items_new, latency_ms, error_msg, created_at
+			FROM fetch_logs WHERE source_id = ? ORDER BY created_at DESC LIMIT ?`, sourceID, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, source_id, level, status, items_found, items_new, latency_ms, error_msg, created_at
+			FROM fetch_logs ORDER BY created_at DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FetchLog
+	for rows.Next() {
+		var l FetchLog
+		if err := rows.Scan(&l.ID, &l.SourceID, &l.Level, &l.Status, &l.ItemsFound, &l.ItemsNew, &l.LatencyMs, &l.ErrorMsg, &l.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	if out == nil {
+		out = []FetchLog{}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetStats(ctx context.Context) (*DashboardStats, error) {
+	st := &DashboardStats{}
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources`).Scan(&st.TotalSources)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE consecutive_errors = 0`).Scan(&st.HealthySources)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE consecutive_errors > 0`).Scan(&st.ErrorSources)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM items`).Scan(&st.TotalItems)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM virtual_feeds`).Scan(&st.VirtualFeeds)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM credentials`).Scan(&st.CredentialsCount)
+
+	since := time.Now().UTC().Add(-24 * time.Hour)
+	var notMod int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM fetch_logs WHERE created_at >= ?`, since).Scan(&st.FetchesLast24h)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM fetch_logs WHERE created_at >= ? AND status = 'not_modified'`, since).Scan(&notMod)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM fetch_logs WHERE created_at >= ? AND status = 'healed'`, since).Scan(&st.HealsLast24h)
+	if st.FetchesLast24h > 0 {
+		st.NotModifiedRate24 = float64(notMod) / float64(st.FetchesLast24h)
+	}
+	return st, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

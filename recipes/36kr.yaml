@@ -1,0 +1,19 @@
+id: 36kr-latest
+name: 36氪 · 最新科技与创投资讯
+description: 36氪中文科技商业资讯（L0 协议直连 + 防盗链图片反代）
+version: 1
+match:
+  url: https://36kr.com/feed
+fetch:
+  min_level: L0
+  max_level: L1
+  poll_interval: adaptive
+extract:
+  strategy: native_feed
+enrich:
+  full_text: false
+  proxy_media: true
+  max_items: 30
+health:
+  min_items: 2
+  auto_heal: true

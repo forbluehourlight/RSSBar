@@ -1,0 +1,261 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/forbluehourlight/RSSBar/core/internal/config"
+	"github.com/forbluehourlight/RSSBar/core/internal/crypto"
+	"github.com/forbluehourlight/RSSBar/core/internal/db"
+	"github.com/forbluehourlight/RSSBar/core/internal/ingest"
+	"github.com/forbluehourlight/RSSBar/core/internal/media"
+	"github.com/forbluehourlight/RSSBar/core/internal/plugin"
+	"github.com/forbluehourlight/RSSBar/core/internal/scheduler"
+	"github.com/forbluehourlight/RSSBar/core/internal/workerclient"
+)
+
+func TestFullCoreAPIPipelineFeedsAndAutoHeal(t *testing.T) {
+	// 1. Mock upstream image server for Media Proxy verification
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("FAKEPNGDATA"))
+	}))
+	defer imgSrv.Close()
+
+	// 2. Mock Python Worker simulating L1 failure -> AI Auto-Heal recovery!
+	healCalls := 0
+	mockWorker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok","profile":"lite","llm_configured":true,"llm_model":"deepseek-chat","available_levels":["L0","L1"]}`))
+		case "/v1/fetch":
+			// Simulate site layout break returning 0 items
+			_, _ = w.Write([]byte(`{"status":"ok","level_used":"L1","items":[]}`))
+		case "/v1/heal":
+			healCalls++
+			resp := workerclient.HealResponse{
+				Healed:        true,
+				UsedAI:        true,
+				LevelUsed:     "L1",
+				NewRecipeYAML: "id: healed-site\nversion: 2\nmatch:\n  url: https://broken.example.com\nfetch:\n  min_level: L1\nextract:\n  strategy: adaptive_dom\n  item_selector: article.v2\nhealth:\n  min_items: 1\n  auto_heal: true\n",
+				PreviewItems: []workerclient.WorkerItem{
+					{
+						Title:        "Healed AI Article About Gemini",
+						CanonicalURL: "https://broken.example.com/healed-1",
+						Summary:      "Recovered automatically after layout change",
+						ContentHTML:  `<p>Recovered!</p><img src="` + imgSrv.URL + `/pic.png" />`,
+						ContentText:  "Recovered automatically after layout change",
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockWorker.Close()
+
+	// 3. Boot full Go Core stack with in-memory SQLite + temp media cache dir
+	tmpDir := t.TempDir()
+	cfg := config.Load()
+	cfg.AdminToken = "test-admin-secret"
+	cfg.SecretKey = "unit-test-vault-secret"
+	cfg.PublicURL = "http://rssbar.local"
+	cfg.MediaCacheDir = tmpDir
+	cfg.SMTPDomain = "in.rssbar.local"
+	cfg.SchedulerEnabled = false
+
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	vault := crypto.NewVault(cfg.SecretKey)
+	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 16)
+	l0 := ingest.NewL0Fetcher()
+	smtpSrv := ingest.NewNewsletterServer(store, ":0", cfg.SMTPDomain)
+	wc := workerclient.New(mockWorker.URL, "", 0)
+	sched := scheduler.New(cfg, store, vault, l0, wc)
+	pm := plugin.NewManager(tmpDir)
+
+	srv := NewServer(cfg, store, vault, mp, l0, smtpSrv, wc, sched, pm, nil)
+	handler := srv.Handler()
+
+	doReq := func(method, path string, body any, token string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Auth enforcement check
+	if rr := doReq("GET", "/api/v1/sources", nil, ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without admin token, got %d", rr.Code)
+	}
+
+	// Health endpoint is public
+	if rr := doReq("GET", "/health", nil, ""); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /health, got %d", rr.Code)
+	}
+
+	// Create a web source with fail_threshold_to_heal: 1 to test automatic AI self-healing!
+	brokenRecipe := `id: broken-site
+version: 1
+match:
+  url: https://broken.example.com
+fetch:
+  min_level: L1
+extract:
+  strategy: adaptive_dom
+  item_selector: article.old-broken
+health:
+  min_items: 1
+  auto_heal: true
+  fail_threshold_to_heal: 1
+`
+	createRR := doReq("POST", "/api/v1/sources", map[string]any{
+		"name":        "Broken News Demo",
+		"url":         "https://broken.example.com",
+		"recipe_yaml": brokenRecipe,
+		"proxy_media": true,
+	}, cfg.AdminToken)
+	if createRR.Code != http.StatusCreated {
+		t.Fatalf("create source failed (%d): %s", createRR.Code, createRR.Body.String())
+	}
+	var created struct {
+		Source db.Source `json:"source"`
+	}
+	_ = json.Unmarshal(createRR.Body.Bytes(), &created)
+
+	// Trigger synchronous fetch -> L1 returns 0 items -> auto-heal fires -> recovers item & bumps recipe to v2!
+	fetchRR := doReq("POST", "/api/v1/sources/"+created.Source.ID+"/fetch", nil, cfg.AdminToken)
+	if fetchRR.Code != http.StatusOK {
+		t.Fatalf("trigger fetch failed (%d): %s", fetchRR.Code, fetchRR.Body.String())
+	}
+	var outcome scheduler.FetchOutcome
+	_ = json.Unmarshal(fetchRR.Body.Bytes(), &outcome)
+	if !outcome.Healed || outcome.Status != "healed" || outcome.ItemsNew != 1 {
+		t.Fatalf("expected automatic AI self-heal outcome, got %+v", outcome)
+	}
+	if healCalls != 1 {
+		t.Fatalf("expected 1 heal call, got %d", healCalls)
+	}
+
+	// Verify Recipe version history has v1 + v2 and rollback works
+	versRR := doReq("GET", "/api/v1/sources/"+created.Source.ID+"/recipes", nil, cfg.AdminToken)
+	if !strings.Contains(versRR.Body.String(), `"ai_heal"`) {
+		t.Fatalf("expected ai_heal in recipe version history: %s", versRR.Body.String())
+	}
+
+	// Verify RSS 2.0, Atom 1.0, JSON Feed 1.1, and OPML 2.0 delivery (public, no token required!)
+	rssRR := doReq("GET", "/feeds/"+created.Source.Slug+".xml", nil, "")
+	if rssRR.Code != http.StatusOK || !strings.Contains(rssRR.Body.String(), "Healed AI Article About Gemini") {
+		t.Fatalf("RSS 2.0 render failed (%d): %s", rssRR.Code, rssRR.Body.String())
+	}
+	// Verify anti-hotlink media proxy URL rewriting inside RSS output
+	if !strings.Contains(rssRR.Body.String(), "http://rssbar.local/media/") {
+		t.Fatalf("expected rewritten media proxy URL in RSS body: %s", rssRR.Body.String())
+	}
+
+	atomRR := doReq("GET", "/feeds/"+created.Source.Slug+".atom", nil, "")
+	if atomRR.Code != http.StatusOK || !strings.Contains(atomRR.Body.String(), `<feed xmlns="http://www.w3.org/2005/Atom">`) {
+		t.Fatalf("Atom 1.0 render failed (%d)", atomRR.Code)
+	}
+
+	jsonRR := doReq("GET", "/feeds/"+created.Source.Slug+".json", nil, "")
+	if jsonRR.Code != http.StatusOK || !strings.Contains(jsonRR.Body.String(), `"https://jsonfeed.org/version/1.1"`) {
+		t.Fatalf("JSON Feed 1.1 render failed (%d)", jsonRR.Code)
+	}
+
+	opmlRR := doReq("GET", "/opml.xml", nil, "")
+	if opmlRR.Code != http.StatusOK || !strings.Contains(opmlRR.Body.String(), created.Source.Slug+".xml") {
+		t.Fatalf("OPML 2.0 render failed (%d)", opmlRR.Code)
+	}
+
+	// Verify HMAC Media Proxy serves upstream image and rejects forged signature
+	signedURL := mp.BuildProxyURL(imgSrv.URL+"/pic.png", "https://broken.example.com")
+	mediaPath := strings.TrimPrefix(signedURL, cfg.PublicURL)
+	mRR := doReq("GET", mediaPath, nil, "")
+	if mRR.Code != http.StatusOK || mRR.Body.String() != "FAKEPNGDATA" {
+		t.Fatalf("media proxy fetch failed (%d): %q", mRR.Code, mRR.Body.String())
+	}
+	badMediaRR := doReq("GET", "/media/deadbeef00000000?u=aHR0cHM6Ly9leGFtcGxlLmNvbQ&r=", nil, "")
+	if badMediaRR.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for invalid media signature, got %d", badMediaRR.Code)
+	}
+
+	// Verify Push Ingest API + Virtual Feed keyword filtering + FTS5 Search
+	pushCreate := doReq("POST", "/api/v1/sources/push", map[string]any{"name": "Edge Companion Feed"}, cfg.AdminToken)
+	var pushInfo struct {
+		Source    db.Source `json:"source"`
+		PushToken string    `json:"push_token"`
+	}
+	_ = json.Unmarshal(pushCreate.Body.Bytes(), &pushInfo)
+
+	pushIngest := doReq("POST", "/api/v1/ingest/"+pushInfo.Source.ID, map[string]any{
+		"items": []map[string]any{
+			{"title": "DeepSeek R2 Architecture Notes", "canonical_url": "https://x.com/user/status/1", "summary": "AI inference optimization"},
+			{"title": "Sponsored Ad Click Here", "canonical_url": "https://x.com/user/status/2", "summary": "Buy now"},
+		},
+	}, pushInfo.PushToken)
+	if pushIngest.Code != http.StatusOK {
+		t.Fatalf("push ingest failed (%d): %s", pushIngest.Code, pushIngest.Body.String())
+	}
+
+	// Virtual Feed including AI/Gemini/DeepSeek and excluding Sponsored
+	vfCreate := doReq("POST", "/api/v1/vfeeds", map[string]any{
+		"name":             "AI Curated",
+		"include_keywords": []string{"AI", "DeepSeek"},
+		"exclude_keywords": []string{"Sponsored"},
+		"deduplicate":      true,
+	}, cfg.AdminToken)
+	if vfCreate.Code != http.StatusCreated {
+		t.Fatalf("create virtual feed failed (%d): %s", vfCreate.Code, vfCreate.Body.String())
+	}
+	vfXML := doReq("GET", "/vfeeds/ai-curated.xml", nil, "")
+	if !strings.Contains(vfXML.Body.String(), "DeepSeek R2") || strings.Contains(vfXML.Body.String(), "Sponsored Ad") {
+		t.Fatalf("virtual feed filter mismatch: %s", vfXML.Body.String())
+	}
+
+	// FTS5 Full-Text Search
+	searchRR := doReq("GET", "/api/v1/search?q=DeepSeek", nil, cfg.AdminToken)
+	if searchRR.Code != http.StatusOK || !strings.Contains(searchRR.Body.String(), "DeepSeek R2") {
+		t.Fatalf("FTS5 search failed (%d): %s", searchRR.Code, searchRR.Body.String())
+	}
+
+	// Encrypted Credential Vault round-trip
+	credRR := doReq("POST", "/api/v1/credentials", map[string]any{
+		"domain":    "broken.example.com",
+		"label":     "Home Tailscale Exit",
+		"cookies":   "auth=secret123",
+		"proxy_url": "socks5://100.64.0.2:1080",
+	}, cfg.AdminToken)
+	if credRR.Code != http.StatusOK {
+		t.Fatalf("upsert credential failed (%d): %s", credRR.Code, credRR.Body.String())
+	}
+	// Verify plaintext cookie is NEVER leaked back in list response
+	listCreds := doReq("GET", "/api/v1/credentials", nil, cfg.AdminToken)
+	if strings.Contains(listCreds.Body.String(), "secret123") {
+		t.Fatalf("credential plaintext leaked in API response!")
+	}
+	// Verify store decrypts properly internally
+	storedCred, _ := store.GetCredentialByDomain(context.Background(), "broken.example.com")
+	if storedCred == nil || strings.Contains(storedCred.EncryptedBlob, "secret123") {
+		t.Fatalf("stored credential was not encrypted!")
+	}
+}

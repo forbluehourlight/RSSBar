@@ -1,0 +1,40 @@
+id: github-trending-daily
+name: GitHub Trending (Daily)
+description: 演示 L1 TLS 指纹模拟 + 自适应 DOM 结构指纹提取：无原生 RSS 的网页直出订阅源
+version: 1
+match:
+  url: https://github.com/trending?since=daily
+fetch:
+  min_level: L1
+  max_level: L2
+  tls_profile: chrome124
+  poll_interval: adaptive
+extract:
+  strategy: adaptive_dom
+  item_selector: article.Box-row
+  fields:
+    title:
+      path: h2 a
+    link:
+      path: h2 a
+      attr: href
+    summary:
+      path: p
+  fingerprints:
+    __item__:
+      tag: article
+      classes: ["Box-row"]
+      parent_tags: ["div", "div", "main"]
+      sibling_count: 25
+      avg_text_len: 140
+      has_link: true
+      extra:
+        child_tags: "div,h2,p"
+enrich:
+  full_text: false
+  proxy_media: true
+  max_items: 25
+health:
+  min_items: 5
+  auto_heal: true
+  fail_threshold_to_heal: 2

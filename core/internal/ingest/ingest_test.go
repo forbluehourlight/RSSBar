@@ -1,0 +1,193 @@
+package ingest
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/smtp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/forbluehourlight/RSSBar/core/internal/db"
+)
+
+func TestL0NativeFeedAndConditional304(t *testing.T) {
+	const etag = `"v1-rss-etag"`
+	rssXML := `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Demo Tech News</title>
+  <link>https://demo.example.com</link>
+  <description>Latest AI News</description>
+  <item>
+    <title>Next-Gen RSS Engine Released</title>
+    <link>https://demo.example.com/posts/1?utm_source=rss</link>
+    <guid>post-1</guid>
+    <pubDate>Thu, 10 Dec 2026 07:00:00 +0000</pubDate>
+    <description>Fast, low-memory, self-healing RSS core.</description>
+  </item>
+</channel></rss>`
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(rssXML))
+	}))
+	defer ts.Close()
+
+	l0 := NewL0Fetcher()
+	res, err := l0.FetchNativeFeed(context.Background(), ts.URL, "", "", nil)
+	if err != nil {
+		t.Fatalf("FetchNativeFeed failed: %v", err)
+	}
+	if res.NotModified || len(res.Items) != 1 || res.Items[0].Title != "Next-Gen RSS Engine Released" {
+		t.Fatalf("unexpected L0 native feed result: %+v", res)
+	}
+	if res.ETag != etag {
+		t.Fatalf("expected etag %s, got %s", etag, res.ETag)
+	}
+
+	// Conditional 304 check
+	res2, err := l0.FetchNativeFeed(context.Background(), ts.URL, etag, "", nil)
+	if err != nil {
+		t.Fatalf("second FetchNativeFeed failed: %v", err)
+	}
+	if !res2.NotModified {
+		t.Fatalf("expected 304 NotModified on conditional ETag fetch")
+	}
+}
+
+func TestL0NewsSitemapAndWebsiteProbe(t *testing.T) {
+	var baseURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprintf(w, `<html><head><title>Global Daily</title><link rel="alternate" type="application/rss+xml" href="/feed.xml" /></head><body>Hello</body></html>`)
+	})
+	mux.HandleFunc("/robots.txt", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "User-agent: *\nSitemap: %s/news-sitemap.xml\n", baseURL)
+	})
+	mux.HandleFunc("/news-sitemap.xml", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+  <url>
+    <loc>https://global.example.com/ai-breakthrough</loc>
+    <news:news>
+      <news:publication_date>2026-12-10T06:30:00Z</news:publication_date>
+      <news:title>Major AI Systems Breakthrough</news:title>
+      <news:keywords>AI, Systems</news:keywords>
+    </news:news>
+  </url>
+  <url>
+    <loc>https://global.example.com/energy-grid-2026</loc>
+    <lastmod>2026-12-10T05:00:00Z</lastmod>
+  </url>
+</urlset>`))
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	baseURL = ts.URL
+
+	l0 := NewL0Fetcher()
+	probe, err := l0.ProbeWebsite(context.Background(), baseURL)
+	if err != nil {
+		t.Fatalf("ProbeWebsite failed: %v", err)
+	}
+	if len(probe.NativeFeeds) != 1 || !strings.HasSuffix(probe.NativeFeeds[0], "/feed.xml") {
+		t.Fatalf("expected discovered native feed, got %+v", probe.NativeFeeds)
+	}
+	if len(probe.Sitemaps) != 1 || !strings.HasSuffix(probe.Sitemaps[0], "/news-sitemap.xml") {
+		t.Fatalf("expected discovered news sitemap, got %+v", probe.Sitemaps)
+	}
+
+	smRes, err := l0.FetchSitemap(context.Background(), baseURL+"/news-sitemap.xml", "", "", nil, 10)
+	if err != nil {
+		t.Fatalf("FetchSitemap failed: %v", err)
+	}
+	if len(smRes.Items) != 2 {
+		t.Fatalf("expected 2 sitemap items, got %d", len(smRes.Items))
+	}
+	if smRes.Items[0].Title != "Major AI Systems Breakthrough" {
+		t.Fatalf("unexpected news sitemap title: %q", smRes.Items[0].Title)
+	}
+	if smRes.Items[1].Title != "energy grid 2026" {
+		t.Fatalf("expected humanized slug title, got %q", smRes.Items[1].Title)
+	}
+}
+
+func TestNewsletterSMTPInboundEndToEnd(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite memory: %v", err)
+	}
+	defer store.Close()
+
+	inbound := "sub-demo@in.rss.test"
+	src := &db.Source{
+		Name:           "Stratechery Daily",
+		Type:           db.SourceTypeNewsletter,
+		Enabled:        true,
+		InboundAddress: inbound,
+	}
+	if err := store.CreateSource(context.Background(), src, "newsletter"); err != nil {
+		t.Fatalf("create newsletter source: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	ns := NewNewsletterServer(store, ln.Addr().String(), "in.rss.test")
+	go func() {
+		_ = ns.server.Serve(ln)
+	}()
+	defer ns.Close()
+
+	time.Sleep(50 * time.Millisecond)
+
+	rawEmail := strings.Join([]string{
+		"From: Ben Thompson <ben@stratechery.com>",
+		"To: " + inbound,
+		"Subject: =?UTF-8?B?5q+P5pel56eR5oqA566A5oql?=", // "每日科技简报"
+		"Message-ID: <issue-42@stratechery.com>",
+		"MIME-Version: 1.0",
+		"Content-Type: multipart/alternative; boundary=BOUND42",
+		"",
+		"--BOUND42",
+		"Content-Type: text/plain; charset=UTF-8",
+		"",
+		"Plain text summary of today's newsletter.",
+		"--BOUND42",
+		"Content-Type: text/html; charset=UTF-8",
+		"",
+		"<h1>Daily Briefing</h1><p>Full HTML newsletter body.</p>",
+		"--BOUND42--",
+	}, "\r\n")
+
+	if err := smtp.SendMail(ln.Addr().String(), nil, "ben@stratechery.com", []string{inbound}, []byte(rawEmail)); err != nil {
+		t.Fatalf("smtp.SendMail failed: %v", err)
+	}
+
+	items, err := store.ListItemsBySource(context.Background(), src.ID, 10)
+	if err != nil {
+		t.Fatalf("list items: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("expected 1 ingested newsletter item, got %d", len(items))
+	}
+	if items[0].Title != "每日科技简报" {
+		t.Fatalf("expected decoded UTF-8 subject '每日科技简报', got %q", items[0].Title)
+	}
+	if !strings.Contains(items[0].ContentHTML, "Full HTML newsletter body") {
+		t.Fatalf("unexpected HTML content: %q", items[0].ContentHTML)
+	}
+}

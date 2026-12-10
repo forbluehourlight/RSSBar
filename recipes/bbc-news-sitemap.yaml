@@ -1,0 +1,20 @@
+id: bbc-news-sitemap
+name: BBC News (Google News Sitemap)
+description: 演示 L0 News Sitemap 增量提取：零反爬获取全球主流新闻门户实时快讯
+version: 1
+match:
+  url: https://www.bbc.com/sitemaps/https-sitemap-com-news-1.xml
+fetch:
+  min_level: L0
+  max_level: L1
+  poll_interval: adaptive
+extract:
+  strategy: sitemap
+enrich:
+  full_text: true
+  extractor: trafilatura
+  proxy_media: true
+  max_items: 25
+health:
+  min_items: 3
+  auto_heal: false

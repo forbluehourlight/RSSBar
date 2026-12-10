@@ -1,0 +1,36 @@
+# Environment & secrets
+.env
+.env.local
+*.key
+*.pem
+
+# Data & runtime
+data/
+*.db
+*.db-wal
+*.db-shm
+media_cache/
+
+# Go build outputs
+core/bin/
+core/rssbar
+*.test
+coverage.out
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

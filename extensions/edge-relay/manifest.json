@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "RSSBar Edge Companion Relay",
+  "version": "1.0.0",
+  "description": "L5 边缘协同伴侣：一键同步自有站点 Cookie 到 VPS 加密保险箱，或从已登录页面直接采集条目推送至 RSSBar。",
+  "permissions": ["activeTab", "cookies", "storage", "scripting"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "RSSBar Edge Relay"
+  }
+}

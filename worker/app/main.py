@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+import time
+from typing import Any, Optional
+
+import yaml
+from fastapi import Depends, FastAPI, Header, HTTPException
+
+from app.ai.synthesizer import RecipeSynthesizer
+from app.config import Settings, load_settings
+from app.extractors.adaptive import execute_recipe
+from app.extractors.fulltext import extract_full_text
+from app.fetchers.browser import BrowserPool, fetch_with_escalation
+from app.fetchers.http_tls import HAS_CURL_CFFI, fetch_l1_tls
+from app.models.schemas import (
+    DiscoverRequest,
+    DiscoverResponse,
+    FetchRequest,
+    FetchResponse,
+    FullTextRequest,
+    FullTextResponse,
+    HealRequest,
+    HealResponse,
+    HealthResponse,
+    WorkerItem,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger("rssbar.worker")
+
+
+def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
+    settings = custom_settings or load_settings()
+    pool = BrowserPool(settings)
+    synthesizer = RecipeSynthesizer(settings)
+
+    app = FastAPI(title="RSSBar Extraction & AI Worker", version="1.0.0")
+
+    def verify_token(authorization: Optional[str] = Header(default=None)) -> None:
+        if not settings.worker_token:
+            return
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(status_code=401, detail="missing worker bearer token")
+        provided = authorization[7:].strip()
+        if not hmac.compare_digest(provided, settings.worker_token):
+            raise HTTPException(status_code=401, detail="invalid worker bearer token")
+
+    @app.get("/health", response_model=HealthResponse)
+    async def health() -> HealthResponse:
+        return HealthResponse(
+            status="ok",
+            profile=settings.profile,
+            llm_configured=settings.llm_configured,
+            llm_model=settings.llm_model if settings.llm_configured else "",
+            available_levels=settings.available_levels,
+            extra={"curl_cffi": HAS_CURL_CFFI},
+        )
+
+    @app.post("/v1/fetch", response_model=FetchResponse, dependencies=[Depends(verify_token)])
+    async def handle_fetch(req: FetchRequest) -> FetchResponse:
+        t0 = time.monotonic()
+        rec_dict: dict[str, Any] = {}
+        if req.recipe_yaml.strip():
+            try:
+                rec_dict = yaml.safe_load(req.recipe_yaml) or {}
+            except Exception as exc:
+                return FetchResponse(status="error", error=f"invalid recipe YAML: {exc}")
+
+        fetch_cfg = rec_dict.get("fetch") or {}
+        extract_cfg = rec_dict.get("extract") or {}
+        enrich_cfg = rec_dict.get("enrich") or {}
+
+        headers = dict(fetch_cfg.get("headers") or {})
+        cookies = ""
+        proxy_url = req.proxy_url or ""
+        if req.credentials:
+            headers.update(req.credentials.headers or {})
+            cookies = req.credentials.cookies or ""
+            if req.credentials.proxy_url:
+                proxy_url = req.credentials.proxy_url
+
+        try:
+            page = await fetch_with_escalation(
+                req.url,
+                settings,
+                pool,
+                min_level=str(fetch_cfg.get("min_level") or "L1"),
+                max_level=str(fetch_cfg.get("max_level") or "L3a"),
+                tls_profile=str(fetch_cfg.get("tls_profile") or "chrome124"),
+                headers=headers,
+                cookies=cookies,
+                etag=req.etag,
+                last_modified=req.last_modified,
+                proxy_url=proxy_url,
+                wait_selector=str(fetch_cfg.get("wait_selector") or ""),
+                xhr_pattern=str(fetch_cfg.get("xhr_pattern") or ""),
+            )
+        except Exception as exc:
+            return FetchResponse(
+                status="error",
+                error=str(exc),
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+
+        if page.not_modified:
+            return FetchResponse(
+                status="not_modified",
+                level_used=page.level_used,
+                etag=page.etag,
+                last_modified=page.last_modified,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+
+        if page.status_code >= 400:
+            return FetchResponse(
+                status="error",
+                level_used=page.level_used,
+                error=f"upstream HTTP {page.status_code} ({page.blocked_reason or 'error'})",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+
+        # Special case: single-article full-text hydration request from Go L0 pipeline
+        if extract_cfg.get("strategy") == "native_feed" and req.full_text:
+            ft = extract_full_text(page.html, page.final_url or req.url)
+            item = WorkerItem(
+                guid=req.url,
+                canonical_url=page.final_url or req.url,
+                title=ft.title or req.url,
+                author=ft.author,
+                content_html=ft.content_html,
+                content_text=ft.content_text,
+                image_url=ft.image_url,
+                published_at=ft.published_at,
+            )
+            return FetchResponse(
+                status="ok",
+                level_used=page.level_used,
+                items=[item],
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+
+        items, relocated, updated_rec = execute_recipe(page, rec_dict)
+
+        want_fulltext = req.full_text or bool(enrich_cfg.get("full_text"))
+        if want_fulltext and items:
+            await _enrich_items_fulltext(items[:5], headers=headers, cookies=cookies, proxy_url=proxy_url or settings.default_proxy)
+
+        updated_yaml = ""
+        if relocated:
+            updated_yaml = yaml.safe_dump(updated_rec, sort_keys=False, allow_unicode=True)
+
+        return FetchResponse(
+            status="ok",
+            level_used=page.level_used,
+            etag=page.etag,
+            last_modified=page.last_modified,
+            updated_recipe_yaml=updated_yaml,
+            adaptive_relocated=relocated,
+            items=items,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+
+    @app.post("/v1/discover", response_model=DiscoverResponse, dependencies=[Depends(verify_token)])
+    async def handle_discover(req: DiscoverRequest) -> DiscoverResponse:
+        min_level = req.min_level if req.min_level in {"L1", "L2", "L3a", "L3b"} else "L1"
+        headers = req.credentials.headers if req.credentials else None
+        cookies = req.credentials.cookies if req.credentials else ""
+        proxy_url = (req.credentials.proxy_url if req.credentials and req.credentials.proxy_url else req.proxy_url) or ""
+
+        try:
+            page = await fetch_with_escalation(
+                req.url,
+                settings,
+                pool,
+                min_level=min_level,
+                max_level="L3b" if settings.browser_enabled else ("L2" if settings.lightpanda_cdp_url else "L1"),
+                headers=headers,
+                cookies=cookies,
+                proxy_url=proxy_url,
+            )
+        except Exception as exc:
+            return DiscoverResponse(error=f"fetch failed: {exc}")
+
+        if page.status_code >= 400:
+            return DiscoverResponse(
+                level_used=page.level_used,
+                error=f"target returned HTTP {page.status_code} ({page.blocked_reason or 'blocked'})",
+            )
+
+        res = await synthesizer.discover_and_verify(
+            page,
+            hint=req.hint,
+            full_text=req.full_text,
+            proxy_media=req.proxy_media,
+        )
+        return DiscoverResponse(
+            name=res.get("name", ""),
+            description=res.get("description", ""),
+            site_url=res.get("site_url", req.url),
+            level_used=res.get("level_used", page.level_used),
+            strategy=res.get("strategy", "adaptive_dom"),
+            used_ai=bool(res.get("used_ai")),
+            recipe_yaml=res.get("recipe_yaml", ""),
+            preview_items=res.get("items", [])[:15],
+            validation_notes=res.get("validation_notes", []),
+            error=res.get("error", ""),
+        )
+
+    @app.post("/v1/heal", response_model=HealResponse, dependencies=[Depends(verify_token)])
+    async def handle_heal(req: HealRequest) -> HealResponse:
+        headers = req.credentials.headers if req.credentials else None
+        cookies = req.credentials.cookies if req.credentials else ""
+        proxy_url = (req.credentials.proxy_url if req.credentials and req.credentials.proxy_url else req.proxy_url) or ""
+
+        old_rec: dict[str, Any] = {}
+        try:
+            old_rec = yaml.safe_load(req.old_recipe_yaml) or {}
+        except Exception:
+            pass
+        enrich_cfg = old_rec.get("enrich") or {}
+
+        try:
+            page = await fetch_with_escalation(
+                req.url,
+                settings,
+                pool,
+                min_level="L1",
+                max_level="L3b" if settings.browser_enabled else ("L2" if settings.lightpanda_cdp_url else "L1"),
+                headers=headers,
+                cookies=cookies,
+                proxy_url=proxy_url,
+            )
+        except Exception as exc:
+            return HealResponse(healed=False, error=f"heal fetch failed: {exc}")
+
+        res = await synthesizer.discover_and_verify(
+            page,
+            full_text=bool(enrich_cfg.get("full_text")),
+            proxy_media=bool(enrich_cfg.get("proxy_media", True)),
+            old_recipe_yaml=req.old_recipe_yaml,
+            failure_reason=req.failure_reason,
+        )
+        return HealResponse(
+            healed=bool(res.get("ok")),
+            used_ai=bool(res.get("used_ai")),
+            level_used=res.get("level_used", page.level_used),
+            new_recipe_yaml=res.get("recipe_yaml", ""),
+            preview_items=res.get("items", [])[:15],
+            validation_notes=res.get("validation_notes", []),
+            error=res.get("error", ""),
+        )
+
+    @app.post("/v1/fulltext", response_model=FullTextResponse, dependencies=[Depends(verify_token)])
+    async def handle_fulltext(req: FullTextRequest) -> FullTextResponse:
+        headers = req.credentials.headers if req.credentials else None
+        cookies = req.credentials.cookies if req.credentials else ""
+        proxy_url = req.proxy_url or settings.default_proxy
+        try:
+            page = await fetch_l1_tls(req.url, headers=headers, cookies=cookies, proxy_url=proxy_url)
+            if page.status_code >= 400:
+                return FullTextResponse(url=req.url, error=f"HTTP {page.status_code}")
+            ft = extract_full_text(page.html, page.final_url or req.url)
+            return FullTextResponse(
+                url=page.final_url or req.url,
+                title=ft.title,
+                author=ft.author,
+                published_at=ft.published_at,
+                image_url=ft.image_url,
+                content_html=ft.content_html,
+                content_text=ft.content_text,
+                extractor=ft.extractor,
+            )
+        except Exception as exc:
+            return FullTextResponse(url=req.url, error=str(exc))
+
+    return app
+
+
+async def _enrich_items_fulltext(
+    items: list[WorkerItem],
+    *,
+    headers: Optional[dict[str, str]] = None,
+    cookies: str = "",
+    proxy_url: str = "",
+) -> None:
+    sem = asyncio.Semaphore(3)
+
+    async def enrich_one(item: WorkerItem) -> None:
+        if not item.canonical_url or len(item.content_text) > 600:
+            return
+        async with sem:
+            try:
+                page = await fetch_l1_tls(
+                    item.canonical_url, headers=headers, cookies=cookies, proxy_url=proxy_url, timeout=12.0
+                )
+                if page.status_code < 400 and page.html:
+                    ft = extract_full_text(page.html, page.final_url or item.canonical_url)
+                    if ft.content_html:
+                        item.content_html = ft.content_html
+                        item.content_text = ft.content_text
+                    if not item.author and ft.author:
+                        item.author = ft.author
+                    if not item.image_url and ft.image_url:
+                        item.image_url = ft.image_url
+            except Exception as exc:
+                logger.debug("fulltext enrich failed for %s: %s", item.canonical_url, exc)
+
+    await asyncio.gather(*(enrich_one(it) for it in items))
+
+
+app = create_app()

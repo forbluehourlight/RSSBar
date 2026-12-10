@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RSSBar · 下一代自适应 RSS 核心引擎</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>RSSBar</h1>
+        <span class="subtitle">Next-Gen Adaptive RSS Core · Go Control Plane + Python AI Worker</span>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="health-pill" class="pill pill-muted">检测引擎状态…</span>
+      <a class="btn btn-ghost" href="/opml.xml" target="_blank">导出 OPML</a>
+      <button class="btn btn-ghost" id="btn-auth">API Token</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="stats-grid" id="stats-grid">
+      <div class="stat-card"><span class="stat-label">活跃信息源</span><strong id="st-sources">-</strong></div>
+      <div class="stat-card"><span class="stat-label">健康 / 异常</span><strong id="st-health">-</strong></div>
+      <div class="stat-card"><span class="stat-label">持久化条目</span><strong id="st-items">-</strong></div>
+      <div class="stat-card"><span class="stat-label">24h 304 省流率</span><strong id="st-304">-</strong></div>
+      <div class="stat-card"><span class="stat-label">Go Core 内存</span><strong id="st-mem">-</strong></div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="discover">一键建源</button>
+      <button class="tab" data-tab="sources">订阅源管理</button>
+      <button class="tab" data-tab="vfeeds">虚拟聚合源</button>
+      <button class="tab" data-tab="vault">凭据保险箱</button>
+      <button class="tab" data-tab="search">检索与日志</button>
+    </nav>
+
+    <!-- TAB 1: DISCOVER & CREATE -->
+    <section id="tab-discover" class="panel active">
+      <div class="two-col">
+        <div class="card">
+          <h2>任意网页一键转 RSS（L0 协议嗅探 → L1 TLS → AI 规则合成）</h2>
+          <p class="hint">输入任意新闻门户、科技资讯、博客或 SPA 网址，引擎将自动探测原生源/News Sitemap/水合 JSON，或调用云端 LLM 合成并校验声明式 Recipe。</p>
+          <div class="form-row">
+            <label>目标网页 URL</label>
+            <input id="disc-url" type="url" placeholder="https://techcrunch.com 或任意新闻列表页" />
+          </div>
+          <div class="form-row">
+            <label>可选 AI 提取提示（Hint）</label>
+            <input id="disc-hint" type="text" placeholder="例如：仅提取主页最新文章列表，忽略右侧广告栏" />
+          </div>
+          <div class="checkbox-row">
+            <label><input id="disc-fulltext" type="checkbox" /> 开启全文补全 (Trafilatura)</label>
+            <label><input id="disc-proxy" type="checkbox" checked /> 开启防盗链图片反代</label>
+            <label><input id="disc-force-ai" type="checkbox" /> 跳过 L0 强制 AI 合成</label>
+          </div>
+          <div class="btn-row">
+            <button id="btn-discover" class="btn btn-primary">智能探测并预览</button>
+          </div>
+
+          <div id="discover-result" class="hidden mt-16">
+            <div class="divider"></div>
+            <div class="result-meta" id="disc-meta"></div>
+            <div class="form-row">
+              <label>订阅源名称</label>
+              <input id="save-name" type="text" />
+            </div>
+            <div class="form-row">
+              <label>生成的声明式 Recipe (YAML，可直接微调)</label>
+              <textarea id="save-recipe" rows="10" class="code-area"></textarea>
+            </div>
+            <div class="preview-box">
+              <h4>实时校验预览条目</h4>
+              <ul id="disc-preview-list" class="item-list"></ul>
+            </div>
+            <div class="btn-row">
+              <button id="btn-save-source" class="btn btn-success">保存并生成永久 RSS 链接</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <h3>Newsletter-to-RSS（内置零反爬邮件收信）</h3>
+            <p class="hint">分配专属收件邮箱，订阅任意海外/中文媒体简报与 Substack，收到邮件即刻转为标准 RSS。</p>
+            <div class="inline-form">
+              <input id="nl-name" type="text" placeholder="例如：Stratechery / 每日财经简报" />
+              <button id="btn-create-nl" class="btn btn-primary">生成邮箱</button>
+            </div>
+            <div id="nl-created" class="callout hidden"></div>
+          </div>
+
+          <div class="card">
+            <h3>Push / 边缘采集源（Webhook & 浏览器扩展伴侣）</h3>
+            <p class="hint">为强风控/强登录墙平台（X、小红书、微信适配器等）创建 Push 入口，由边缘伴侣直接推送入库。</p>
+            <div class="inline-form">
+              <input id="push-name" type="text" placeholder="例如：小红书精选 / 微信公众号聚合" />
+              <button id="btn-create-push" class="btn btn-primary">创建 Push 源</button>
+            </div>
+            <div id="push-created" class="callout hidden"></div>
+          </div>
+
+          <div class="card">
+            <h3>精选预设 Recipe（一键导入）</h3>
+            <div id="presets-list" class="presets-list">加载中…</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: SOURCES -->
+    <section id="tab-sources" class="panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>已托管订阅源</h2>
+          <button id="btn-refresh-sources" class="btn btn-ghost">刷新列表</button>
+        </div>
+        <div id="sources-container" class="sources-list">加载中…</div>
+      </div>
+    </section>
+
+    <!-- TAB 3: VIRTUAL FEEDS -->
+    <section id="tab-vfeeds" class="panel">
+      <div class="two-col">
+        <div class="card">
+          <h2>创建智能虚拟聚合源</h2>
+          <p class="hint">跨源聚合、关键词白名单/黑名单降噪与自动内容去重，生成一个专属的精选 RSS 链接。</p>
+          <div class="form-row">
+            <label>聚合源名称</label>
+            <input id="vf-name" type="text" placeholder="例如：全球 AI 头条精选" />
+          </div>
+          <div class="form-row">
+            <label>包含关键词（逗号分隔，留空表示全部）</label>
+            <input id="vf-include" type="text" placeholder="AI, LLM, Gemini, DeepSeek, Agent" />
+          </div>
+          <div class="form-row">
+            <label>排除关键词（逗号分隔）</label>
+            <input id="vf-exclude" type="text" placeholder="广告, 推广, 抽奖" />
+          </div>
+          <button id="btn-create-vf" class="btn btn-primary">创建虚拟源</button>
+        </div>
+        <div class="card">
+          <h2>已有虚拟聚合源</h2>
+          <div id="vfeeds-list">加载中…</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: CREDENTIAL VAULT -->
+    <section id="tab-vault" class="panel">
+      <div class="two-col">
+        <div class="card">
+          <h2>BYOC 凭据保险箱（AES-256-GCM 静态加密）</h2>
+          <p class="hint">按域名加密托管自有 Cookie、自定义 Header 或住宅出口代理（如 Tailscale Exit Node SOCKS5），按需解密下发给 Worker。</p>
+          <div class="form-row">
+            <label>目标域名</label>
+            <input id="cred-domain" type="text" placeholder="例如：example.com" />
+          </div>
+          <div class="form-row">
+            <label>备注标签</label>
+            <input id="cred-label" type="text" placeholder="例如：个人订阅 Cookie + 家庭宽带出口" />
+          </div>
+          <div class="form-row">
+            <label>Cookie 字符串（可选）</label>
+            <textarea id="cred-cookies" rows="3" placeholder="session_id=...; token=..."></textarea>
+          </div>
+          <div class="form-row">
+            <label>专用代理 / Tailscale 出口 URL（可选）</label>
+            <input id="cred-proxy" type="text" placeholder="socks5://100.x.y.z:1080 或 http://user:pass@host:port" />
+          </div>
+          <button id="btn-save-cred" class="btn btn-primary">加密保存凭据</button>
+        </div>
+        <div class="card">
+          <h2>已托管加密凭据</h2>
+          <div id="creds-list">加载中…</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: SEARCH & LOGS -->
+    <section id="tab-search" class="panel">
+      <div class="two-col">
+        <div class="card">
+          <h2>全库 FTS5 全文检索</h2>
+          <div class="inline-form">
+            <input id="search-q" type="text" placeholder="输入关键词搜索已归档文章…" />
+            <button id="btn-search" class="btn btn-primary">搜索</button>
+          </div>
+          <ul id="search-results" class="item-list mt-16"></ul>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>最近抓取与自愈遥测日志</h2>
+            <button id="btn-refresh-logs" class="btn btn-ghost">刷新</button>
+          </div>
+          <div id="logs-list" class="logs-list">加载中…</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: Recipe Inspector / Items Preview / Auth -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="modal-title">详情</h3>
+        <button id="modal-close" class="btn btn-ghost">关闭</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
