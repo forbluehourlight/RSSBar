@@ -102,7 +102,15 @@ func (p *Proxy) safeDialContext(ctx context.Context, network, addr string) (net.
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("no IP resolved for host %s", host)
 	}
-	return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	var lastErr error
+	for _, ipAddr := range ips {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
 }
 
 func isBlockedIP(ip net.IP) bool {

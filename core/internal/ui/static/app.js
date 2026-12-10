@@ -92,6 +92,7 @@
   async function loadHealthAndStats() {
     try {
       const h = await fetch("/health").then((r) => r.json());
+      if (h.public_url) state.publicURL = h.public_url;
       $("st-mem").textContent = `${(h.go_alloc_mb || 0).toFixed(1)} MB`;
       const httpsPill = $("https-pill");
       if (httpsPill) {
@@ -346,7 +347,7 @@
                   ${
                     s.type === "web"
                       ? `<button class="btn btn-sm btn-primary" data-fetch="${s.id}">立即抓取</button>
-                         <button class="btn btn-sm btn-warn" data-heal="${s.id}">AI 自愈</button>
+                         <button class="btn btn-sm btn-warn" data-heal="${s.id}">规则自愈</button>
                          <button class="btn btn-sm btn-ghost" data-recipe="${s.id}">Recipe v${s.recipe_version}</button>`
                       : ""
                   }
@@ -395,10 +396,11 @@
       $("sources-container").querySelectorAll("[data-heal]").forEach((b) =>
         b.addEventListener("click", async () => {
           b.disabled = true;
-          toast("正在触发 AI 自愈闭环…");
+          toast("正在触发规则自愈闭环…");
           try {
             const out = await api(`/api/v1/sources/${b.dataset.heal}/heal`, { method: "POST" });
-            toast(out.healed ? `自愈成功！升级至 Recipe v${out.new_version}` : `自愈未成功: ${out.error || ""}`);
+            const mode = out.used_ai ? "AI" : "确定性";
+            toast(out.healed ? `${mode}自愈成功！升级至 Recipe v${out.new_version}` : `自愈未成功: ${out.error || ""}`);
             loadSources();
             loadHealthAndStats();
           } catch (e) {
@@ -570,7 +572,7 @@
                     <button class="btn btn-sm btn-danger" data-vdel="${vf.id}">删除</button>
                   </div>
                 </div>
-                <div class="source-meta">包含: ${(vf.include_keywords || []).join(", ") || "全部"} · 排除: ${(vf.exclude_keywords || []).join(", ") || "无"}</div>
+                <div class="source-meta">包含: ${esc((vf.include_keywords || []).join(", ") || "全部")} · 排除: ${esc((vf.exclude_keywords || []).join(", ") || "无")}</div>
               </div>`;
             })
             .join("")
@@ -697,20 +699,21 @@
   }
   if ($("btn-refresh-social")) $("btn-refresh-social").addEventListener("click", loadSocialStatus);
 
-  async function quickSocialDiscoverAndSubscribe(targetURL, fallbackName, fullText = false) {
+  async function quickSocialDiscoverAndSubscribe(targetURL, fallbackName, fullText = false, preferFallbackName = false) {
     toast("正在通过专属社交适配器探测…");
     try {
       const d = await api("/api/v1/discover", {
         method: "POST",
         body: JSON.stringify({ url: targetURL, full_text: fullText, proxy_media: true }),
       });
+      const resolvedName = preferFallbackName ? (fallbackName || d.name) : (d.name || fallbackName);
       if (d.error && !(d.preview_items && d.preview_items.length)) {
         // Still switch to Discover tab with pre-filled Recipe so user sees exact auth guidance & can save after syncing cookies.
         document.querySelector('[data-tab="discover"]').click();
         $("disc-url").value = targetURL;
         state.lastDiscover = d;
         $("discover-result").classList.remove("hidden");
-        $("save-name").value = d.name || fallbackName;
+        $("save-name").value = resolvedName;
         $("save-recipe").value = d.recipe_yaml || "";
         $("disc-meta").innerHTML = `<div class="pill pill-err">${esc(d.error)}</div>`;
         $("disc-preview-list").innerHTML = "<li>同步对应平台 Cookie 到「凭据保险箱」后点击保存即可自动开始拉取。</li>";
@@ -719,9 +722,9 @@
       const created = await api("/api/v1/sources", {
         method: "POST",
         body: JSON.stringify({
-          name: d.name || fallbackName,
+          name: resolvedName,
           description: d.description || "",
-          url: targetURL,
+          url: d.resolved_url || targetURL,
           site_url: d.site_url || targetURL,
           current_level: d.level_used || "L1",
           recipe_yaml: d.recipe_yaml,
@@ -767,6 +770,7 @@
     $("btn-soc-zhihu").addEventListener("click", () => {
       let v = $("soc-zhihu-input").value.trim();
       if (!v) return toast("请输入知乎专栏或主页链接");
+      if (!v.startsWith("http://") && !v.startsWith("https://")) v = "https://" + v;
       quickSocialDiscoverAndSubscribe(v, "知乎订阅");
     });
   }
@@ -806,7 +810,7 @@
         $("wx-search-results").querySelectorAll("[data-wx-sub]").forEach((btn) => {
           btn.addEventListener("click", () => {
             const acc = accs[Number(btn.dataset.wxSub)];
-            quickSocialDiscoverAndSubscribe(`wechat://${acc.fakeid}`, acc.nickname, true);
+            quickSocialDiscoverAndSubscribe(`wechat://${acc.fakeid}`, acc.nickname, true, true);
           });
         });
       } catch (e) {
@@ -842,7 +846,7 @@
             .map(
               (l) => `<div class="log-row">
                 [${esc(l.created_at)}] <strong>${esc(l.level)}</strong>
-                <span class="pill ${l.status === "error" ? "pill-err" : l.status === "healed" ? "pill-warn" : "pill-ok"}">${esc(l.status)}</span>
+                <span class="pill ${l.status === "error" || l.status === "auth_expired" ? "pill-err" : l.status === "healed" ? "pill-warn" : "pill-ok"}">${esc(l.status)}</span>
                 found=${l.items_found} new=${l.items_new} (${l.latency_ms}ms)
                 ${l.error_msg ? `<div style="color:#f87171">${esc(l.error_msg)}</div>` : ""}
               </div>`

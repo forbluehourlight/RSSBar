@@ -812,6 +812,10 @@ func (s *Server) handleTestNewsletterEmail(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "newsletter source not found"})
 		return
 	}
+	if s.smtpSrv == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "newsletter ingest handler unavailable"})
+		return
+	}
 	var in struct {
 		From    string `json:"from"`
 		Subject string `json:"subject"`
