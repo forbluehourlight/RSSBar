@@ -72,7 +72,19 @@ $("btn-sync-cookie").addEventListener("click", async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     const u = new URL(tab.url);
     const plat = detectPlatform(tab.url);
-    const cookies = await chrome.cookies.getAll({ url: tab.url });
+    let cookies = await chrome.cookies.getAll({ url: tab.url });
+    // X (Twitter) may split auth_token/ct0 across x.com and twitter.com; merge both cleanly!
+    if (plat.id === "x") {
+      const [cX, cTw] = await Promise.all([
+        chrome.cookies.getAll({ domain: "x.com" }),
+        chrome.cookies.getAll({ domain: "twitter.com" }),
+      ]);
+      const merged = new Map();
+      for (const c of [...cTw, ...cookies, ...cX]) {
+        merged.set(c.name, c);
+      }
+      cookies = Array.from(merged.values());
+    }
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
     const cookieNames = new Set(cookies.map((c) => c.name));
 

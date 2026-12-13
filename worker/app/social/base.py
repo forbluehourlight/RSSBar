@@ -89,16 +89,160 @@ def parse_social_url(raw_url: str) -> Optional[SocialTarget]:
     parts = [p for p in path.split("/") if p]
     qs = parse_qs(u.query)
 
-    # 1. X / Twitter
-    if host in {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}:
-        if parts and parts[0].lower() not in {"home", "explore", "search", "i", "notifications", "messages"}:
-            handle = parts[0].lstrip("@")
+    # 1. X / Twitter (profiles, replies, media, lists, search/hashtags, single tweets & X Articles)
+    if raw_url.strip().lower().startswith("x://"):
+        x_rest = raw_url.strip()[4:].strip("/")
+        x_parts = [p for p in x_rest.split("/") if p]
+        if len(x_parts) >= 2 and x_parts[0].lower() == "list":
+            lid = x_parts[1]
+            return SocialTarget(
+                platform="x",
+                target_type="list",
+                target_id=lid,
+                url=f"https://x.com/i/lists/{lid}",
+                domain="x.com",
+            )
+        if len(x_parts) >= 2 and x_parts[0].lower() == "search":
+            q_str = "/".join(x_parts[1:])
+            return SocialTarget(
+                platform="x",
+                target_type="search",
+                target_id=q_str,
+                url=f"https://x.com/search?q={q_str}",
+                domain="x.com",
+            )
+        if x_parts:
+            handle = x_parts[-1].lstrip("@")
             return SocialTarget(
                 platform="x",
                 target_type="profile",
                 target_id=handle,
                 url=f"https://x.com/{handle}",
                 domain="x.com",
+            )
+
+    if host in {
+        "x.com",
+        "www.x.com",
+        "twitter.com",
+        "www.twitter.com",
+        "mobile.twitter.com",
+        "fxtwitter.com",
+        "www.fxtwitter.com",
+        "vxtwitter.com",
+        "fixupx.com",
+    }:
+        extra_opts: dict[str, str] = {}
+        for opt_key in ("exclude_retweets", "exclude_replies", "include_replies", "media_only"):
+            vals = qs.get(opt_key)
+            if vals and vals[0].strip().lower() in {"1", "true", "yes", "on"}:
+                extra_opts[opt_key] = "1"
+
+        # 1a. X Lists & direct numeric user IDs: https://x.com/i/lists/{list_id} or https://x.com/i/user/{uid}
+        if len(parts) >= 3 and parts[0].lower() == "i" and parts[1].lower() == "user" and parts[2].isdigit():
+            uid = parts[2]
+            return SocialTarget(
+                platform="x",
+                target_type="profile",
+                target_id=uid,
+                url=f"https://x.com/i/user/{uid}",
+                domain="x.com",
+                extra={**extra_opts, "user_id": uid},
+            )
+        if len(parts) >= 3 and parts[0].lower() == "i" and parts[1].lower() == "lists" and parts[2].isdigit():
+            lid = parts[2]
+            return SocialTarget(
+                platform="x",
+                target_type="list",
+                target_id=lid,
+                url=f"https://x.com/i/lists/{lid}",
+                domain="x.com",
+                extra=extra_opts,
+            )
+        if len(parts) >= 3 and parts[1].lower() == "lists" and parts[2].isdigit():
+            lid = parts[2]
+            return SocialTarget(
+                platform="x",
+                target_type="list",
+                target_id=lid,
+                url=f"https://x.com/i/lists/{lid}",
+                domain="x.com",
+                extra=extra_opts,
+            )
+
+        # 1b. X Search & Hashtags: https://x.com/search?q=... or https://x.com/hashtag/{tag}
+        if parts and parts[0].lower() == "search":
+            q_str = (qs.get("q") or [""])[0].strip()
+            if q_str:
+                return SocialTarget(
+                    platform="x",
+                    target_type="search",
+                    target_id=q_str,
+                    url=raw_url.strip(),
+                    domain="x.com",
+                    extra=extra_opts,
+                )
+        if len(parts) >= 2 and parts[0].lower() == "hashtag":
+            tag = "#" + parts[1].lstrip("#")
+            return SocialTarget(
+                platform="x",
+                target_type="search",
+                target_id=tag,
+                url=f"https://x.com/hashtag/{parts[1].lstrip('#')}",
+                domain="x.com",
+                extra=extra_opts,
+            )
+
+        # 1c. X User Profile / Replies / Media / Single Tweet Status
+        reserved = {"home", "explore", "search", "i", "notifications", "messages", "settings", "compose", "login", "signup", "hashtag"}
+        if parts and parts[0].lower() not in reserved:
+            handle = parts[0].lstrip("@")
+            # Single status / X Article: https://x.com/{handle}/status/{id}
+            if len(parts) >= 3 and parts[1].lower() in {"status", "statuses"} and parts[2].isdigit():
+                tid = parts[2]
+                extra_opts["handle"] = handle
+                return SocialTarget(
+                    platform="x",
+                    target_type="status",
+                    target_id=tid,
+                    url=f"https://x.com/{handle}/status/{tid}",
+                    domain="x.com",
+                    extra=extra_opts,
+                )
+            # Replies tab
+            if len(parts) >= 2 and parts[1].lower() == "with_replies":
+                extra_opts["include_replies"] = "1"
+                return SocialTarget(
+                    platform="x",
+                    target_type="replies",
+                    target_id=handle,
+                    url=f"https://x.com/{handle}/with_replies",
+                    domain="x.com",
+                    extra=extra_opts,
+                )
+            # Media-only tab
+            if len(parts) >= 2 and parts[1].lower() == "media":
+                extra_opts["media_only"] = "1"
+                return SocialTarget(
+                    platform="x",
+                    target_type="media",
+                    target_id=handle,
+                    url=f"https://x.com/{handle}/media",
+                    domain="x.com",
+                    extra=extra_opts,
+                )
+            # Standard profile (preserve filter query params if present)
+            clean_url = f"https://x.com/{handle}"
+            if extra_opts:
+                q_parts = [f"{k}={v}" for k, v in sorted(extra_opts.items())]
+                clean_url += "?" + "&".join(q_parts)
+            return SocialTarget(
+                platform="x",
+                target_type="profile",
+                target_id=handle,
+                url=clean_url,
+                domain="x.com",
+                extra=extra_opts,
             )
 
     # 2. Xiaohongshu (小红书)

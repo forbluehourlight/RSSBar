@@ -1,6 +1,6 @@
-# 强围墙社交平台接入指南（X · 小红书 · 知乎 · 微信公众号 · Bluesky）
+# 优化订阅平台接入指南（X · 微信公众号 · 小红书 · 知乎 · Bluesky）
 
-RSSBar 针对当代互联网的“强登录墙 + 动态请求签名 + 机房 IP 封禁 + 防盗链图片”四大围墙，构建了 **多通道专属社交适配器 + AES-256-GCM 凭据保险箱 + Tailscale 住宅出口 + HITL 过期自动告警 + L5 浏览器伴侣扩展** 完整闭环。
+RSSBar 在控制面板的 **「优化订阅」** 板块针对主流内容平台的登录墙、动态签名、机房 IP 限流与图片防盗链，构建了 **多通道专属优化适配器 + AES-256-GCM 凭据加密 + Tailscale 住宅出口 + 过期自动告警唤醒 + 浏览器伴侣扩展** 完整闭环。
 
 ---
 
@@ -11,7 +11,7 @@ RSSBar 针对当代互联网的“强登录墙 + 动态请求签名 + 机房 IP 
 | **微信公众号** | 个人公众号后台 `mp.weixin.qq.com` 凭据（`searchbiz` + `appmsgpublish` + `#js_content` 全文 `data-src` 重写）或外挂 WeWe-RSS | 是（Cookie + `X-WeChat-Token`，浏览器扩展一键同步） | 自动注入 `Referer: https://mp.weixin.qq.com/` 解决 `mmbiz.qpic.cn` 裂图 |
 | **知乎** | 专栏/用户 API v4 + 热榜 API v3 + SSR `#js-initialData` 兜底 | 专栏部分公开；个人主页/热榜推荐同步 `z_c0` Cookie | 自动注入 `Referer: https://www.zhihu.com/` 解决 `zhimg.com` |
 | **小红书** | L1 SSR `window.__INITIAL_STATE__`（自动保留有效 `xsec_token` 链接）+ L3 Patchright XHR 拦截 + L5 边缘扩展 | 是（`web_session` + `a1` Cookie，强烈建议搭配住宅出口或 L5 边缘推送） | 自动注入 `Referer: https://www.xiaohongshu.com/` 解决 `xhscdn.com` |
-| **X (Twitter)** | 5 级容灾链：Official API v2 → TwitterAPI.io / Nitter Bridge → Syndication 嵌入流 → L3 GraphQL XHR 拦截 → L5 边缘扩展 | 推荐 BYOC（`auth_token` + `ct0`）或配置 API / Bridge | 自动注入 `Referer: https://x.com/` 解决 `twimg.com` |
+| **X (Twitter)** | **8 层多通道容灾引擎**：官方 API v2 → TwitterAPI.io → **L1 低内存登录态直连 GraphQL（动态 QueryID 自动发现）** → 多实例自建 Bridge 容灾池 → **零登录双路 Syndication（User-ID 高速通道 + 公开 X List 实时流 + Snowflake 真实时间排序 + FxTwitter 长文/X Articles/视频补全）** → L3 隐身浏览器 XHR 拦截 → 边缘伴侣 | **支持零登录**（公开 List / User-ID 通道 / 单条推文）；同步 `auth_token`+`ct0` 可开启 L1 低内存直连与关键词搜索 | 自动注入 `Referer: https://x.com/` 解决 `twimg.com` 并支持 MP4 视频直链 |
 | **Bluesky** | 官方开放 AT Protocol AppView（`public.api.bsky.app`） | **否（零登录、永不封禁）** | 支持媒体缓存反代 |
 
 ---

@@ -7,7 +7,14 @@ import yaml
 from app.extractors.fulltext import extract_full_text
 from app.social.base import extract_initial_state_from_html, parse_social_url, sanitize_js_initial_state
 from app.social.wechat import parse_wechat_appmsgpublish, parse_wechat_article_html
-from app.social.x_twitter import parse_syndication_entries, parse_x_graphql_usertweets
+from app.social.x_twitter import (
+    clear_x_caches,
+    fetch_x,
+    get_x_channel_diagnostics,
+    parse_fxtwitter_tweet,
+    parse_syndication_entries,
+    parse_x_graphql_usertweets,
+)
 from app.social.xiaohongshu import parse_xhs_api_notes, parse_xhs_initial_state
 from app.social.zhihu import parse_zhihu_hot_list, parse_zhihu_ssr_initial_data, parse_zhihu_v4_items
 
@@ -15,6 +22,32 @@ from app.social.zhihu import parse_zhihu_hot_list, parse_zhihu_ssr_initial_data,
 def test_parse_social_url_routing() -> None:
     assert parse_social_url("https://x.com/karpathy").platform == "x"  # type: ignore[union-attr]
     assert parse_social_url("https://twitter.com/OpenAI").target_id == "OpenAI"  # type: ignore[union-attr]
+
+    x_list = parse_social_url("https://x.com/i/lists/1585430245762441216?exclude_retweets=1")
+    assert x_list is not None and x_list.platform == "x" and x_list.target_type == "list"
+    assert x_list.target_id == "1585430245762441216" and x_list.extra.get("exclude_retweets") == "1"
+
+    x_search = parse_social_url("https://x.com/search?q=DeepSeek%20AI")
+    assert x_search is not None and x_search.target_type == "search" and x_search.target_id == "DeepSeek AI"
+
+    x_tag = parse_social_url("https://x.com/hashtag/OpenSource")
+    assert x_tag is not None and x_tag.target_type == "search" and x_tag.target_id == "#OpenSource"
+
+    x_status = parse_social_url("https://x.com/OpenAI/status/2131466959531442389")
+    assert x_status is not None and x_status.target_type == "status" and x_status.target_id == "2131466959531442389"
+    assert x_status.extra.get("handle") == "OpenAI"
+
+    x_media = parse_social_url("https://x.com/OpenAI/media")
+    assert x_media is not None and x_media.target_type == "media" and x_media.extra.get("media_only") == "1"
+
+    x_rep = parse_social_url("https://x.com/OpenAI/with_replies")
+    assert x_rep is not None and x_rep.target_type == "replies" and x_rep.extra.get("include_replies") == "1"
+
+    x_uid = parse_social_url("https://x.com/i/user/4398626122")
+    assert x_uid is not None and x_uid.target_type == "profile" and x_uid.extra.get("user_id") == "4398626122"
+
+    x_scheme = parse_social_url("x://list/99887766")
+    assert x_scheme is not None and x_scheme.target_type == "list" and x_scheme.target_id == "99887766"
 
     xhs = parse_social_url("https://www.xiaohongshu.com/user/profile/5f3a1234567890abcdef")
     assert xhs is not None and xhs.platform == "xiaohongshu" and xhs.target_id == "5f3a1234567890abcdef"
@@ -234,3 +267,240 @@ def test_wechat_appmsgpublish_and_article_data_src_rewrite() -> None:
     ft = extract_full_text(wx_html, "https://mp.weixin.qq.com/s/test123")
     assert ft.extractor == "wechat_js_content"
     assert 'src="https://mmbiz.qpic.cn/mmbiz_png/real_image_1/640"' in ft.content_html
+
+
+def test_x_snowflake_sort_entities_quotes_retweets_videos_and_notetweets() -> None:
+    # 1. Syndication entries out of chronological order (2023 pinned before 2026!) + HTML entity + t.co URL + RT + Quote + Video
+    syn_entries = [
+        {
+            "content": {
+                "tweet": {
+                    "id_str": "1617979122625712128",
+                    "full_text": "Pinned old tweet: Agency &gt; Intelligence https://t.co/abc123",
+                    "created_at": "Tue Jan 24 20:14:18 +0000 2023",
+                    "user": {"screen_name": "karpathy", "name": "Andrej Karpathy"},
+                    "entities": {"urls": [{"url": "https://t.co/abc123", "expanded_url": "https://example.org/essay"}]},
+                }
+            }
+        },
+        {
+            "content": {
+                "tweet": {
+                    "id_str": "2131500728103678032",
+                    "full_text": "RT @orig: Shared post",
+                    "created_at": "Fri Dec 11 21:25:49 +0000 2026",
+                    "user": {"screen_name": "karpathy", "name": "Andrej Karpathy"},
+                    "retweeted_status": {
+                        "id_str": "2131499000000000000",
+                        "full_text": "Original un-truncated retweet content!",
+                        "user": {"screen_name": "orig", "name": "Original Author"},
+                    },
+                }
+            }
+        },
+        {
+            "content": {
+                "tweet": {
+                    "id_str": "2131479599213351401",
+                    "full_text": "Fresh 2026 release with HD video &amp; quote!",
+                    "created_at": "Fri Dec 11 20:01:52 +0000 2026",
+                    "user": {"screen_name": "karpathy", "name": "Andrej Karpathy"},
+                    "extended_entities": {
+                        "media": [
+                            {
+                                "type": "video",
+                                "media_url_https": "https://pbs.twimg.com/thumb.jpg",
+                                "video_info": {
+                                    "variants": [
+                                        {"content_type": "video/mp4", "bitrate": 432000, "url": "https://video.twimg.com/low.mp4"},
+                                        {"content_type": "video/mp4", "bitrate": 2176000, "url": "https://video.twimg.com/hd.mp4"},
+                                    ]
+                                },
+                            }
+                        ]
+                    },
+                    "quoted_tweet": {
+                        "id_str": "2131400000000000001",
+                        "full_text": "Quoted context here",
+                        "user": {"screen_name": "helper", "name": "Helper"},
+                    },
+                }
+            }
+        },
+    ]
+
+    # Excluding retweets should drop the RT and sort 2026 BEFORE 2023!
+    items_no_rt = parse_syndication_entries(syn_entries, "karpathy", exclude_retweets=True)
+    assert len(items_no_rt) == 2
+    assert items_no_rt[0].canonical_url.endswith("/2131479599213351401")
+    assert items_no_rt[0].enclosure_url == "https://video.twimg.com/hd.mp4"
+    assert items_no_rt[0].enclosure_type == "video/mp4"
+    assert "<blockquote" in items_no_rt[0].content_html and "Quoted context here" in items_no_rt[0].content_html
+    # Must NOT double-escape HTML entities (`&gt;` -> `>` in text, `&gt;` once in HTML, NEVER `&amp;gt;`)
+    assert "Agency > Intelligence" in items_no_rt[1].content_text
+    assert "&amp;gt;" not in items_no_rt[1].content_html
+    assert "https://example.org/essay" in items_no_rt[1].content_html
+
+    # Including retweets unwraps original author & text cleanly
+    items_all = parse_syndication_entries(syn_entries, "karpathy", exclude_retweets=False)
+    assert len(items_all) == 3
+    assert "Original un-truncated retweet content!" in items_all[0].content_text
+    assert "🔁" in items_all[0].title
+
+    # 2. GraphQL long-form `note_tweet` extraction (prefers full note_tweet over truncated legacy.full_text!)
+    gql_long = {
+        "data": {
+            "user": {
+                "result": {
+                    "timeline_v2": {
+                        "timeline": {
+                            "instructions": [
+                                {
+                                    "entries": [
+                                        {
+                                            "content": {
+                                                "itemContent": {
+                                                    "tweet_results": {
+                                                        "result": {
+                                                            "rest_id": "2200000000000000001",
+                                                            "core": {
+                                                                "user_results": {
+                                                                    "result": {"legacy": {"screen_name": "openai", "name": "OpenAI"}}
+                                                                }
+                                                            },
+                                                            "legacy": {
+                                                                "id_str": "2200000000000000001",
+                                                                "full_text": "Truncated preview…",
+                                                                "created_at": "Sat Dec 12 10:00:00 +0000 2026",
+                                                            },
+                                                            "note_tweet": {
+                                                                "note_tweet_results": {
+                                                                    "result": {
+                                                                        "text": "Full long-form Note Tweet body with > 280 characters preserved completely without truncation!",
+                                                                        "entity_set": {"urls": []},
+                                                                    }
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    long_items = parse_x_graphql_usertweets(gql_long, "openai")
+    assert len(long_items) == 1
+    assert "preserved completely without truncation" in long_items[0].content_text
+
+    # 3. FxTwitter X Article + Poll parser
+    fx_item = parse_fxtwitter_tweet(
+        {
+            "id": "2200000000000000002",
+            "text": "",
+            "created_at": "Sat Dec 12 12:00:00 +0000 2026",
+            "author": {"screen_name": "writer", "name": "Tech Writer"},
+            "article": {
+                "title": "Deep Dive Into Liquid Glass UI",
+                "content": {"blocks": [{"text": "Paragraph one."}, {"text": "Paragraph two."}]},
+                "cover_media": {"media_info": {"original_img_url": "https://pbs.twimg.com/cover.jpg"}},
+            },
+            "poll": {"choices": [{"label": "Light Glass", "percentage": 62}, {"label": "Dark Glass", "percentage": 38}]},
+        }
+    )
+    assert fx_item is not None
+    assert "Deep Dive Into Liquid Glass UI" in fx_item.content_text
+    assert "Paragraph two." in fx_item.content_text
+    assert "Light Glass (62%)" in fx_item.content_html
+    assert fx_item.image_url == "https://pbs.twimg.com/cover.jpg"
+
+
+@pytest.mark.asyncio
+async def test_x_direct_byoc_graphql_and_circuit_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import Settings
+    from app.fetchers.browser import BrowserPool
+    from app.fetchers.http_tls import FetchedPage
+    from app.social import x_twitter
+
+    clear_x_caches()
+    calls: list[str] = []
+
+    async def fake_fetch(url: str, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append(url)
+        if "api.fxtwitter.com/tester" in url:
+            return FetchedPage(
+                url=url,
+                final_url=url,
+                status_code=200,
+                json_data={"user": {"id": "123456", "screen_name": "tester", "name": "Tester Pro", "description": "Bio"}},
+            )
+        if "/i/api/graphql/" in url and "/UserTweets" in url:
+            assert kwargs.get("headers", {}).get("x-csrf-token") == "csrf_tok_ok"
+            return FetchedPage(
+                url=url,
+                final_url=url,
+                status_code=200,
+                json_data={
+                    "data": {
+                        "user": {
+                            "result": {
+                                "timeline_v2": {
+                                    "timeline": {
+                                        "instructions": [
+                                            {
+                                                "entries": [
+                                                    {
+                                                        "content": {
+                                                            "itemContent": {
+                                                                "tweet_results": {
+                                                                    "result": {
+                                                                        "rest_id": "2200000000000000099",
+                                                                        "core": {"user_results": {"result": {"legacy": {"screen_name": "tester", "name": "Tester Pro"}}}},
+                                                                        "legacy": {
+                                                                            "id_str": "2200000000000000099",
+                                                                            "full_text": "Direct L1 GraphQL works on 1C1G VPS!",
+                                                                            "created_at": "Sun Dec 13 08:00:00 +0000 2026",
+                                                                        },
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        return FetchedPage(url=url, final_url=url, status_code=404)
+
+    monkeypatch.setattr(x_twitter, "fetch_l1_tls", fake_fetch)
+    settings = Settings(profile="lite", browser_enabled=False)
+    pool = BrowserPool(settings)
+    target = parse_social_url("https://x.com/tester")
+    assert target is not None
+
+    res = await fetch_x(target, settings, pool, cookies="auth_token=abc; ct0=csrf_tok_ok")
+    assert len(res.items) == 1
+    assert res.title == "Tester Pro (@tester) / X"
+    assert "Direct L1 GraphQL works on 1C1G VPS!" in res.items[0].content_text
+    assert any("GraphQL" in n for n in res.notes)
+
+    # Second fetch must hit cached user_id (0 extra api.fxtwitter.com calls!)
+    before_fx = sum(1 for u in calls if "api.fxtwitter.com" in u)
+    res2 = await fetch_x(target, settings, pool, cookies="auth_token=abc; ct0=csrf_tok_ok")
+    after_fx = sum(1 for u in calls if "api.fxtwitter.com" in u)
+    assert len(res2.items) == 1 and before_fx == after_fx == 1
+    diag = get_x_channel_diagnostics(settings)
+    assert diag["cached_users"] >= 1
+    clear_x_caches()

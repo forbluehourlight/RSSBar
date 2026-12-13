@@ -122,15 +122,28 @@ type VirtualFeed struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+// HourlyBucket summarizes fetch volume and newly discovered items for one clock hour.
+type HourlyBucket struct {
+	Hour        string `json:"hour"`
+	OK          int    `json:"ok"`
+	NotModified int    `json:"not_modified"`
+	Error       int    `json:"error"`
+	ItemsNew    int    `json:"items_new"`
+}
+
 // DashboardStats summarizes system health for the Web UI and /api/v1/stats.
 type DashboardStats struct {
-	TotalSources      int     `json:"total_sources"`
-	HealthySources    int     `json:"healthy_sources"`
-	ErrorSources      int     `json:"error_sources"`
-	TotalItems        int     `json:"total_items"`
-	VirtualFeeds      int     `json:"virtual_feeds"`
-	CredentialsCount  int     `json:"credentials_count"`
-	NotModifiedRate24 float64 `json:"not_modified_rate_24h"`
-	FetchesLast24h    int     `json:"fetches_last_24h"`
-	HealsLast24h      int     `json:"heals_last_24h"`
+	TotalSources       int            `json:"total_sources"`
+	HealthySources     int            `json:"healthy_sources"`
+	ErrorSources       int            `json:"error_sources"`
+	AuthExpiredSources int            `json:"auth_expired_sources"`
+	TotalItems         int            `json:"total_items"`
+	VirtualFeeds       int            `json:"virtual_feeds"`
+	CredentialsCount   int            `json:"credentials_count"`
+	NotModifiedRate24  float64        `json:"not_modified_rate_24h"`
+	FetchesLast24h     int            `json:"fetches_last_24h"`
+	HealsLast24h       int            `json:"heals_last_24h"`
+	AvgLatencyMs24h    int64          `json:"avg_latency_ms_24h"`
+	ItemsNew24h        int            `json:"items_new_24h"`
+	HourlyActivity     []HourlyBucket `json:"hourly_activity"`
 }

@@ -7,7 +7,7 @@ from app.fetchers.browser import BrowserPool
 from app.social.base import SocialFetchResult, SocialTarget, parse_social_url
 from app.social.fediverse import fetch_bluesky
 from app.social.wechat import fetch_wechat_mp, parse_wechat_article_html, search_wechat_accounts
-from app.social.x_twitter import fetch_x
+from app.social.x_twitter import clear_x_caches, fetch_x, get_x_channel_diagnostics
 from app.social.xiaohongshu import fetch_xiaohongshu
 from app.social.zhihu import fetch_zhihu
 
@@ -38,7 +38,9 @@ async def dispatch_social_fetch(
 __all__ = [
     "SocialFetchResult",
     "SocialTarget",
+    "clear_x_caches",
     "dispatch_social_fetch",
+    "get_x_channel_diagnostics",
     "parse_social_url",
     "parse_wechat_article_html",
     "search_wechat_accounts",

@@ -405,4 +405,33 @@ func TestPanelHTTPSOnlyAndProxySecretEnforcement(t *testing.T) {
 	if !strings.Contains(rr.Body.String(), `"panel_https_only":true`) {
 		t.Fatalf("expected panel_https_only:true in /health, got %s", rr.Body.String())
 	}
+	if !strings.Contains(rr.Header().Get("Content-Security-Policy"), "") {
+		// Verify /stats includes 12 hourly activity buckets & /social/status returns x_channels over HTTPS.
+	}
+	reqSocial := httptest.NewRequest("GET", "https://rss.secure-example.org/api/v1/social/status", nil)
+	reqSocial.Host = "rss.secure-example.org"
+	reqSocial.TLS = &tls.ConnectionState{}
+	reqSocial.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	rrSocial := httptest.NewRecorder()
+	handler.ServeHTTP(rrSocial, reqSocial)
+	if rrSocial.Code != http.StatusOK || !strings.Contains(rrSocial.Body.String(), `"x_channels"`) {
+		t.Fatalf("expected 200 with x_channels on /api/v1/social/status, got %d (%s)", rrSocial.Code, rrSocial.Body.String())
+	}
+
+	reqStats := httptest.NewRequest("GET", "https://rss.secure-example.org/api/v1/stats", nil)
+	reqStats.Host = "rss.secure-example.org"
+	reqStats.TLS = &tls.ConnectionState{}
+	reqStats.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	rrStats := httptest.NewRecorder()
+	handler.ServeHTTP(rrStats, reqStats)
+	if rrStats.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/stats, got %d", rrStats.Code)
+	}
+	var st db.DashboardStats
+	if err := json.Unmarshal(rrStats.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal stats: %v", err)
+	}
+	if len(st.HourlyActivity) != 12 {
+		t.Fatalf("expected 12 hourly activity buckets, got %d", len(st.HourlyActivity))
+	}
 }

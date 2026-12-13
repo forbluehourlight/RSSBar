@@ -50,6 +50,7 @@ type ExtractSpec struct {
 	ItemSelector string                       `yaml:"item_selector,omitempty" json:"item_selector,omitempty"` // CSS selector for DOM strategies
 	Fields       map[string]FieldRule         `yaml:"fields,omitempty" json:"fields,omitempty"`
 	Fingerprints map[string]ElementFingerprint `yaml:"fingerprints,omitempty" json:"fingerprints,omitempty"`
+	Options      map[string]string            `yaml:"options,omitempty" json:"options,omitempty"`
 }
 
 type FieldRule struct {

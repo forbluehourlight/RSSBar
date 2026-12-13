@@ -1185,20 +1185,71 @@ func (s *Store) ListFetchLogs(ctx context.Context, sourceID string, limit int) (
 func (s *Store) GetStats(ctx context.Context) (*DashboardStats, error) {
 	st := &DashboardStats{}
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources`).Scan(&st.TotalSources)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE consecutive_errors = 0`).Scan(&st.HealthySources)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE consecutive_errors = 0 AND last_status != 'auth_expired'`).Scan(&st.HealthySources)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE consecutive_errors > 0`).Scan(&st.ErrorSources)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE last_status = 'auth_expired'`).Scan(&st.AuthExpiredSources)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM items`).Scan(&st.TotalItems)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM virtual_feeds`).Scan(&st.VirtualFeeds)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM credentials`).Scan(&st.CredentialsCount)
 
-	since := time.Now().UTC().Add(-24 * time.Hour)
+	now := time.Now().UTC()
+	since := now.Add(-24 * time.Hour)
+
+	// Build 12 two-hour visual buckets covering the last 24h for clean dashboard charts.
+	buckets := make([]HourlyBucket, 12)
+	bucketStart := now.Truncate(time.Hour).Add(-22 * time.Hour)
+	for i := 0; i < 12; i++ {
+		buckets[i] = HourlyBucket{Hour: bucketStart.Add(time.Duration(i*2) * time.Hour).Format("15:00")}
+	}
+
 	var notMod int
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM fetch_logs WHERE created_at >= ?`, since).Scan(&st.FetchesLast24h)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM fetch_logs WHERE created_at >= ? AND status = 'not_modified'`, since).Scan(&notMod)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM fetch_logs WHERE created_at >= ? AND status = 'healed'`, since).Scan(&st.HealsLast24h)
+	var totalLatency int64
+	var latencyCount int64
+	if rows, err := s.db.QueryContext(ctx, `
+		SELECT status, items_new, latency_ms, created_at
+		FROM fetch_logs WHERE created_at >= ?`, since); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var status string
+			var itemsNew int
+			var lat int64
+			var ts time.Time
+			if rows.Scan(&status, &itemsNew, &lat, &ts) != nil {
+				continue
+			}
+			st.FetchesLast24h++
+			st.ItemsNew24h += itemsNew
+			if lat > 0 {
+				totalLatency += lat
+				latencyCount++
+			}
+			switch status {
+			case "not_modified":
+				notMod++
+			case "healed":
+				st.HealsLast24h++
+			}
+			idx := int(ts.UTC().Sub(bucketStart) / (2 * time.Hour))
+			if idx >= 0 && idx < len(buckets) {
+				buckets[idx].ItemsNew += itemsNew
+				switch status {
+				case "ok", "healed":
+					buckets[idx].OK++
+				case "not_modified":
+					buckets[idx].NotModified++
+				default:
+					buckets[idx].Error++
+				}
+			}
+		}
+	}
 	if st.FetchesLast24h > 0 {
 		st.NotModifiedRate24 = float64(notMod) / float64(st.FetchesLast24h)
 	}
+	if latencyCount > 0 {
+		st.AvgLatencyMs24h = totalLatency / latencyCount
+	}
+	st.HourlyActivity = buckets
 	return st, nil
 }
 

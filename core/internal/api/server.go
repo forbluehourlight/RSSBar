@@ -214,7 +214,7 @@ func withPanelCSP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(
 			"Content-Security-Policy",
-			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; media-src 'self' https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 		)
 		next.ServeHTTP(w, r)
 	})
@@ -457,7 +457,7 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url is required"})
 		return
 	}
-	if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") && !strings.HasPrefix(in.URL, "wechat://") {
+	if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") && !strings.HasPrefix(in.URL, "wechat://") && !strings.HasPrefix(in.URL, "x://") {
 		in.URL = "https://" + in.URL
 	}
 
@@ -1256,7 +1256,7 @@ func (s *Server) handleUpsertCredential(w http.ResponseWriter, r *http.Request) 
 
 func isSocialAdapterURL(rawURL string) bool {
 	low := strings.ToLower(strings.TrimSpace(rawURL))
-	if strings.HasPrefix(low, "wechat://") {
+	if strings.HasPrefix(low, "wechat://") || strings.HasPrefix(low, "x://") {
 		return true
 	}
 	u, err := url.Parse(low)
@@ -1265,6 +1265,7 @@ func isSocialAdapterURL(rawURL string) bool {
 	}
 	h := u.Hostname()
 	return h == "x.com" || h == "www.x.com" || h == "twitter.com" || h == "www.twitter.com" ||
+		h == "mobile.twitter.com" || h == "fxtwitter.com" || h == "www.fxtwitter.com" || h == "vxtwitter.com" || h == "fixupx.com" ||
 		strings.HasSuffix(h, "xiaohongshu.com") ||
 		h == "zhihu.com" || h == "www.zhihu.com" || h == "zhuanlan.zhihu.com" ||
 		h == "mp.weixin.qq.com" ||
@@ -1321,10 +1322,71 @@ func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, ps)
 	}
+
+	// Build safe, non-secret X multi-channel readiness snapshot for the Optimized Subscription UI.
+	xVault := s.sched.ResolveCredentials(r.Context(), "https://x.com")
+	xHasByocCookie := false
+	xVaultBearer := false
+	xVaultApiKey := false
+	xVaultBridge := false
+	if xVault != nil {
+		lowCk := strings.ToLower(xVault.Cookies)
+		xHasByocCookie = strings.Contains(lowCk, "auth_token=") && strings.Contains(lowCk, "ct0=")
+		if xVault.Headers != nil {
+			xVaultBearer = strings.TrimSpace(xVault.Headers["X-Bearer-Token"]) != ""
+			xVaultApiKey = strings.TrimSpace(xVault.Headers["X-API-Key"]) != ""
+			xVaultBridge = strings.TrimSpace(xVault.Headers["X-Bridge-URL"]) != ""
+		}
+	}
+	xChannels := map[string]any{
+		"byoc_graphql_ready":     xHasByocCookie,
+		"api_v2_ready":           xVaultBearer,
+		"twitterapi_io_ready":    xVaultApiKey,
+		"bridge_ready":           xVaultBridge,
+		"syndication_uid_ready":  true,
+		"syndication_list_ready": true,
+		"browser_enabled":        false,
+		"cached_users":           0,
+	}
+	if s.worker != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if wh, err := s.worker.Health(ctx); err == nil && wh != nil && wh.Extra != nil {
+			if rawXC, ok := wh.Extra["x_channels"].(map[string]any); ok {
+				if v, ok := rawXC["api_v2_env"].(bool); ok && v {
+					xChannels["api_v2_ready"] = true
+				}
+				if v, ok := rawXC["twitterapi_io_env"].(bool); ok && v {
+					xChannels["twitterapi_io_ready"] = true
+				}
+				if v, ok := rawXC["bridge_count"].(float64); ok && v > 0 {
+					xChannels["bridge_ready"] = true
+					xChannels["bridge_count"] = int(v)
+				}
+				if v, ok := rawXC["syndication_uid_ready"].(bool); ok {
+					xChannels["syndication_uid_ready"] = v
+				}
+				if v, ok := rawXC["syndication_list_ready"].(bool); ok {
+					xChannels["syndication_list_ready"] = v
+				}
+				if v, ok := rawXC["browser_enabled"].(bool); ok {
+					xChannels["browser_enabled"] = v
+				}
+				if v, ok := rawXC["cached_users"].(float64); ok {
+					xChannels["cached_users"] = int(v)
+				}
+				if v, ok := rawXC["cooldowns"]; ok {
+					xChannels["cooldowns"] = v
+				}
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"platforms":              out,
-		"default_proxy_set":      s.cfg.DefaultProxy != "",
-		"alert_webhook_enabled":  s.cfg.AlertWebhookURL != "",
+		"platforms":             out,
+		"x_channels":            xChannels,
+		"default_proxy_set":     s.cfg.DefaultProxy != "",
+		"alert_webhook_enabled": s.cfg.AlertWebhookURL != "",
 	})
 }
 
@@ -1426,7 +1488,20 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+	sources, _ := s.store.ListSources(r.Context())
+	nameMap := make(map[string]string, len(sources))
+	for _, src := range sources {
+		nameMap[src.ID] = src.Name
+	}
+	type enrichedLog struct {
+		db.FetchLog
+		SourceName string `json:"source_name,omitempty"`
+	}
+	out := make([]enrichedLog, 0, len(logs))
+	for _, l := range logs {
+		out = append(out, enrichedLog{FetchLog: l, SourceName: nameMap[l.SourceID]})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": out})
 }
 
 // --- Helpers ---

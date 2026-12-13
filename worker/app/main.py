@@ -31,7 +31,13 @@ from app.models.schemas import (
     WeChatSearchRequest,
     WorkerItem,
 )
-from app.social import SocialTarget, dispatch_social_fetch, parse_social_url, search_wechat_accounts
+from app.social import (
+    SocialTarget,
+    dispatch_social_fetch,
+    get_x_channel_diagnostics,
+    parse_social_url,
+    search_wechat_accounts,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("rssbar.worker")
@@ -67,7 +73,11 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             llm_configured=settings.llm_configured,
             llm_model=settings.llm_model if settings.llm_configured else "",
             available_levels=settings.available_levels,
-            extra={"curl_cffi": HAS_CURL_CFFI},
+            extra={
+                "curl_cffi": HAS_CURL_CFFI,
+                "browser_enabled": settings.browser_enabled,
+                "x_channels": get_x_channel_diagnostics(settings),
+            },
         )
 
     @app.post("/v1/fetch", response_model=FetchResponse, dependencies=[Depends(verify_token)])
@@ -370,6 +380,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
 def _build_social_target(url: str, extract_cfg: dict[str, Any]) -> Optional[SocialTarget]:
     src = str(extract_cfg.get("source") or "").strip()
+    raw_opts = extract_cfg.get("options")
+    extra_opts = {str(k): str(v) for k, v in raw_opts.items()} if isinstance(raw_opts, dict) else {}
     if ":" in src:
         parts = src.split(":", 2)
         if len(parts) == 3:
@@ -387,8 +399,12 @@ def _build_social_target(url: str, extract_cfg: dict[str, Any]) -> Optional[Soci
                 target_id=target_id,
                 url=url,
                 domain=domain_map.get(platform, ""),
+                extra=extra_opts,
             )
-    return parse_social_url(url)
+    parsed = parse_social_url(url)
+    if parsed is not None and extra_opts:
+        parsed.extra.update(extra_opts)
+    return parsed
 
 
 def _build_social_recipe_yaml(
@@ -403,6 +419,12 @@ def _build_social_recipe_yaml(
     import re
 
     rec_id = re.sub(r"[^a-z0-9]+", "-", f"{target.platform}-{target.target_type}-{target.target_id}".lower()).strip("-")
+    extract_block: dict[str, Any] = {
+        "strategy": "social_adapter",
+        "source": f"{target.platform}:{target.target_type}:{target.target_id}",
+    }
+    if target.extra:
+        extract_block["options"] = dict(target.extra)
     rec = {
         "id": rec_id[:48] or f"{target.platform}-feed",
         "name": name,
@@ -416,10 +438,7 @@ def _build_social_recipe_yaml(
             "egress": "direct",
             "poll_interval": "adaptive",
         },
-        "extract": {
-            "strategy": "social_adapter",
-            "source": f"{target.platform}:{target.target_type}:{target.target_id}",
-        },
+        "extract": extract_block,
         "enrich": {
             "full_text": full_text,
             "extractor": "trafilatura",
