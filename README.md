@@ -50,7 +50,9 @@ RSSBar/
 ├── recipes/                     # 开箱即用的全球/中文科技与新闻预设 Recipe（YAML）
 ├── extensions/edge-relay/       # L5 Edge Companion 浏览器扩展（Manifest V3）
 ├── deploy/                      # Caddyfile 自动 HTTPS 配置
-├── scripts/deploy-vps.sh        # 任意 VPS 一键部署脚本
+├── scripts/
+│   ├── deploy-vps.sh            # 任意 VPS 一键部署脚本（自动注册全局 rssbar 命令）
+│   └── rssbar-cli.sh            # 全局快捷运维命令行（rssbar update / status / doctor / backup）
 ├── docker-compose.yml           # lite (1C1G) / standard (2C4G) / stealth (4C8G+) 分级编排
 └── docs/ARCHITECTURE.md         # 完整架构白皮书
 ```
@@ -110,6 +112,22 @@ docker compose up -d worker
   ./scripts/deploy-vps.sh stealth
   ```
 
+### 4. 日常一键更新与快捷管理命令（`rssbar` 全局 CLI）
+
+执行 `./scripts/deploy-vps.sh` 时会自动注册全局命令 **`rssbar`**（已部署老用户只需在项目目录执行一次 `git pull && ./scripts/rssbar-cli.sh install`），此后在 VPS **任意目录**直接输入即可：
+
+```bash
+rssbar update        # 一键同步最新代码、自动识别档位重建重启、清理旧镜像并校验健康
+rssbar status        # 查看容器状态、HTTPS 地址与实时健康信息
+rssbar logs [core]   # 实时查看全部或单个服务日志
+rssbar doctor        # 一键安全与连通性体检（.env 权限 / DNS / HTTPS / 426 防护 / 磁盘）
+rssbar backup        # 在线安全打包备份 SQLite 数据库与加密凭据（0600 权限）
+rssbar token         # 查看管理员密钥（支持 rssbar token --reset 一键轮换）
+rssbar domain        # 查看或无缝切换绑定域名并自动重签 HTTPS 证书
+rssbar profile       # 在 lite / standard / stealth 档位间平滑切换
+rssbar help          # 查看全部快捷命令
+```
+
 ---
 
 ## 核心功能速览
@@ -132,8 +150,8 @@ docker compose up -d worker
 - 全量订阅 OPML 2.0: `GET /opml.xml`
 - 虚拟过滤聚合源: `GET /vfeeds/{slug}.xml`
 
-### 4. 强围墙社交平台（X · 小红书 · 知乎 · 微信公众号 · Bluesky）
-- **专属社交适配器**：Web 控制台新增「社交围墙平台」专区，内置微信公众号名称搜索（`searchbiz` + `appmsgpublish` + `#js_content` 全文）、知乎专栏/用户/热榜、小红书 `window.__INITIAL_STATE__`（自动保留 `xsec_token`）+ L3 XHR 拦截、X 5 级容灾通道，以及 Bluesky 开放 AT Protocol。
+### 4. 优化订阅平台（X · 微信公众号 · 小红书 · 知乎 · Bluesky）
+- **专属优化适配器**：Web 控制台提供「优化订阅」专区，内置 **X (Twitter) 8 层多通道引擎**（User-ID 零登录高速通道、公开 X List 实时时间线、1C1G 低内存 L1 登录态直连 GraphQL 与动态 QueryID 发现、多镜像故障转移、Note Tweet/X Articles/引用/高清视频完整保留）、微信公众号名称搜索与正文提取、知乎专栏/用户/热榜、小红书 `window.__INITIAL_STATE__`（自动保留 `xsec_token`）+ L3 XHR 拦截，以及 Bluesky 开放 AT Protocol。
 - **防盗链 CDN 智能 Referer**：媒体反代自动为微信 `mmbiz.qpic.cn`、小红书 `xhscdn.com`、知乎 `zhimg.com`、X `twimg.com` 注入正确 Referer，确保全平台阅读器永不裂图。
 - **住宅出口 + HITL 自动恢复**：支持 `--profile tailscale` 一键挂载家庭宽带 Exit Node；配置 `RSSBAR_ALERT_WEBHOOK_URL` 后登录态过期自动暂停并推送提醒，在 [extensions/edge-relay](extensions/edge-relay/README.md) 点一次同步即自动唤醒恢复。详见 [docs/SOCIAL_GUIDE.md](docs/SOCIAL_GUIDE.md)。
 

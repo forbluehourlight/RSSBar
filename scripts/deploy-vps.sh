@@ -233,22 +233,31 @@ mkdir -p data plugins
 case "${PROFILE}" in
   lite)
     echo "[*] Starting RSSBar in LITE mode (1C1G–1C2G VPS + Caddy Automatic HTTPS)..."
+    set_env_var "RSSBAR_PROFILE" "lite"
     set_env_var "RSSBAR_WORKER_URL" "http://worker:8001"
     docker compose up -d --build core worker caddy
     ;;
   standard)
     echo "[*] Starting RSSBar in STANDARD mode (2C4G VPS: +Lightpanda L2 + Patchright L3a + Caddy Automatic HTTPS)..."
+    set_env_var "RSSBAR_PROFILE" "standard"
     set_env_var "RSSBAR_WORKER_URL" "http://worker-browser:8001"
     set_env_var "BROWSER_ENGINE" "patchright"
     docker compose --profile standard up -d --build core lightpanda worker-browser caddy
     ;;
   stealth)
     echo "[*] Starting RSSBar in STEALTH mode (4C8G+ VPS: +Camoufox L3b + Caddy Automatic HTTPS)..."
+    set_env_var "RSSBAR_PROFILE" "stealth"
     set_env_var "RSSBAR_WORKER_URL" "http://worker-browser:8001"
     set_env_var "BROWSER_ENGINE" "camoufox"
     docker compose --profile stealth up -d --build core lightpanda worker-browser caddy
     ;;
 esac
+
+# --- 4. Auto-install global `rssbar` management CLI (rssbar update / status / logs / doctor) ---
+if [ -f "./scripts/rssbar-cli.sh" ]; then
+  chmod +x "./scripts/rssbar-cli.sh" 2>/dev/null || true
+  ./scripts/rssbar-cli.sh install --quiet || true
+fi
 
 FINAL_ADMIN=$(get_env_var RSSBAR_ADMIN_TOKEN)
 echo ""
@@ -269,6 +278,14 @@ echo ""
 echo "    零 LLM 提示："
 echo "      • 云端 LLM API 为可选项（非必填），当前默认零 LLM 确定性模式已可直接使用。"
 echo "      • 如需 AI 增强合成/深度自愈，可按需在 .env 填写 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL 后重启。"
+echo ""
+echo "    日常快捷命令（全局可用）："
+echo "      • rssbar update   一键拉取最新代码、自动按当前档位重建重启并健康校验"
+echo "      • rssbar status   查看运行状态与实时健康诊断"
+echo "      • rssbar logs     实时查看服务日志（支持 rssbar logs core / worker）"
+echo "      • rssbar doctor   一键全面安全与连通性体检"
+echo "      • rssbar backup   安全打包备份数据库与加密凭据"
+echo "      • rssbar help     查看全部管理命令（domain / token / profile / restart）"
 echo ""
 echo "    健康检查："
 echo "      curl -fsS https://${TARGET_DOMAIN}/health"
