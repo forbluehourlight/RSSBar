@@ -1535,6 +1535,145 @@ code {
   margin: 6px 0;
 }
 .reader-content a { color: var(--accent); }
+.reader-content .rssbar-tr-bi {
+  margin: 4px 0 12px !important;
+  padding: 5px 10px !important;
+  border-left: 2.5px solid var(--accent) !important;
+  background: var(--accent-soft) !important;
+  border-radius: 0 6px 6px 0;
+  color: var(--text-primary) !important;
+}
+
+/* ============================================================================
+   Smart RSS Translation Studio (智能翻译板块)
+   ============================================================================ */
+
+.tr-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tr-engine-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.tr-engine-card.is-default {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.tr-sources-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tr-source-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  contain: layout style;
+}
+
+.tr-source-row.tr-enabled {
+  border-color: var(--accent-border);
+}
+
+.tr-source-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tr-source-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.tr-source-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--divider);
+}
+
+.tr-inline-select {
+  padding: 5px 9px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-family: inherit;
+  min-height: 32px;
+}
+.tr-inline-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.tr-mode-switch {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+
+.tr-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.tr-mode-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.tr-switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.tr-switch-label input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
 
 .toast {
   position: fixed;
@@ -2146,6 +2285,16 @@ code {
 
   .custom-steps-strip {
     grid-template-columns: 1fr;
+  }
+
+  .tr-form-grid {
+    grid-template-columns: 1fr;
+  }
+  .tr-source-controls {
+    align-items: stretch;
+  }
+  .tr-inline-select {
+    flex: 1 1 130px;
   }
 
   .vs-topbar {

@@ -13,6 +13,10 @@
     sources: [],
     sourceFilter: "all",
     sourceQuery: "",
+    translators: [],
+    trProvider: "llm",
+    trSourceFilter: "all",
+    trSourceQuery: "",
     logs: [],
     logFilter: "all",
   };
@@ -238,6 +242,7 @@
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tabName));
     if (tabName === "social") loadSocialStatus();
     if (tabName === "sources") loadSources();
+    if (tabName === "translate") loadTranslationWorkspace();
     if (tabName === "vfeeds") {
       loadSourcesForPicker();
       loadVirtualFeeds();
@@ -1161,6 +1166,7 @@
               <div class="source-name">
                 <span>${esc(s.name)}</span>
                 <span class="pill ${st.cls}"><span class="dot ${st.dot}"></span>${esc(st.label)}</span>
+                ${s.translation && s.translation.enabled ? `<span class="pill pill-info">${s.translation.mode === "translated_only" ? "仅译文" : "双语对照"} · ${esc(s.translation.target_lang || "zh-CN")}</span>` : ""}
                 ${!s.enabled ? `<span class="pill pill-warn">已暂停</span>` : ""}
               </div>
               <div class="source-url" title="${esc(s.url || s.inbound_address || "")}">${esc(s.inbound_address || s.url || "推送通道")}</div>
@@ -1241,6 +1247,7 @@
       state.publicURL = res.public_url || window.location.origin;
       state.sources = res.sources || [];
       $("dock-sources-count").textContent = state.sources.length;
+      updateTranslateDockBadge();
       renderSources();
     } catch (e) {
       $("sources-container").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`;
@@ -1316,10 +1323,23 @@
     );
   }
 
-  function openSettingsModal(sourceID) {
+  async function openSettingsModal(sourceID) {
     const src = state.sources.find((x) => x.id === sourceID);
     if (!src) return;
+    if (!state.translators.length) {
+      try {
+        const trRes = await api("/api/v1/translators");
+        state.translators = trRes.translators || [];
+      } catch {}
+    }
     const pollMin = Math.max(5, Math.round((src.poll_interval_sec || 1800) / 60));
+    const tr = src.translation || { enabled: false, translator_id: "", target_lang: "zh-CN", mode: "bilingual", translate_body: true };
+    const trOpts = [
+      `<option value="" ${!tr.translator_id ? "selected" : ""}>跟随默认翻译引擎</option>`,
+      ...state.translators.map(
+        (e) => `<option value="${esc(e.id)}" ${tr.translator_id === e.id ? "selected" : ""}>${esc(e.name)} (${esc(humanTranslatorProvider(e.provider))})</option>`
+      ),
+    ].join("");
     openModal(
       `订阅设置 · ${src.name}`,
       `<div class="form-row"><label>显示名称</label><input id="ms-name" type="text" value="${esc(src.name)}" /></div>
@@ -1330,6 +1350,30 @@
          <label class="toggle-pill"><input id="ms-proxy" type="checkbox" ${src.proxy_media ? "checked" : ""} /> 防盗链图片中转</label>
          <label class="toggle-pill"><input id="ms-autoheal" type="checkbox" ${src.auto_heal ? "checked" : ""} /> 网页改版自动修复</label>
        </div>
+       <details class="glass-disclosure mb-16" ${tr.enabled ? "open" : ""}>
+         <summary>智能翻译设置（${tr.enabled ? (tr.mode === "translated_only" ? "仅译文" : "双语对照") + " · " + esc(tr.target_lang || "zh-CN") : "未开启"}）</summary>
+         <div class="switch-group" style="margin:8px 0 10px;">
+           <label class="toggle-pill"><input id="ms-tr-enabled" type="checkbox" ${tr.enabled ? "checked" : ""} /> 为此订阅启用翻译</label>
+           <label class="toggle-pill"><input id="ms-tr-body" type="checkbox" ${tr.translate_body !== false ? "checked" : ""} /> 同时翻译摘要与正文</label>
+         </div>
+         <div class="tr-form-grid">
+           <div class="form-row">
+             <label>展示模式</label>
+             <select id="ms-tr-mode">
+               <option value="bilingual" ${tr.mode !== "translated_only" ? "selected" : ""}>双语对照（译文 + 原文）</option>
+               <option value="translated_only" ${tr.mode === "translated_only" ? "selected" : ""}>仅提供译文</option>
+             </select>
+           </div>
+           <div class="form-row">
+             <label>目标语言</label>
+             <select id="ms-tr-lang">${buildLangOptionsHTML(tr.target_lang || "zh-CN")}</select>
+           </div>
+         </div>
+         <div class="form-row">
+           <label>翻译引擎</label>
+           <select id="ms-tr-engine">${trOpts}</select>
+         </div>
+       </details>
        <details class="glass-disclosure mb-16">
          <summary>🌐 网络出口策略（可选）</summary>
          <div class="form-row"><label>出口模式（direct 直连 / residential 住宅代理 / proxy:socks5://...）</label><input id="ms-egress" type="text" value="${esc(src.egress_profile || "direct")}" /></div>
@@ -1354,7 +1398,17 @@
             proxy_media: $("ms-proxy").checked,
           }),
         });
-        toast("订阅设置已更新");
+        await api(`/api/v1/sources/${sourceID}/translation`, {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: $("ms-tr-enabled").checked,
+            translator_id: $("ms-tr-engine").value,
+            target_lang: $("ms-tr-lang").value,
+            mode: $("ms-tr-mode").value,
+            translate_body: $("ms-tr-body").checked,
+          }),
+        });
+        toast("订阅与翻译设置已更新");
         closeModal();
         loadSources();
       } catch (e) {
@@ -1437,7 +1491,546 @@
   }
 
   // ============================================================================
-  // Tab 4: Curated Collections / Virtual Feeds (精选合集)
+  // Tab 4: Smart RSS Translation Studio (智能翻译 · 大模型 / DeepL / Google / Azure)
+  // ============================================================================
+  const TR_LANGS = [
+    ["zh-CN", "简体中文"],
+    ["zh-TW", "繁體中文"],
+    ["en", "English"],
+    ["ja", "日本語"],
+    ["ko", "한국어"],
+    ["fr", "Français"],
+    ["de", "Deutsch"],
+    ["es", "Español"],
+  ];
+
+  function buildLangOptionsHTML(selected) {
+    return TR_LANGS.map(([code, label]) => `<option value="${code}" ${code === selected ? "selected" : ""}>${label} (${code})</option>`).join("");
+  }
+
+  function humanTranslatorProvider(p) {
+    const map = {
+      llm: "大模型 API",
+      deepl: "DeepL API",
+      google: "Google 翻译",
+      azure: "微软 Azure",
+    };
+    return map[p] || p || "翻译引擎";
+  }
+
+  function updateTranslateDockBadge() {
+    const el = $("dock-translate-count");
+    if (!el) return;
+    const cnt = (state.sources || []).filter((s) => s.translation && s.translation.enabled).length;
+    el.textContent = cnt;
+  }
+
+  const TR_PROVIDER_META = {
+    llm: {
+      guide: "<strong>大模型翻译（OpenAI 兼容）：</strong>支持 DeepSeek、OpenAI、Gemini、OpenRouter、硅基流动及本地 Ollama。语境理解强、支持术语定制，单次请求批量翻译整篇文章所有段落。",
+      namePh: "例如：DeepSeek 智能翻译",
+      urlLabel: "API Base URL",
+      urlPh: "https://api.deepseek.com/v1",
+      keyLabel: "API Key",
+      keyPh: "sk-...",
+      showPresets: true,
+      showModel: true,
+      showRegion: false,
+      showPrompt: true,
+    },
+    deepl: {
+      guide: "<strong>DeepL 机翻 API：</strong>支持官方 Free API（密钥以 <code>:fx</code> 结尾自动路由至免费端点）、Pro API，也可在 Base URL 中填入自建 <code>DeepLX</code> 地址。",
+      namePh: "例如：DeepL Free 翻译",
+      urlLabel: "自定义端点 Base URL（官方 API 留空自动识别，自建 DeepLX 时填写）",
+      urlPh: "留空自动区分 Free/Pro，或填 https://deeplx.myvps.com/translate",
+      keyLabel: "DeepL Auth Key（自建无密 DeepLX 可留空）",
+      keyPh: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx",
+      showPresets: false,
+      showModel: false,
+      showRegion: false,
+      showPrompt: false,
+    },
+    google: {
+      guide: "<strong>Google 翻译：</strong>填入 Google Cloud Translation v2 API Key 启用官方配额；<strong>留空 API Key 则自动启用免密免费快速通道</strong>，零成本开箱即用。",
+      namePh: "例如：Google 快速翻译",
+      urlLabel: "自定义接口地址（默认留空即可）",
+      urlPh: "留空使用 Google 官方端点",
+      keyLabel: "Google Cloud API Key（留空即使用免密免费快速通道）",
+      keyPh: "留空免费直连，或填 AIza...",
+      showPresets: false,
+      showModel: false,
+      showRegion: false,
+      showPrompt: false,
+    },
+    azure: {
+      guide: "<strong>微软 Azure Translator v3：</strong>高速稳定的企业级神经网络机翻，免费档每月提供 200 万字符额度，请填入 API Key 与对应服务区域（Region）。",
+      namePh: "例如：微软 Azure 翻译",
+      urlLabel: "自定义端点 URL（默认留空即可）",
+      urlPh: "https://api.cognitive.microsofttranslator.com/translate",
+      keyLabel: "Azure Subscription Key",
+      keyPh: "输入 Azure 密钥…",
+      showPresets: false,
+      showModel: false,
+      showRegion: true,
+      showPrompt: false,
+    },
+  };
+
+  const LLM_TR_PRESETS = {
+    deepseek: { name: "DeepSeek 翻译", url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+    openai: { name: "OpenAI GPT-4o-mini", url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+    gemini: { name: "Gemini 2.5 Flash", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
+    openrouter: { name: "OpenRouter 翻译", url: "https://openrouter.ai/api/v1", model: "google/gemini-2.5-flash" },
+    siliconflow: { name: "硅基流动 Qwen", url: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
+    ollama: { name: "本地 Ollama", url: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" },
+  };
+
+  function selectTrProvider(prov, preserveInputs = false) {
+    const prev = state.trProvider;
+    state.trProvider = prov || "llm";
+    document.querySelectorAll("[data-tr-prov]").forEach((b) => b.classList.toggle("active", b.dataset.trProv === state.trProvider));
+    const m = TR_PROVIDER_META[state.trProvider] || TR_PROVIDER_META.llm;
+    $("tr-provider-guide").innerHTML = m.guide;
+    $("tr-name").placeholder = m.namePh;
+    $("tr-baseurl-label").textContent = m.urlLabel;
+    $("tr-base-url").placeholder = m.urlPh;
+    $("tr-apikey-label").textContent = m.keyLabel;
+    $("tr-api-key").placeholder = m.keyPh;
+    $("tr-llm-presets").classList.toggle("hidden", !m.showPresets);
+    $("tr-model-row").classList.toggle("hidden", !m.showModel);
+    $("tr-region-row").classList.toggle("hidden", !m.showRegion);
+    $("tr-prompt-box").classList.toggle("hidden", !m.showPrompt);
+    // Avoid carrying a previous provider's Base URL / Model (e.g. DeepSeek URL into Google tab)
+    if (!preserveInputs && prev !== state.trProvider && !$("tr-edit-id").value.trim()) {
+      $("tr-base-url").value = "";
+      $("tr-model").value = "";
+      $("tr-region").value = "";
+      $("tr-test-result").classList.add("hidden");
+    }
+  }
+
+  function resetTranslatorForm() {
+    $("tr-edit-id").value = "";
+    $("tr-form-title").textContent = "导入翻译引擎 API";
+    $("tr-name").value = "";
+    $("tr-base-url").value = "";
+    $("tr-model").value = "";
+    $("tr-api-key").value = "";
+    $("tr-region").value = "";
+    $("tr-system-prompt").value = "";
+    $("tr-default-lang").value = "zh-CN";
+    $("tr-is-default").checked = state.translators.length === 0;
+    $("btn-tr-cancel-edit").classList.add("hidden");
+    $("tr-test-result").classList.add("hidden");
+  }
+
+  function populateTranslatorFormForEdit(tr) {
+    selectTrProvider(tr.provider, true);
+    $("tr-edit-id").value = tr.id;
+    $("tr-form-title").textContent = `编辑翻译引擎 · ${tr.name}`;
+    $("tr-name").value = tr.name || "";
+    $("tr-base-url").value = tr.base_url || "";
+    $("tr-model").value = tr.model || "";
+    $("tr-api-key").value = "";
+    $("tr-region").value = "";
+    $("tr-system-prompt").value = tr.system_prompt || "";
+    $("tr-default-lang").value = tr.default_target_lang || "zh-CN";
+    $("tr-is-default").checked = Boolean(tr.is_default);
+    $("btn-tr-cancel-edit").classList.remove("hidden");
+    $("tr-test-result").classList.add("hidden");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function renderTranslatorsList() {
+    const box = $("tr-engines-list");
+    if (!box) return;
+    if (!state.translators.length) {
+      box.innerHTML = `<div class="empty-state">
+        <strong>尚未导入任何翻译引擎</strong>
+        <span>可在左侧导入 DeepSeek / OpenAI / DeepL / Google 等 API，也可点击下方一键添加开箱即用的 Google 免密快速翻译。</span>
+        <div style="margin-top:12px;">
+          <button id="btn-tr-quick-google" class="btn btn-sm btn-primary" type="button">一键添加 Google 免密快速翻译</button>
+        </div>
+      </div>`;
+      if ($("btn-tr-quick-google")) {
+        $("btn-tr-quick-google").addEventListener("click", async () => {
+          try {
+            await api("/api/v1/translators", {
+              method: "POST",
+              body: JSON.stringify({
+                name: "Google 免密快速翻译",
+                provider: "google",
+                default_target_lang: "zh-CN",
+                is_default: true,
+              }),
+            });
+            toast("已添加「Google 免密快速翻译」并设为默认引擎！");
+            await loadTranslationWorkspace();
+          } catch (e) {
+            toast("添加失败：" + e.message);
+          }
+        });
+      }
+      return;
+    }
+
+    box.innerHTML = state.translators
+      .map((t) => {
+        const keyBadge = t.has_api_key
+          ? `<span class="pill pill-muted">密钥 ${esc(t.api_key_hint)}</span>`
+          : t.provider === "google"
+          ? `<span class="pill pill-ok">免密免费通道</span>`
+          : `<span class="pill pill-warn">未填密钥</span>`;
+        return `<div class="tr-engine-card ${t.is_default ? "is-default" : ""}">
+          <div class="flex-between">
+            <div class="btn-row" style="gap:6px;">
+              <strong>${esc(t.name)}</strong>
+              <span class="pill pill-info">${esc(humanTranslatorProvider(t.provider))}</span>
+              ${t.is_default ? `<span class="pill pill-ok">默认引擎</span>` : ""}
+            </div>
+            ${keyBadge}
+          </div>
+          <div class="hint-sm" style="margin:0;word-break:break-all;">
+            ${t.model ? `模型：<code>${esc(t.model)}</code> · ` : ""}默认目标语言：<code>${esc(t.default_target_lang || "zh-CN")}</code>${t.base_url ? ` · ${esc(t.base_url)}` : ""}
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm btn-glass" data-tr-test-id="${esc(t.id)}" type="button">测试</button>
+            ${!t.is_default ? `<button class="btn btn-sm btn-glass" data-tr-def-id="${esc(t.id)}" type="button">设为默认</button>` : ""}
+            <button class="btn btn-sm btn-glass" data-tr-edit-id="${esc(t.id)}" type="button">编辑</button>
+            <button class="btn btn-sm btn-danger" data-tr-del-id="${esc(t.id)}" type="button">删除</button>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    box.querySelectorAll("[data-tr-test-id]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "测试中…";
+        try {
+          const r = await api("/api/v1/translators/test", {
+            method: "POST",
+            body: JSON.stringify({ translator_id: btn.dataset.trTestId }),
+          });
+          if (r.ok) {
+            toast(`连通成功 (${r.latency_ms}ms)：${r.sample_out}`);
+          } else {
+            toast(`测试失败：${r.error || "未知错误"}`);
+          }
+        } catch (e) {
+          toast("测试失败：" + e.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      })
+    );
+    box.querySelectorAll("[data-tr-def-id]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        await api(`/api/v1/translators/${btn.dataset.trDefId}/default`, { method: "POST" });
+        toast("已切换默认翻译引擎");
+        await loadTranslationWorkspace();
+      })
+    );
+    box.querySelectorAll("[data-tr-edit-id]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const found = state.translators.find((x) => x.id === btn.dataset.trEditId);
+        if (found) populateTranslatorFormForEdit(found);
+      })
+    );
+    box.querySelectorAll("[data-tr-del-id]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        if (!confirm("确认移除此翻译引擎配置？")) return;
+        await api(`/api/v1/translators/${btn.dataset.trDelId}`, { method: "DELETE" });
+        toast("已删除翻译引擎");
+        await loadTranslationWorkspace();
+      })
+    );
+  }
+
+  function renderTranslateSourcesList() {
+    const box = $("tr-sources-list");
+    if (!box) return;
+    const q = state.trSourceQuery.trim().toLowerCase();
+    const f = state.trSourceFilter;
+
+    const list = (state.sources || []).filter((s) => {
+      const enabled = Boolean(s.translation && s.translation.enabled);
+      if (f === "enabled" && !enabled) return false;
+      if (f === "disabled" && enabled) return false;
+      if (q) {
+        const hay = `${s.name} ${s.url} ${s.slug}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!list.length) {
+      box.innerHTML = `<div class="empty-state">
+        <strong>${state.sources.length ? "没有匹配的订阅源" : "暂无可翻译的订阅源"}</strong>
+        <span>${state.sources.length ? "请调整搜索关键词或切换筛选标签" : "先前往「总览与建源」或「优化订阅」添加任意 RSS 订阅，再回来精准开启翻译。"}</span>
+      </div>`;
+      return;
+    }
+
+    const engineChoicesHTML = (selectedID) =>
+      [
+        `<option value="" ${!selectedID ? "selected" : ""}>默认引擎</option>`,
+        ...state.translators.map(
+          (e) => `<option value="${esc(e.id)}" ${selectedID === e.id ? "selected" : ""}>${esc(e.name)}</option>`
+        ),
+      ].join("");
+
+    box.innerHTML = list
+      .map((s) => {
+        const badge = detectSourceBadge(s);
+        const tr = s.translation || {
+          enabled: false,
+          translator_id: "",
+          target_lang: "zh-CN",
+          mode: "bilingual",
+          translate_body: true,
+        };
+        const isOn = Boolean(tr.enabled);
+        const mode = tr.mode === "translated_only" ? "translated_only" : "bilingual";
+        const rssUrl = `${state.publicURL}/feeds/${s.slug}.xml`;
+        return `<div class="tr-source-row ${isOn ? "tr-enabled" : ""}" data-tr-src-row="${esc(s.id)}">
+          <div class="tr-source-top">
+            <div class="tr-source-meta">
+              <div class="source-avatar" style="background:${badge.bg};width:34px;height:34px;font-size:14px;">${esc(badge.txt)}</div>
+              <div style="min-width:0;">
+                <div class="btn-row" style="gap:6px;">
+                  <strong>${esc(s.name)}</strong>
+                  <span class="pill ${isOn ? "pill-ok" : "pill-muted"}">${isOn ? (mode === "translated_only" ? "仅译文" : "双语对照") + " · " + esc(tr.target_lang || "zh-CN") : "原文直出"}</span>
+                  <span class="hint-sm" style="margin:0;">${s.item_count} 篇</span>
+                </div>
+                <div class="source-url" title="${esc(s.url || "")}">${esc(s.url || s.inbound_address || "推送订阅")}</div>
+              </div>
+            </div>
+            <label class="tr-switch-label">
+              <input type="checkbox" data-tr-enable="${esc(s.id)}" ${isOn ? "checked" : ""} />
+              <span>启用翻译</span>
+            </label>
+          </div>
+
+          <div class="tr-source-controls">
+            <div class="tr-mode-switch" role="group" aria-label="翻译输出模式">
+              <button class="tr-mode-btn ${mode === "bilingual" ? "active" : ""}" data-tr-mode-set="bilingual" data-tr-sid="${esc(s.id)}" type="button">双语对照</button>
+              <button class="tr-mode-btn ${mode === "translated_only" ? "active" : ""}" data-tr-mode-set="translated_only" data-tr-sid="${esc(s.id)}" type="button">仅译文</button>
+            </div>
+
+            <select class="tr-inline-select" data-tr-lang-sel="${esc(s.id)}" title="目标翻译语言">
+              ${buildLangOptionsHTML(tr.target_lang || "zh-CN")}
+            </select>
+
+            <select class="tr-inline-select" data-tr-eng-sel="${esc(s.id)}" title="指定翻译引擎">
+              ${engineChoicesHTML(tr.translator_id || "")}
+            </select>
+
+            <select class="tr-inline-select" data-tr-scope-sel="${esc(s.id)}" title="翻译内容范围">
+              <option value="1" ${tr.translate_body !== false ? "selected" : ""}>标题 + 正文/摘要</option>
+              <option value="0" ${tr.translate_body === false ? "selected" : ""}>仅翻译标题</option>
+            </select>
+
+            <div class="btn-row" style="margin-left:auto;">
+              <button class="btn btn-sm btn-primary" data-tr-run-now="${esc(s.id)}" type="button" ${!isOn ? "disabled" : ""}>立即翻译</button>
+              <button class="btn btn-sm btn-glass" data-tr-read="${esc(s.id)}" type="button">在线阅读</button>
+              <button class="btn btn-sm btn-glass" data-tr-copy="${esc(rssUrl)}" type="button">复制 RSS</button>
+            </div>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    const saveRow = async (sid, overrides = {}) => {
+      const row = box.querySelector(`[data-tr-src-row="${sid}"]`);
+      if (!row) return;
+      const src = state.sources.find((x) => x.id === sid);
+      const curMode =
+        overrides.mode ||
+        (row.querySelector(".tr-mode-btn.active") ? row.querySelector(".tr-mode-btn.active").dataset.trModeSet : "bilingual");
+      const payload = {
+        enabled: overrides.enabled !== undefined ? overrides.enabled : row.querySelector(`[data-tr-enable="${sid}"]`).checked,
+        translator_id: row.querySelector(`[data-tr-eng-sel="${sid}"]`).value,
+        target_lang: row.querySelector(`[data-tr-lang-sel="${sid}"]`).value,
+        mode: curMode,
+        translate_body: row.querySelector(`[data-tr-scope-sel="${sid}"]`).value === "1",
+      };
+      if (payload.enabled && !state.translators.length) {
+        toast("请先在上方导入至少一个翻译引擎（或一键添加 Google 免密快速翻译）");
+        renderTranslateSourcesList();
+        return;
+      }
+      try {
+        const res = await api(`/api/v1/sources/${sid}/translation`, {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        if (src) src.translation = res.translation;
+        updateTranslateDockBadge();
+        renderTranslateSourcesList();
+        renderSources();
+        const modeLbl = payload.mode === "translated_only" ? "仅译文" : "双语对照";
+        toast(payload.enabled ? `已保存「${src ? src.name : ""}」翻译配置（${modeLbl} · ${payload.target_lang}）` : `已关闭「${src ? src.name : ""}」翻译（恢复原文）`);
+      } catch (e) {
+        toast("更新翻译配置失败：" + e.message);
+      }
+    };
+
+    box.querySelectorAll("[data-tr-enable]").forEach((cb) => cb.addEventListener("change", () => saveRow(cb.dataset.trEnable)));
+    box.querySelectorAll("[data-tr-lang-sel]").forEach((sel) => sel.addEventListener("change", () => saveRow(sel.dataset.trLangSel)));
+    box.querySelectorAll("[data-tr-eng-sel]").forEach((sel) => sel.addEventListener("change", () => saveRow(sel.dataset.trEngSel)));
+    box.querySelectorAll("[data-tr-scope-sel]").forEach((sel) => sel.addEventListener("change", () => saveRow(sel.dataset.trScopeSel)));
+    box.querySelectorAll("[data-tr-mode-set]").forEach((btn) =>
+      btn.addEventListener("click", () => saveRow(btn.dataset.trSid, { mode: btn.dataset.trModeSet }))
+    );
+    box.querySelectorAll("[data-tr-read]").forEach((btn) =>
+      btn.addEventListener("click", () => openItemsModal(btn.dataset.trRead))
+    );
+    box.querySelectorAll("[data-tr-copy]").forEach((btn) =>
+      btn.addEventListener("click", () => copyText(btn.dataset.trCopy, " RSS 链接"))
+    );
+    box.querySelectorAll("[data-tr-run-now]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const sid = btn.dataset.trRunNow;
+        btn.disabled = true;
+        btn.textContent = "翻译中…";
+        try {
+          const res = await api(`/api/v1/sources/${sid}/translate`, {
+            method: "POST",
+            body: JSON.stringify({ limit: 15, force: false }),
+          });
+          if (res.failed > 0 && res.translated === 0) {
+            toast(`翻译失败：${(res.errors && res.errors[0]) || "请检查 API Key 与网络"}`);
+          } else {
+            toast(`翻译完成！新译 ${res.translated} 篇${res.failed ? `，失败 ${res.failed} 篇` : ""}（引擎：${res.provider}）`);
+          }
+        } catch (e) {
+          toast("翻译失败：" + e.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "立即翻译";
+        }
+      })
+    );
+  }
+
+  async function loadTranslationWorkspace() {
+    try {
+      const [trRes, srcRes] = await Promise.all([api("/api/v1/translators"), api("/api/v1/sources")]);
+      state.translators = trRes.translators || [];
+      state.publicURL = srcRes.public_url || state.publicURL;
+      state.sources = srcRes.sources || [];
+      $("dock-sources-count").textContent = state.sources.length;
+      updateTranslateDockBadge();
+      renderTranslatorsList();
+      renderTranslateSourcesList();
+    } catch (e) {
+      if ($("tr-engines-list")) $("tr-engines-list").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`;
+    }
+  }
+
+  document.querySelectorAll("[data-tr-prov]").forEach((btn) => {
+    btn.addEventListener("click", () => selectTrProvider(btn.dataset.trProv));
+  });
+  document.querySelectorAll("[data-llm-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = LLM_TR_PRESETS[btn.dataset.llmPreset];
+      if (!p) return;
+      selectTrProvider("llm");
+      $("tr-name").value = p.name;
+      $("tr-base-url").value = p.url;
+      $("tr-model").value = p.model;
+      $("tr-api-key").focus();
+      toast(`已填入 ${p.name} 接口与模型，填入 API Key 即可测试或保存`);
+    });
+  });
+
+  $("btn-tr-test").addEventListener("click", async () => {
+    const btn = $("btn-tr-test");
+    btn.disabled = true;
+    btn.textContent = "测试连通中…";
+    const box = $("tr-test-result");
+    box.classList.remove("hidden");
+    box.innerHTML = `<span class="hint-sm">正在发送示例文本验证接口连通性…</span>`;
+    try {
+      const editId = $("tr-edit-id").value.trim();
+      const payload = {
+        translator_id: editId || undefined,
+        provider: state.trProvider,
+        base_url: $("tr-base-url").value.trim(),
+        model: $("tr-model").value.trim(),
+        api_key: $("tr-api-key").value.trim(),
+        region: $("tr-region").value.trim(),
+        target_lang: $("tr-default-lang").value,
+        system_prompt: $("tr-system-prompt").value.trim(),
+      };
+      const res = await api("/api/v1/translators/test", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        box.innerHTML = `<div style="color:var(--ok-text);font-weight:600;">✓ 连通成功 · 耗时 ${res.latency_ms}ms</div>
+          <div class="hint-sm" style="margin-top:4px;">原文：${esc(res.sample_in)}</div>
+          <div style="margin-top:4px;font-weight:600;">译文：${esc(res.sample_out)}</div>`;
+      } else {
+        box.innerHTML = `<div style="color:var(--err-text);font-weight:600;">✗ 测试失败 (${res.latency_ms}ms)</div>
+          <div class="hint-sm" style="margin-top:4px;word-break:break-word;">${esc(res.error || "未知错误")}</div>`;
+      }
+    } catch (e) {
+      box.innerHTML = `<div style="color:var(--err-text);font-weight:600;">✗ 请求失败：${esc(e.message)}</div>`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "测试翻译连通性";
+    }
+  });
+
+  $("btn-tr-save").addEventListener("click", async () => {
+    const name = $("tr-name").value.trim();
+    if (!name) return toast("请为翻译引擎起一个名称");
+    try {
+      await api("/api/v1/translators", {
+        method: "POST",
+        body: JSON.stringify({
+          id: $("tr-edit-id").value.trim(),
+          name,
+          provider: state.trProvider,
+          base_url: $("tr-base-url").value.trim(),
+          model: $("tr-model").value.trim(),
+          api_key: $("tr-api-key").value.trim(),
+          region: $("tr-region").value.trim(),
+          default_target_lang: $("tr-default-lang").value,
+          system_prompt: $("tr-system-prompt").value.trim(),
+          is_default: $("tr-is-default").checked,
+        }),
+      });
+      toast(`已加密保存翻译引擎「${name}」`);
+      resetTranslatorForm();
+      await loadTranslationWorkspace();
+    } catch (e) {
+      toast("保存失败：" + e.message);
+    }
+  });
+
+  $("btn-tr-cancel-edit").addEventListener("click", resetTranslatorForm);
+  $("btn-refresh-translators").addEventListener("click", loadTranslationWorkspace);
+  $("btn-refresh-tr-sources").addEventListener("click", loadTranslationWorkspace);
+  $("tr-sources-search").addEventListener("input", (e) => {
+    state.trSourceQuery = e.target.value;
+    renderTranslateSourcesList();
+  });
+  document.querySelectorAll("[data-tr-sfilter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.trSourceFilter = btn.dataset.trSfilter;
+      document.querySelectorAll("[data-tr-sfilter]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderTranslateSourcesList();
+    });
+  });
+  selectTrProvider("llm");
+
+  // ============================================================================
+  // Tab 5: Curated Collections / Virtual Feeds (精选合集)
   // ============================================================================
   async function loadSourcesForPicker() {
     try {
@@ -3058,6 +3651,7 @@
   function bootstrap() {
     loadHealthAndStats();
     loadPresets();
+    loadSources();
   }
   bootstrap();
 })();

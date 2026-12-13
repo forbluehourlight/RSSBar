@@ -18,6 +18,7 @@ import (
 	"github.com/forbluehourlight/RSSBar/core/internal/ingest"
 	"github.com/forbluehourlight/RSSBar/core/internal/notify"
 	"github.com/forbluehourlight/RSSBar/core/internal/recipe"
+	"github.com/forbluehourlight/RSSBar/core/internal/translate"
 	"github.com/forbluehourlight/RSSBar/core/internal/workerclient"
 )
 
@@ -48,6 +49,7 @@ type Scheduler struct {
 	vault       *crypto.Vault
 	l0          *ingest.L0Fetcher
 	worker      *workerclient.Client
+	translator  *translate.Service
 	alerter     *notify.Alerter
 	l0Sem       chan struct{}
 	sem         chan struct{}
@@ -72,9 +74,10 @@ func New(cfg config.Config, store *db.Store, vault *crypto.Vault, l0 *ingest.L0F
 		cfg:       cfg,
 		store:     store,
 		vault:     vault,
-		l0:        l0,
-		worker:    worker,
-		alerter:   notify.NewAlerter(cfg.AlertWebhookURL),
+		l0:         l0,
+		worker:     worker,
+		translator: translate.New(store, vault),
+		alerter:    notify.NewAlerter(cfg.AlertWebhookURL),
 		l0Sem:     make(chan struct{}, l0Conc),
 		sem:       make(chan struct{}, conc),
 		drainCh:   make(chan struct{}, 1),
@@ -283,6 +286,9 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			items := s.hydrateOnlyNewItems(ctx, src, l0Res.Items, creds, proxyURL)
 			inserted, err := s.store.UpsertItems(ctx, src.ID, items)
 			if err == nil {
+				if inserted > 0 && s.translator != nil {
+					s.translator.TranslateNewItemsForSource(ctx, src.ID, min(inserted, 10))
+				}
 				nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, inserted > 0, false)
 				nextAt := time.Now().UTC().Add(time.Duration(nextSec) * time.Second)
 				_ = s.store.RecordFetchResult(ctx, src.ID, "L0", "ok", "", l0Res.ETag, l0Res.LastModified, len(items), inserted, lat, nextSec, nextAt)
@@ -355,6 +361,9 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			dbItems = s.hydrateOnlyNewItems(ctx, src, dbItems, creds, proxyURL)
 			inserted, upErr := s.store.UpsertItems(ctx, src.ID, dbItems)
 			if upErr == nil {
+				if inserted > 0 && s.translator != nil {
+					s.translator.TranslateNewItemsForSource(ctx, src.ID, min(inserted, 10))
+				}
 				nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, inserted > 0, false)
 				nextAt := time.Now().UTC().Add(time.Duration(nextSec) * time.Second)
 				_ = s.store.RecordFetchResult(ctx, src.ID, fetchResp.LevelUsed, "ok", "", fetchResp.ETag, fetchResp.LastModified, len(dbItems), inserted, lat, nextSec, nextAt)
@@ -402,6 +411,9 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			}
 			dbItems = s.hydrateOnlyNewItems(ctx, src, dbItems, creds, proxyURL)
 			inserted, _ := s.store.UpsertItems(ctx, src.ID, dbItems)
+			if inserted > 0 && s.translator != nil {
+				s.translator.TranslateNewItemsForSource(ctx, src.ID, min(inserted, 10))
+			}
 			totalLat := time.Since(start).Milliseconds()
 			nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, inserted > 0, false)
 			nextAt := time.Now().UTC().Add(time.Duration(nextSec) * time.Second)

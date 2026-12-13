@@ -42,9 +42,10 @@ type Source struct {
 	LastError         string     `json:"last_error,omitempty"`
 	LastLatencyMs     int64      `json:"last_latency_ms"`
 	ConsecutiveErrors int        `json:"consecutive_errors"`
-	ItemCount         int        `json:"item_count"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
+	ItemCount         int                `json:"item_count"`
+	Translation       *SourceTranslation `json:"translation,omitempty"`
+	CreatedAt         time.Time          `json:"created_at"`
+	UpdatedAt         time.Time          `json:"updated_at"`
 }
 
 // Item represents a persisted, deduplicated article/post entry.
@@ -146,4 +147,66 @@ type DashboardStats struct {
 	AvgLatencyMs24h    int64          `json:"avg_latency_ms_24h"`
 	ItemsNew24h        int            `json:"items_new_24h"`
 	HourlyActivity     []HourlyBucket `json:"hourly_activity"`
+}
+
+// TranslatorProvider enumerates supported translation backends.
+const (
+	TranslatorProviderLLM    = "llm"    // OpenAI-compatible LLM Chat Completions (DeepSeek, OpenAI, Gemini, OpenRouter, Ollama...)
+	TranslatorProviderDeepL  = "deepl"  // DeepL Free (:fx), Pro, or custom DeepLX endpoint
+	TranslatorProviderGoogle = "google" // Google Cloud Translation v2 (with API key) or free keyless endpoint
+	TranslatorProviderAzure  = "azure"  // Microsoft Azure Translator v3
+)
+
+// TranslationMode controls how translated RSS entries are rendered.
+const (
+	TranslationModeBilingual      = "bilingual"       // Show both translated and original title/body
+	TranslationModeTranslatedOnly = "translated_only" // Show translated title/body only
+)
+
+// Translator stores an encrypted translation API configuration.
+type Translator struct {
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	Provider          string    `json:"provider"` // llm | deepl | google | azure
+	BaseURL           string    `json:"base_url"`
+	Model             string    `json:"model"`
+	EncryptedSecret   string    `json:"-"` // AES-256-GCM ciphertext of TranslatorSecret
+	APIKeyHint        string    `json:"api_key_hint"`
+	HasAPIKey         bool      `json:"has_api_key"`
+	DefaultTargetLang string    `json:"default_target_lang"`
+	SystemPrompt      string    `json:"system_prompt,omitempty"`
+	IsDefault         bool      `json:"is_default"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// TranslatorSecret holds sensitive credentials encrypted inside Translator.EncryptedSecret.
+type TranslatorSecret struct {
+	APIKey string `json:"api_key,omitempty"`
+	Region string `json:"region,omitempty"` // Azure Cognitive Services region (optional)
+}
+
+// SourceTranslation controls per-source RSS translation preferences.
+type SourceTranslation struct {
+	SourceID      string    `json:"source_id"`
+	Enabled       bool      `json:"enabled"`
+	TranslatorID  string    `json:"translator_id"` // empty = use default translator
+	TargetLang    string    `json:"target_lang"`   // e.g. zh-CN, zh-TW, en, ja, ko, fr, de, es
+	Mode          string    `json:"mode"`          // bilingual | translated_only
+	TranslateBody bool      `json:"translate_body"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// ItemTranslation caches a translated version of a single item for a specific target language,
+// preserving the original untouched article so switching bilingual <-> translated_only costs zero API calls.
+type ItemTranslation struct {
+	ItemID            string    `json:"item_id"`
+	TargetLang        string    `json:"target_lang"`
+	TranslatedTitle   string    `json:"translated_title"`
+	TranslatedSummary string    `json:"translated_summary"`
+	TranslatedHTML    string    `json:"translated_html"`
+	BilingualHTML     string    `json:"bilingual_html"`
+	TranslatedText    string    `json:"translated_text"`
+	ProviderName      string    `json:"provider_name"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }

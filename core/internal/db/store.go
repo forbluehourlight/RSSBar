@@ -181,6 +181,47 @@ CREATE TABLE IF NOT EXISTS virtual_feeds (
 	created_at DATETIME NOT NULL,
 	updated_at DATETIME NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS translators (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	provider TEXT NOT NULL,
+	base_url TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	encrypted_secret TEXT NOT NULL DEFAULT '',
+	api_key_hint TEXT NOT NULL DEFAULT '',
+	default_target_lang TEXT NOT NULL DEFAULT 'zh-CN',
+	system_prompt TEXT NOT NULL DEFAULT '',
+	is_default INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS source_translations (
+	source_id TEXT PRIMARY KEY,
+	enabled INTEGER NOT NULL DEFAULT 0,
+	translator_id TEXT NOT NULL DEFAULT '',
+	target_lang TEXT NOT NULL DEFAULT 'zh-CN',
+	mode TEXT NOT NULL DEFAULT 'bilingual',
+	translate_body INTEGER NOT NULL DEFAULT 1,
+	updated_at DATETIME NOT NULL,
+	FOREIGN KEY(source_id) REFERENCES sources(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS item_translations (
+	item_id TEXT NOT NULL,
+	target_lang TEXT NOT NULL,
+	translated_title TEXT NOT NULL DEFAULT '',
+	translated_summary TEXT NOT NULL DEFAULT '',
+	translated_html TEXT NOT NULL DEFAULT '',
+	bilingual_html TEXT NOT NULL DEFAULT '',
+	translated_text TEXT NOT NULL DEFAULT '',
+	provider_name TEXT NOT NULL DEFAULT '',
+	updated_at DATETIME NOT NULL,
+	PRIMARY KEY (item_id, target_lang),
+	FOREIGN KEY(item_id) REFERENCES items(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_item_translations_item ON item_translations(item_id);
 `
 	_, err := conn.Exec(schema)
 	return err
@@ -373,6 +414,11 @@ func (s *Store) GetSource(ctx context.Context, idOrSlug string) (*Source, error)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
+	if err == nil && src != nil {
+		if st, trErr := s.GetSourceTranslation(ctx, src.ID); trErr == nil && st != nil {
+			src.Translation = st
+		}
+	}
 	return src, err
 }
 
@@ -402,6 +448,13 @@ func (s *Store) ListSources(ctx context.Context) ([]Source, error) {
 	}
 	if out == nil {
 		out = []Source{}
+	}
+	if trMap, trErr := s.ListSourceTranslationsMap(ctx); trErr == nil && len(trMap) > 0 {
+		for i := range out {
+			if st, ok := trMap[out[i].ID]; ok {
+				out[i].Translation = st
+			}
+		}
 	}
 	return out, rows.Err()
 }

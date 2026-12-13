@@ -68,6 +68,11 @@
         我的订阅
         <span id="dock-sources-count" class="dock-badge">0</span>
       </button>
+      <button class="dock-tab" data-tab="translate" type="button">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>
+        智能翻译
+        <span id="dock-translate-count" class="dock-badge">0</span>
+      </button>
       <button class="dock-tab" data-tab="vfeeds" type="button">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
         精选合集
@@ -558,7 +563,144 @@
     </section>
 
     <!-- ======================================================================
-         TAB 4: CURATED COLLECTIONS / VIRTUAL FEEDS (精选合集)
+         TAB 4: SMART RSS TRANSLATION (智能翻译 · 大模型 / DeepL / Google / Azure)
+         ====================================================================== -->
+    <section id="tab-translate" class="panel">
+      <div class="two-col mb-16">
+        <!-- Left Card: Import & Test Translation API Providers -->
+        <div class="glass card">
+          <div class="card-head">
+            <div>
+              <h2 id="tr-form-title">导入翻译引擎 API</h2>
+              <div class="hint-sm">支持导入多个大模型或机翻引擎，API 密钥使用 AES-256-GCM 本地加密保存。</div>
+            </div>
+            <span class="pill pill-ok">AES-256-GCM</span>
+          </div>
+
+          <div class="segmented-control" id="tr-provider-tabs" role="tablist" aria-label="翻译引擎类型">
+            <button class="seg-btn active" data-tr-prov="llm" type="button">大模型 API</button>
+            <button class="seg-btn" data-tr-prov="deepl" type="button">DeepL API</button>
+            <button class="seg-btn" data-tr-prov="google" type="button">Google 翻译</button>
+            <button class="seg-btn" data-tr-prov="azure" type="button">微软 Azure</button>
+          </div>
+
+          <div id="tr-provider-guide" class="callout mb-16"></div>
+
+          <!-- Quick OpenAI-Compatible LLM Presets -->
+          <div id="tr-llm-presets" class="quick-examples mb-16" style="margin-top:0;">
+            <span>快捷预设：</span>
+            <button class="chip-btn" data-llm-preset="deepseek" type="button">DeepSeek</button>
+            <button class="chip-btn" data-llm-preset="openai" type="button">OpenAI GPT-4o-mini</button>
+            <button class="chip-btn" data-llm-preset="gemini" type="button">Gemini 2.5 Flash</button>
+            <button class="chip-btn" data-llm-preset="openrouter" type="button">OpenRouter</button>
+            <button class="chip-btn" data-llm-preset="siliconflow" type="button">硅基流动</button>
+            <button class="chip-btn" data-llm-preset="ollama" type="button">本地 Ollama</button>
+          </div>
+
+          <input id="tr-edit-id" type="hidden" value="" />
+
+          <div class="tr-form-grid">
+            <div class="form-row">
+              <label for="tr-name">引擎名称</label>
+              <input id="tr-name" type="text" placeholder="例如：DeepSeek 翻译 / DeepL Free" />
+            </div>
+            <div class="form-row">
+              <label for="tr-default-lang">默认目标语言</label>
+              <select id="tr-default-lang">
+                <option value="zh-CN">简体中文 (zh-CN)</option>
+                <option value="zh-TW">繁體中文 (zh-TW)</option>
+                <option value="en">English (en)</option>
+                <option value="ja">日本語 (ja)</option>
+                <option value="ko">한국어 (ko)</option>
+                <option value="fr">Français (fr)</option>
+                <option value="de">Deutsch (de)</option>
+                <option value="es">Español (es)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row" id="tr-baseurl-row">
+            <label for="tr-base-url" id="tr-baseurl-label">API Base URL</label>
+            <input id="tr-base-url" type="url" placeholder="https://api.deepseek.com/v1" />
+          </div>
+
+          <div class="form-row" id="tr-model-row">
+            <label for="tr-model">模型名称 (Model)</label>
+            <input id="tr-model" type="text" placeholder="例如：deepseek-chat / gpt-4o-mini / gemini-2.5-flash" />
+          </div>
+
+          <div class="form-row">
+            <label for="tr-api-key" id="tr-apikey-label">API Key</label>
+            <input id="tr-api-key" type="password" placeholder="输入 API Key（编辑已有引擎时留空表示保持原密钥不变）" />
+          </div>
+
+          <div class="form-row hidden" id="tr-region-row">
+            <label for="tr-region">Azure 区域 Region（如 eastasia / global，选填）</label>
+            <input id="tr-region" type="text" placeholder="例如：eastasia" />
+          </div>
+
+          <details class="glass-disclosure mb-16" id="tr-prompt-box">
+            <summary>大模型翻译风格提示词（选填，留空使用内置专业新闻翻译指令）</summary>
+            <div class="form-row" style="margin-top:8px;">
+              <textarea id="tr-system-prompt" rows="3" placeholder="例如：保留 AI、LLM、GitHub 等专有名词，采用简洁自然的中文科技新闻风格。"></textarea>
+            </div>
+          </details>
+
+          <div class="switch-group mb-16">
+            <label class="toggle-pill"><input id="tr-is-default" type="checkbox" checked /> 设为默认翻译引擎</label>
+          </div>
+
+          <div class="btn-row">
+            <button id="btn-tr-test" class="btn btn-glass" type="button">测试翻译连通性</button>
+            <button id="btn-tr-save" class="btn btn-primary" type="button">加密保存引擎</button>
+            <button id="btn-tr-cancel-edit" class="btn btn-glass hidden" type="button">取消编辑</button>
+          </div>
+
+          <div id="tr-test-result" class="callout hidden mt-12"></div>
+        </div>
+
+        <!-- Right Card: Saved Translation Engines -->
+        <div class="glass card">
+          <div class="card-head">
+            <div>
+              <h2>已导入的翻译引擎</h2>
+              <div class="hint-sm">可同时配置多个引擎，在下方为不同订阅源分别指定最合适的翻译引擎。</div>
+            </div>
+            <button id="btn-refresh-translators" class="btn btn-sm btn-glass" type="button">刷新</button>
+          </div>
+          <div id="tr-engines-list" class="list-stack">
+            <span class="hint-sm">加载中…</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Full-Width Card: Per-RSS-Source Precise Translation Controls -->
+      <div class="glass card">
+        <div class="toolbar-row">
+          <div>
+            <h2>订阅源翻译精确控制</h2>
+            <div class="hint-sm">精准选择对哪些 RSS 订阅启用翻译，并单独设置「双语对照」或「仅译文」；原文始终无损保留，随时切换展示模式零延迟且不重复计费。</div>
+          </div>
+          <div class="btn-row sources-toolbar-right">
+            <input id="tr-sources-search" class="sources-search-input" type="text" placeholder="搜索订阅源名称或网址…" />
+            <button id="btn-refresh-tr-sources" class="btn btn-sm btn-glass" type="button">刷新列表</button>
+          </div>
+        </div>
+
+        <div class="filter-chips mb-16" id="tr-source-filters">
+          <button class="filter-chip active" data-tr-sfilter="all" type="button">全部订阅</button>
+          <button class="filter-chip" data-tr-sfilter="enabled" type="button">已开启翻译</button>
+          <button class="filter-chip" data-tr-sfilter="disabled" type="button">未开启翻译</button>
+        </div>
+
+        <div id="tr-sources-list" class="tr-sources-list">
+          <div class="empty-state">加载中…</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         TAB 5: CURATED COLLECTIONS / VIRTUAL FEEDS (精选合集)
          ====================================================================== -->
     <section id="tab-vfeeds" class="panel">
       <div class="two-col">

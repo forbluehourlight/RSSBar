@@ -617,3 +617,197 @@ func TestVisualCustomSubscriptionFlow(t *testing.T) {
 		t.Fatalf("expected valid RSS 2.0 XML in preview response, got: %s", prevOut.RSSXML)
 	}
 }
+
+func TestTranslationEngineAPIBilingualAndTranslatedOnlyFeeds(t *testing.T) {
+	tmpDir := t.TempDir()
+	llmCalls := 0
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls++
+		if r.Header.Get("Authorization") != "Bearer sk-ultra-secret-translate-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var inputs []string
+		_ = json.Unmarshal([]byte(req.Messages[1].Content), &inputs)
+		outs := make([]string, len(inputs))
+		for i, s := range inputs {
+			outs[i] = "中文译文：" + s
+		}
+		arrBytes, _ := json.Marshal(outs)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{"content": string(arrBytes)}},
+			},
+		})
+	}))
+	defer mockLLM.Close()
+
+	cfg := config.Load()
+	cfg.PublicURL = "https://rss.tr-test.org"
+	cfg.PanelHTTPSOnly = false
+	cfg.AdminToken = "tr-admin-tok"
+	cfg.SecretKey = "tr-vault-secret"
+	cfg.MediaCacheDir = tmpDir
+	cfg.SchedulerEnabled = false
+
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	vault := crypto.NewVault(cfg.SecretKey)
+	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
+	l0 := ingest.NewL0Fetcher()
+	smtpSrv := ingest.NewNewsletterServer(store, ":0", "in.tr-test.org")
+	sched := scheduler.New(cfg, store, vault, l0, nil)
+	pm := plugin.NewManager(tmpDir)
+
+	srv := NewServer(cfg, store, vault, mp, l0, smtpSrv, nil, sched, pm, nil)
+	handler := srv.Handler()
+
+	doAuth := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. Import encrypted LLM translator & verify key is NEVER leaked back
+	createTr := doAuth("POST", "/api/v1/translators", map[string]any{
+		"name":                "DeepSeek Primary",
+		"provider":            "llm",
+		"base_url":            mockLLM.URL + "/v1",
+		"model":               "deepseek-chat",
+		"api_key":             "sk-ultra-secret-translate-key",
+		"default_target_lang": "zh-CN",
+		"is_default":          true,
+	})
+	if createTr.Code != http.StatusOK {
+		t.Fatalf("create translator failed: %d %s", createTr.Code, createTr.Body.String())
+	}
+	var trResp struct {
+		Translator db.Translator `json:"translator"`
+	}
+	_ = json.Unmarshal(createTr.Body.Bytes(), &trResp)
+	if trResp.Translator.ID == "" || !trResp.Translator.HasAPIKey {
+		t.Fatalf("unexpected translator response: %s", createTr.Body.String())
+	}
+
+	listTr := doAuth("GET", "/api/v1/translators", nil)
+	if strings.Contains(listTr.Body.String(), "sk-ultra-secret-translate-key") {
+		t.Fatalf("plaintext translator API key leaked in GET /api/v1/translators!")
+	}
+
+	// 2. Test live connectivity by saved translator_id
+	testTr := doAuth("POST", "/api/v1/translators/test", map[string]any{
+		"translator_id": trResp.Translator.ID,
+		"sample_text":   "Hello world",
+	})
+	if testTr.Code != http.StatusOK || !strings.Contains(testTr.Body.String(), "中文译文：Hello world") {
+		t.Fatalf("translator connectivity test failed: %d %s", testTr.Code, testTr.Body.String())
+	}
+
+	// 3. Create 2 RSS sources: enable translation ONLY on Source A, leave Source B untouched
+	srcA := &db.Source{Name: "Feed Alpha", Slug: "feed-alpha", URL: "https://alpha.example/rss", Enabled: true}
+	srcB := &db.Source{Name: "Feed Beta", Slug: "feed-beta", URL: "https://beta.example/rss", Enabled: true}
+	_ = store.CreateSource(context.Background(), srcA, "initial")
+	_ = store.CreateSource(context.Background(), srcB, "initial")
+	_, _ = store.UpsertItems(context.Background(), srcA.ID, []db.Item{{
+		GUID: "a1", CanonicalURL: "https://alpha.example/1",
+		Title: "AI Systems Architecture", Summary: "Deep systems design notes.",
+		ContentHTML: "<p>Deep systems design notes.</p>", ContentText: "Deep systems design notes.",
+		PublishedAt: time.Now().UTC(),
+	}})
+	_, _ = store.UpsertItems(context.Background(), srcB.ID, []db.Item{{
+		GUID: "b1", CanonicalURL: "https://beta.example/1",
+		Title: "Untranslated English Post", Summary: "Should stay original.",
+		ContentHTML: "<p>Should stay original.</p>", ContentText: "Should stay original.",
+		PublishedAt: time.Now().UTC(),
+	}})
+
+	// Enable bilingual mode on Source A
+	enRes := doAuth("PUT", "/api/v1/sources/"+srcA.ID+"/translation", map[string]any{
+		"enabled":        true,
+		"translator_id":  trResp.Translator.ID,
+		"target_lang":    "zh-CN",
+		"mode":           "bilingual",
+		"translate_body": true,
+	})
+	if enRes.Code != http.StatusOK {
+		t.Fatalf("enable source translation failed: %d %s", enRes.Code, enRes.Body.String())
+	}
+
+	// Trigger immediate translation on Source A
+	callsBefore := llmCalls
+	runRes := doAuth("POST", "/api/v1/sources/"+srcA.ID+"/translate", map[string]any{"limit": 10})
+	if runRes.Code != http.StatusOK || !strings.Contains(runRes.Body.String(), `"translated":1`) {
+		t.Fatalf("trigger source translate failed: %d %s", runRes.Code, runRes.Body.String())
+	}
+	if llmCalls-callsBefore != 1 {
+		t.Fatalf("expected 1 LLM call for Source A, got %d", llmCalls-callsBefore)
+	}
+
+	// 4. Verify Source A RSS 2.0 XML renders BILINGUAL, while Source B remains 100% original!
+	feedAReq := httptest.NewRequest("GET", "/feeds/feed-alpha.xml", nil)
+	feedARR := httptest.NewRecorder()
+	handler.ServeHTTP(feedARR, feedAReq)
+	if feedARR.Code != http.StatusOK {
+		t.Fatalf("GET /feeds/feed-alpha.xml failed: %d", feedARR.Code)
+	}
+	etagBi := feedARR.Header().Get("ETag")
+	xmlBi := feedARR.Body.String()
+	if !strings.Contains(xmlBi, "中文译文：AI Systems Architecture | AI Systems Architecture") {
+		t.Fatalf("expected bilingual RSS title, got:\n%s", xmlBi)
+	}
+	if !strings.Contains(xmlBi, "Deep systems design notes.") || !strings.Contains(xmlBi, "中文译文：Deep systems design notes.") {
+		t.Fatalf("expected bilingual RSS body, got:\n%s", xmlBi)
+	}
+
+	feedBReq := httptest.NewRequest("GET", "/feeds/feed-beta.xml", nil)
+	feedBRR := httptest.NewRecorder()
+	handler.ServeHTTP(feedBRR, feedBReq)
+	if strings.Contains(feedBRR.Body.String(), "中文译文") || !strings.Contains(feedBRR.Body.String(), "Untranslated English Post") {
+		t.Fatalf("Source B should NOT be translated, got:\n%s", feedBRR.Body.String())
+	}
+
+	// 5. Switch Source A to translated_only -> instant 0-LLM-call mode switch & fresh ETag!
+	_ = doAuth("PUT", "/api/v1/sources/"+srcA.ID+"/translation", map[string]any{
+		"enabled":        true,
+		"translator_id":  trResp.Translator.ID,
+		"target_lang":    "zh-CN",
+		"mode":           "translated_only",
+		"translate_body": true,
+	})
+	feedAOnlyRR := httptest.NewRecorder()
+	handler.ServeHTTP(feedAOnlyRR, httptest.NewRequest("GET", "/feeds/feed-alpha.xml", nil))
+	if feedAOnlyRR.Header().Get("ETag") == etagBi {
+		t.Fatalf("expected ETag to update after switching bilingual -> translated_only")
+	}
+	xmlOnly := feedAOnlyRR.Body.String()
+	if !strings.Contains(xmlOnly, "<title>中文译文：AI Systems Architecture</title>") {
+		t.Fatalf("expected translated-only RSS title, got:\n%s", xmlOnly)
+	}
+	if strings.Contains(xmlOnly, "rssbar-tr-bi") {
+		t.Fatalf("translated-only RSS must not render bilingual blocks:\n%s", xmlOnly)
+	}
+	if llmCalls-callsBefore != 1 {
+		t.Fatalf("switching bilingual <-> translated_only must make 0 extra LLM calls, got %d", llmCalls-callsBefore)
+	}
+}

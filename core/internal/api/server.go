@@ -27,6 +27,7 @@ import (
 	"github.com/forbluehourlight/RSSBar/core/internal/plugin"
 	"github.com/forbluehourlight/RSSBar/core/internal/recipe"
 	"github.com/forbluehourlight/RSSBar/core/internal/scheduler"
+	"github.com/forbluehourlight/RSSBar/core/internal/translate"
 	"github.com/forbluehourlight/RSSBar/core/internal/workerclient"
 )
 
@@ -43,6 +44,7 @@ type Server struct {
 	plugins    *plugin.Manager
 	uiFS       fs.FS
 	visuals    *visualCache
+	translator *translate.Service
 	startedAt  time.Time
 }
 
@@ -70,6 +72,7 @@ func NewServer(
 		plugins:    plugins,
 		uiFS:       uiFS,
 		visuals:    newVisualCache(),
+		translator: translate.New(store, vault),
 		startedAt:  time.Now().UTC(),
 	}
 }
@@ -131,6 +134,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/visual/snapshot", s.panelHTTPSFunc(s.requireAdmin(s.handleVisualSnapshot)))
 	mux.HandleFunc("GET /api/v1/visual/frame/{id}", s.panelHTTPSFunc(s.handleVisualFrame))
 	mux.HandleFunc("POST /api/v1/visual/preview", s.panelHTTPSFunc(s.requireAdmin(s.handleVisualPreview)))
+
+	// RSS Translation Engine (LLM / DeepL / Google / Azure Providers + Per-Source Bilingual / Translated-Only Control)
+	mux.HandleFunc("GET /api/v1/translators", s.panelHTTPSFunc(s.requireAdmin(s.handleListTranslators)))
+	mux.HandleFunc("POST /api/v1/translators", s.panelHTTPSFunc(s.requireAdmin(s.handleUpsertTranslator)))
+	mux.HandleFunc("POST /api/v1/translators/test", s.panelHTTPSFunc(s.requireAdmin(s.handleTestTranslator)))
+	mux.HandleFunc("POST /api/v1/translators/{id}/default", s.panelHTTPSFunc(s.requireAdmin(s.handleSetDefaultTranslator)))
+	mux.HandleFunc("DELETE /api/v1/translators/{id}", s.panelHTTPSFunc(s.requireAdmin(s.handleDeleteTranslator)))
+	mux.HandleFunc("PUT /api/v1/sources/{id}/translation", s.panelHTTPSFunc(s.requireAdmin(s.handleUpdateSourceTranslation)))
+	mux.HandleFunc("POST /api/v1/sources/{id}/translate", s.panelHTTPSFunc(s.requireAdmin(s.handleTriggerSourceTranslate)))
 
 	// Embedded Web Dashboard UI (HTTPS-only + strict CSP + automatic SHA-256 cache busting)
 	if s.uiFS != nil {
@@ -422,6 +434,10 @@ func (s *Server) handleFeedDelivery(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load feed items", http.StatusInternalServerError)
 		return
 	}
+	trSig := ""
+	if src.Translation != nil && src.Translation.Enabled {
+		items, trSig = s.store.ApplyTranslations(r.Context(), items, map[string]*db.SourceTranslation{src.ID: src.Translation})
+	}
 
 	meta := feed.Meta{
 		Title:       src.Name,
@@ -431,7 +447,7 @@ func (s *Server) handleFeedDelivery(w http.ResponseWriter, r *http.Request) {
 		IconURL:     src.IconURL,
 		ProxyMedia:  src.ProxyMedia,
 	}
-	s.writeFormattedFeed(w, r, meta, items, format)
+	s.writeFormattedFeed(w, r, meta, items, format, trSig)
 }
 
 func (s *Server) handleVirtualFeedDelivery(w http.ResponseWriter, r *http.Request) {
@@ -452,6 +468,10 @@ func (s *Server) handleVirtualFeedDelivery(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "failed to query virtual feed", http.StatusInternalServerError)
 		return
 	}
+	trSig := ""
+	if trMap, trErr := s.store.ListSourceTranslationsMap(r.Context()); trErr == nil && len(trMap) > 0 {
+		items, trSig = s.store.ApplyTranslations(r.Context(), items, trMap)
+	}
 
 	meta := feed.Meta{
 		Title:       vf.Name,
@@ -460,10 +480,10 @@ func (s *Server) handleVirtualFeedDelivery(w http.ResponseWriter, r *http.Reques
 		FeedURL:     fmt.Sprintf("%s/vfeeds/%s.%s", s.cfg.PublicURL, vf.Slug, format),
 		ProxyMedia:  true,
 	}
-	s.writeFormattedFeed(w, r, meta, items, format)
+	s.writeFormattedFeed(w, r, meta, items, format, trSig)
 }
 
-func (s *Server) writeFormattedFeed(w http.ResponseWriter, r *http.Request, meta feed.Meta, items []db.Item, format string) {
+func (s *Server) writeFormattedFeed(w http.ResponseWriter, r *http.Request, meta feed.Meta, items []db.Item, format, extraETagSig string) {
 	var out []byte
 	var contentType string
 	var err error
@@ -482,9 +502,9 @@ func (s *Server) writeFormattedFeed(w http.ResponseWriter, r *http.Request, meta
 		http.Error(w, "render feed error", http.StatusInternalServerError)
 		return
 	}
-	// Compute stable ETag from item hashes + title so readers save bandwidth via 304 Not Modified.
+	// Compute stable ETag from item hashes + title + translation state so readers save bandwidth via 304 Not Modified.
 	h := sha256.New()
-	h.Write([]byte(meta.Title + "|" + format))
+	h.Write([]byte(meta.Title + "|" + format + "|" + extraETagSig))
 	for _, it := range items {
 		h.Write([]byte("|" + it.GUID + ":" + it.ContentHash))
 	}
@@ -963,6 +983,9 @@ func (s *Server) handlePushIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.RecordFetchResult(r.Context(), src.ID, "PUSH", "ok", "", "", "", len(dbItems), inserted, 0, src.PollIntervalSec, time.Now().UTC().Add(24*time.Hour))
+	if inserted > 0 && s.translator != nil && src.Translation != nil && src.Translation.Enabled {
+		go s.translator.TranslateNewItemsForSource(context.Background(), src.ID, min(inserted, 10))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":         "ok",
 		"items_received": len(dbItems),
@@ -1003,6 +1026,9 @@ func (s *Server) handleTestNewsletterEmail(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if s.translator != nil && src.Translation != nil && src.Translation.Enabled {
+		go s.translator.TranslateNewItemsForSource(context.Background(), src.ID, 5)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "item": item})
 }
@@ -1106,7 +1132,10 @@ func (s *Server) handleSourceItems(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	if r.URL.Query().Get("raw") != "1" && src.Translation != nil && src.Translation.Enabled {
+		items, _ = s.store.ApplyTranslations(r.Context(), items, map[string]*db.SourceTranslation{src.ID: src.Translation})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "translation": src.Translation})
 }
 
 func (s *Server) handleTriggerFetch(w http.ResponseWriter, r *http.Request) {
