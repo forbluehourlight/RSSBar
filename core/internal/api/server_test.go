@@ -310,7 +310,9 @@ func TestPanelHTTPSOnlyAndProxySecretEnforcement(t *testing.T) {
 	sched := scheduler.New(cfg, store, vault, l0, nil)
 	pm := plugin.NewManager(tmpDir)
 	mockUI := fstest.MapFS{
-		"index.html": {Data: []byte("<!doctype html><html><body>RSSBar Panel</body></html>")},
+		"index.html": {Data: []byte(`<!doctype html><html><head><link rel="stylesheet" href="/style.css" /></head><body>RSSBar Panel<script src="/app.js"></script></body></html>`)},
+		"style.css":  {Data: []byte(`body{color:#000}`)},
+		"app.js":     {Data: []byte(`console.log("ok");`)},
 	}
 
 	srv := NewServer(cfg, store, vault, mp, l0, smtpSrv, nil, sched, pm, mockUI)
@@ -378,6 +380,33 @@ func TestPanelHTTPSOnlyAndProxySecretEnforcement(t *testing.T) {
 	}
 	if rr.Header().Get("X-Frame-Options") != "DENY" {
 		t.Fatalf("expected X-Frame-Options: DENY, got %q", rr.Header().Get("X-Frame-Options"))
+	}
+	if !strings.Contains(rr.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("expected no-store Cache-Control on index.html to prevent stale asset mismatch, got %q", rr.Header().Get("Cache-Control"))
+	}
+	if !strings.Contains(rr.Body.String(), `/style.css?v=`) || !strings.Contains(rr.Body.String(), `/app.js?v=`) {
+		t.Fatalf("expected SHA-256 versioned asset URLs in index.html, got %s", rr.Body.String())
+	}
+
+	// Verify bare /style.css uses no-cache + ETag while versioned /style.css?v=<hash> uses immutable caching.
+	reqCSS := httptest.NewRequest("GET", "http://rss.secure-example.org/style.css", nil)
+	reqCSS.Host = "rss.secure-example.org"
+	reqCSS.Header.Set("X-Forwarded-Proto", "https")
+	reqCSS.Header.Set("X-RSSBar-Proxy-Secret", cfg.ProxySecret)
+	rrCSS := httptest.NewRecorder()
+	handler.ServeHTTP(rrCSS, reqCSS)
+	if rrCSS.Code != http.StatusOK || !strings.Contains(rrCSS.Header().Get("Cache-Control"), "no-cache") || rrCSS.Header().Get("ETag") == "" {
+		t.Fatalf("expected 200 + no-cache + ETag on bare /style.css, got code=%d cc=%q etag=%q", rrCSS.Code, rrCSS.Header().Get("Cache-Control"), rrCSS.Header().Get("ETag"))
+	}
+	ver := strings.Trim(rrCSS.Header().Get("ETag"), `"`)
+	reqCSSVer := httptest.NewRequest("GET", "http://rss.secure-example.org/style.css?v="+ver, nil)
+	reqCSSVer.Host = "rss.secure-example.org"
+	reqCSSVer.Header.Set("X-Forwarded-Proto", "https")
+	reqCSSVer.Header.Set("X-RSSBar-Proxy-Secret", cfg.ProxySecret)
+	rrCSSVer := httptest.NewRecorder()
+	handler.ServeHTTP(rrCSSVer, reqCSSVer)
+	if rrCSSVer.Code != http.StatusOK || !strings.Contains(rrCSSVer.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected immutable Cache-Control on versioned /style.css?v=%s, got %q", ver, rrCSSVer.Header().Get("Cache-Control"))
 	}
 
 	// 6. Direct TLS (r.TLS != nil) with valid domain + Admin API + strict CORS check

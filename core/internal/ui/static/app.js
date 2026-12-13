@@ -226,7 +226,13 @@
   // Navigation Dock & Modal
   // ============================================================================
   function switchTab(tabName) {
-    document.querySelectorAll(".dock-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    document.querySelectorAll(".dock-tab").forEach((b) => {
+      const active = b.dataset.tab === tabName;
+      b.classList.toggle("active", active);
+      if (active && typeof b.scrollIntoView === "function") {
+        b.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      }
+    });
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tabName));
     if (tabName === "social") loadSocialStatus();
     if (tabName === "sources") loadSources();

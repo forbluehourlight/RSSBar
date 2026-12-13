@@ -125,10 +125,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/social/status", s.panelHTTPSFunc(s.requireAdmin(s.handleSocialStatus)))
 	mux.HandleFunc("POST /api/v1/social/wechat/search", s.panelHTTPSFunc(s.requireAdmin(s.handleWeChatSearch)))
 
-	// Embedded Web Dashboard UI (HTTPS-only + strict CSP when PanelHTTPSOnly is enabled)
+	// Embedded Web Dashboard UI (HTTPS-only + strict CSP + automatic SHA-256 cache busting)
 	if s.uiFS != nil {
-		fileServer := http.FileServer(http.FS(s.uiFS))
-		mux.Handle("/", s.requirePanelHTTPS(withPanelCSP(fileServer)))
+		mux.Handle("/", s.requirePanelHTTPS(withPanelCSP(s.uiHandler())))
 	}
 
 	return s.withSecurityAndCORS(mux)
@@ -208,6 +207,77 @@ func (s *Server) requirePanelHTTPS(next http.Handler) http.Handler {
 func (s *Server) panelHTTPSFunc(next http.HandlerFunc) http.HandlerFunc {
 	h := s.requirePanelHTTPS(next)
 	return h.ServeHTTP
+}
+
+func (s *Server) uiHandler() http.Handler {
+	fileServer := http.FileServer(http.FS(s.uiFS))
+
+	readAsset := func(name string) ([]byte, string) {
+		b, err := fs.ReadFile(s.uiFS, name)
+		if err != nil {
+			return nil, ""
+		}
+		sum := sha256.Sum256(b)
+		return b, hex.EncodeToString(sum[:5])
+	}
+
+	cssBytes, cssVer := readAsset("style.css")
+	jsBytes, jsVer := readAsset("app.js")
+	rawIndex, _ := fs.ReadFile(s.uiFS, "index.html")
+	var stampedIndex []byte
+	if len(rawIndex) > 0 {
+		htmlStr := string(rawIndex)
+		if cssVer != "" {
+			htmlStr = strings.ReplaceAll(htmlStr, `href="/style.css"`, `href="/style.css?v=`+cssVer+`"`)
+		}
+		if jsVer != "" {
+			htmlStr = strings.ReplaceAll(htmlStr, `src="/app.js"`, `src="/app.js?v=`+jsVer+`"`)
+		}
+		stampedIndex = []byte(htmlStr)
+	}
+
+	serveVersioned := func(w http.ResponseWriter, r *http.Request, body []byte, ver, contentType string) {
+		etag := `"` + ver + `"`
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("ETag", etag)
+		if r.URL.Query().Get("v") == ver {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+		}
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/", "/index.html":
+			if len(stampedIndex) > 0 {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+				w.Header().Set("Pragma", "no-cache")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(stampedIndex)
+				return
+			}
+		case "/style.css":
+			if len(cssBytes) > 0 {
+				serveVersioned(w, r, cssBytes, cssVer, "text/css; charset=utf-8")
+				return
+			}
+		case "/app.js":
+			if len(jsBytes) > 0 {
+				serveVersioned(w, r, jsBytes, jsVer, "application/javascript; charset=utf-8")
+				return
+			}
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		fileServer.ServeHTTP(w, r)
+	})
 }
 
 func withPanelCSP(next http.Handler) http.Handler {
