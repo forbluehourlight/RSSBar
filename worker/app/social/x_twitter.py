@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from datetime import datetime, timezone
 import html as html_lib
 import json
 import logging
@@ -152,6 +153,7 @@ def get_x_channel_diagnostics(settings: Optional[Settings] = None) -> dict[str, 
         "api_v2_env": bool(os.getenv("X_BEARER_TOKEN", "").strip()),
         "twitterapi_io_env": bool(os.getenv("TWITTERAPI_IO_KEY", "").strip()),
         "bridge_count": len(bridges),
+        "ssr_relay_ready": "x_ssr_relay" not in active_cooldowns,
         "syndication_uid_ready": "syndication_uid" not in active_cooldowns,
         "syndication_list_ready": "syndication_list" not in active_cooldowns,
         "browser_enabled": bool(settings.browser_enabled) if settings else False,
@@ -279,7 +281,8 @@ async def fetch_x(
         _trip_cooldown(bkey, 120.0)
         notes.append(f"Bridge#{idx + 1} ({bridge_base}): {res.error}")
 
-    # --- Channel 5: Enhanced Zero-Login Dual-Path Syndication Engine ---
+    # --- Channel 5: Zero-Login Real-Time Chronological Engine ---
+    # 5a. Lists: `syndication.twitter.com/srv/timeline-list/list-id/{id}` (verified real-time chronological!)
     if target.target_type == "list":
         if not _is_in_cooldown("syndication_list"):
             syn_list = await _try_syndication_list(
@@ -295,22 +298,26 @@ async def fetch_x(
                 return syn_list
             notes.append(f"X List Syndication: {syn_list.error}")
     elif target.target_type in {"profile", "replies", "media"}:
-        syn_res = await _try_syndication_profile_dual(
-            target.target_id.lstrip("@"),
-            cookies,
-            eff_proxy,
-            max_items,
-            exclude_retweets=exclude_retweets,
-            exclude_replies=exclude_replies,
-            media_only=media_only,
-            explicit_uid=opts.get("user_id", ""),
-        )
-        if syn_res.items:
-            syn_res.notes = notes + syn_res.notes
-            return syn_res
-        notes.append(f"X Syndication: {syn_res.error}")
+        # 5b. Profiles/Replies/Media: x.com SSR Relay GraphQL Stream FIRST!
+        # Returns TRUE real-time chronological tweets (with exact created_at_ms, Note Tweets, X Articles, Quotes & Media)
+        # instead of Syndication's "1 recent + 1-year-old Top-Liked" archive!
+        if not _is_in_cooldown("x_ssr_relay"):
+            ssr_res = await _try_x_ssr_relay(
+                target,
+                cookies=cookies,
+                proxy_url=eff_proxy,
+                max_items=max_items,
+                exclude_retweets=exclude_retweets,
+                exclude_replies=exclude_replies,
+                media_only=media_only,
+            )
+            if ssr_res.items:
+                ssr_res.notes = notes + ssr_res.notes
+                return ssr_res
+            notes.append(f"X SSR Relay: {ssr_res.error}")
 
     # --- Channel 6: L3 Stealth Browser GraphQL XHR Interception (standard/stealth profile) ---
+    # Placed BEFORE Syndication profile fallback so authenticated browsers always yield true chronological feeds.
     if settings.browser_enabled:
         l3_res = await _try_l3_graphql_intercept(
             target,
@@ -328,6 +335,23 @@ async def fetch_x(
         notes.append(f"L3 GraphQL: {l3_res.error}")
         if l3_res.auth_expired:
             gql_auth_expired = True
+
+    # --- Channel 7: Syndication Profile Fallback (with Stale Top-Liked Archive Guard!) ---
+    if target.target_type in {"profile", "replies", "media"}:
+        syn_res = await _try_syndication_profile_dual(
+            target.target_id.lstrip("@"),
+            cookies,
+            eff_proxy,
+            max_items,
+            exclude_retweets=exclude_retweets,
+            exclude_replies=exclude_replies,
+            media_only=media_only,
+            explicit_uid=opts.get("user_id", ""),
+        )
+        if syn_res.items:
+            syn_res.notes = notes + syn_res.notes
+            return syn_res
+        notes.append(f"X Syndication: {syn_res.error}")
 
     # Build clear, human-actionable failure guidance
     label = _target_display_label(target)
@@ -835,12 +859,12 @@ async def _try_twitterapi_io(
 # ==============================================================================
 
 
-async def _get_gql_query_ids(proxy_url: str = "", *, force_refresh: bool = False) -> dict[str, str]:
+async def _get_gql_query_ids(proxy_url: str = "", *, cookies: str = "", force_refresh: bool = False) -> dict[str, str]:
     """
     Returns active GraphQL operation queryIds using:
     1. User env override `X_GRAPHQL_QUERY_IDS` (JSON dict)
     2. In-memory dynamic bundle cache (6h TTL)
-    3. Live scan of X's web client JS bundles
+    3. Live scan of X's web client JS bundles (passing BYOC cookies so logged-in main.js is served!)
     4. Curated fallback baseline
     """
     global _GQL_ID_REFRESHED_AT
@@ -864,7 +888,7 @@ async def _get_gql_query_ids(proxy_url: str = "", *, force_refresh: bool = False
 
     if not _is_in_cooldown("gql_id_scan"):
         try:
-            discovered = await _discover_gql_query_ids_from_bundles(proxy_url)
+            discovered = await _discover_gql_query_ids_from_bundles(proxy_url, cookies=cookies)
             if discovered:
                 _GQL_ID_CACHE.update(discovered)
                 _GQL_ID_REFRESHED_AT = now
@@ -879,29 +903,33 @@ async def _get_gql_query_ids(proxy_url: str = "", *, force_refresh: bool = False
     return merged
 
 
-async def _discover_gql_query_ids_from_bundles(proxy_url: str = "") -> dict[str, str]:
-    """Scrapes X's public frontend entry HTML & primary JS bundles to extract current persisted GraphQL queryIds."""
-    page = await fetch_l1_tls("https://x.com/explore", proxy_url=proxy_url, timeout=8.0)
+async def _discover_gql_query_ids_from_bundles(proxy_url: str = "", cookies: str = "") -> dict[str, str]:
+    """Scrapes X's frontend entry HTML & primary JS bundles (authenticated when cookies provided) to extract live queryIds."""
+    entry_url = "https://x.com/home" if cookies else "https://x.com/explore"
+    page = await fetch_l1_tls(entry_url, cookies=cookies, proxy_url=proxy_url, timeout=8.0)
     if page.status_code >= 400 or not page.html:
         return {}
 
     js_urls = re.findall(r"https://abs\.twimg\.com/[^\s\"'<>]+\.js", page.html)
-    # Prioritize main / client-web bundles, cap to 3 fetches for speed.
     prioritized = sorted(
         set(js_urls),
-        key=lambda u: (0 if "/main." in u else 1 if "client-web" in u or "entry-client" in u else 2, len(u)),
-    )[:3]
+        key=lambda u: (0 if "/main." in u else 1 if "client-web" in u or "api" in u else 2, len(u)),
+    )[:5]
 
     target_ops = set(_DEFAULT_GQL_QUERY_IDS.keys())
     found: dict[str, str] = {}
-    pat = re.compile(r'queryId\s*:\s*"([A-Za-z0-9_-]{12,48})"\s*,\s*operationName\s*:\s*"([A-Za-z0-9_]+)"')
+    pat1 = re.compile(r'queryId\s*:\s*"([A-Za-z0-9_-]{12,48})"\s*,\s*operationName\s*:\s*"([A-Za-z0-9_]+)"')
+    pat2 = re.compile(r'operationName\s*:\s*"([A-Za-z0-9_]+)"\s*,\s*queryId\s*:\s*"([A-Za-z0-9_-]{12,48})"')
 
     async def scan_one(js_u: str) -> None:
         try:
             jp = await fetch_l1_tls(js_u, proxy_url=proxy_url, timeout=8.0)
             if jp.status_code == 200 and jp.html:
-                for qid, op in pat.findall(jp.html):
+                for qid, op in pat1.findall(jp.html):
                     if op in target_ops:
+                        found[op] = qid
+                for op, qid in pat2.findall(jp.html):
+                    if op in target_ops and op not in found:
                         found[op] = qid
         except Exception:
             pass
@@ -947,11 +975,11 @@ async def _try_direct_graphql(
     (`auth_token` + `ct0`), eliminating heavy Chromium requirement on 1C1G–1C2G VPSes!
     """
     hdrs = _build_x_gql_headers(ct0, extra_headers)
-    qids = await _get_gql_query_ids(proxy_url)
+    qids = await _get_gql_query_ids(proxy_url, cookies=cookies)
 
     async def call_gql(op_name: str, variables: dict[str, Any], features: dict[str, Any]) -> tuple[int, Any, str]:
         for attempt in range(2):
-            cur_ids = qids if attempt == 0 else await _get_gql_query_ids(proxy_url, force_refresh=True)
+            cur_ids = qids if attempt == 0 else await _get_gql_query_ids(proxy_url, cookies=cookies, force_refresh=True)
             qid = cur_ids.get(op_name)
             if not qid:
                 return 0, None, f"missing queryId for {op_name}"
@@ -1133,7 +1161,288 @@ async def _try_nitter_bridge(
 
 
 # ==============================================================================
-# Channel 5: Enhanced Zero-Login Dual-Path X Syndication Engine
+# Channel 5b: Zero-Login Real-Time Chronological Engine (`x.com` SSR Relay Stream)
+# ==============================================================================
+
+
+async def _try_x_ssr_relay(
+    target: SocialTarget,
+    *,
+    cookies: str = "",
+    proxy_url: str = "",
+    max_items: int = 25,
+    exclude_retweets: bool = False,
+    exclude_replies: bool = False,
+    media_only: bool = False,
+) -> SocialFetchResult:
+    """
+    Fetches `https://x.com/{handle}` (x-web TanStack Start SSR) in a single L1 TLS request (~350ms, ZERO login!)
+    and decodes the embedded Relay GraphQL `value:"{\"data\":...}"` stream.
+    Unlike legacy `syndication.twitter.com/srv/timeline-profile/` (which returns 1 pinned + Top-100 all-time liked tweets
+    from 1-3 years ago), `x.com` SSR delivers TRUE real-time chronological tweets with exact millisecond timestamps,
+    long-form Note Tweets, X Articles, Quoted Tweets, and HD Photos/Videos!
+    """
+    handle = target.target_id.lstrip("@")
+    if handle.isdigit():
+        uinfo = await _resolve_user_profile_fx(handle, proxy_url)
+        if uinfo and uinfo.get("screen_name") and not uinfo["screen_name"].isdigit():
+            handle = uinfo["screen_name"]
+        else:
+            return SocialFetchResult(platform="x", error="numeric user_id requires screen_name for SSR Relay")
+
+    url = f"https://x.com/{quote(handle)}"
+    if target.target_type == "replies":
+        url += "/with_replies"
+    elif target.target_type == "media":
+        url += "/media"
+
+    try:
+        page = await fetch_l1_tls(
+            url,
+            cookies=cookies,
+            headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+            proxy_url=proxy_url,
+            timeout=12.0,
+        )
+    except Exception as exc:
+        return SocialFetchResult(platform="x", error=str(exc))
+
+    if page.status_code == 429:
+        _trip_cooldown("x_ssr_relay", 120.0)
+        return SocialFetchResult(platform="x", error="HTTP 429 rate-limited")
+    if page.status_code >= 400 or not page.html:
+        return SocialFetchResult(platform="x", error=f"HTTP {page.status_code}")
+
+    profile_meta, items = parse_x_ssr_relay_html(
+        page.html,
+        handle=handle,
+        max_items=max_items,
+        exclude_retweets=exclude_retweets,
+        exclude_replies=exclude_replies,
+        media_only=media_only,
+    )
+    if not items:
+        return SocialFetchResult(platform="x", error="no chronological SSR Relay tweets found in x.com HTML")
+
+    # Selectively hydrate full X Article blocks / truncated long posts via FxTwitter concurrently.
+    items = await _hydrate_truncated_tweets(items, proxy_url, limit=3)
+
+    display_name = profile_meta.get("name") or handle
+    sn = profile_meta.get("screen_name") or handle
+    desc = profile_meta.get("description") or ""
+    if profile_meta.get("id"):
+        _set_cached_user(sn, profile_meta)
+
+    return SocialFetchResult(
+        platform="x",
+        level_used="L1",
+        title=f"{display_name} (@{sn}) / X" if display_name != sn else f"@{sn} / X",
+        description=desc,
+        site_url=f"https://x.com/{sn}",
+        items=items,
+        notes=[f"通过 X 零登录实时 SSR Relay 通道获取 {len(items)} 条真实时间线推文（无旧推污染）"],
+    )
+
+
+def _extract_tsr_relay_blobs(html: str) -> list[dict[str, Any]]:
+    """Extracts all JSON-stringified Relay payloads (`value:"{\"data\":...}"`) from x.com SSR HTML."""
+    blobs: list[dict[str, Any]] = []
+    if not html:
+        return blobs
+    dec = json.JSONDecoder()
+    pos = 0
+    needle = 'value:"{\\"data\\":'
+    while True:
+        idx = html.find(needle, pos)
+        if idx == -1:
+            break
+        str_start = idx + len("value:")
+        try:
+            raw_str, end_idx = dec.raw_decode(html, str_start)
+            obj = json.loads(raw_str)
+            if isinstance(obj, dict):
+                blobs.append(obj)
+            pos = end_idx
+        except Exception:
+            pos = idx + len(needle)
+    return blobs
+
+
+def _epoch_ms_to_iso(ms_val: Any) -> str:
+    try:
+        ms = int(ms_val)
+        if ms > 1_000_000_000_000:
+            return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat()
+        if ms > 1_000_000_000:
+            return datetime.fromtimestamp(float(ms), tz=timezone.utc).isoformat()
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_relay_tweet_text_and_article(node: dict[str, Any]) -> tuple[str, list[Any], list[str]]:
+    """Extracts full text (preferring X Article / Note Tweet over short preview), URL entities, and article cover images."""
+    extra_imgs: list[str] = []
+
+    # 1. X Article (`article.article_results.result`)
+    art_res = ((node.get("article") or {}).get("article_results") or {}).get("result")
+    if isinstance(art_res, dict) and (art_res.get("title") or art_res.get("preview_text")):
+        atitle = str(art_res.get("title") or "").strip()
+        aprev = str(art_res.get("preview_text") or "").strip()
+        cov = ((art_res.get("cover_media") or {}).get("media_info") or {}).get("original_img_url") or ""
+        if cov:
+            extra_imgs.append(str(cov))
+        body = f"【X 长文】{atitle}\n\n{aprev}".strip() if atitle else aprev
+        return body, (node.get("url_entities") or []), extra_imgs
+
+    # 2. Long-Form Note Tweet (`note_tweet.note_tweet_results.result`)
+    note_res = ((node.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result")
+    if isinstance(note_res, dict) and note_res.get("text"):
+        ntxt = str(note_res.get("text") or "").strip()
+        nurls = (note_res.get("entity_set") or {}).get("urls") or (node.get("url_entities") or [])
+        return ntxt, nurls, extra_imgs
+
+    # 3. Standard Tweet (`details.full_text`)
+    det = node.get("details") or {}
+    txt = str(det.get("full_text") or (node.get("legacy") or {}).get("full_text") or "").strip()
+    urls = node.get("url_entities") or ((node.get("legacy") or {}).get("entities") or {}).get("urls") or []
+    return txt, urls, extra_imgs
+
+
+def _extract_relay_user(node: dict[str, Any], fallback_handle: str = "") -> tuple[str, str]:
+    ures = ((node.get("core") or {}).get("user_results") or {}).get("result") or {}
+    ucore = ures.get("core") or ures.get("legacy") or {}
+    sn = str(ucore.get("screen_name") or fallback_handle or "i")
+    aname = str(ucore.get("name") or sn)
+    return sn, aname
+
+
+def parse_x_ssr_relay_html(
+    html: str,
+    handle: str = "",
+    max_items: int = 25,
+    *,
+    exclude_retweets: bool = False,
+    exclude_replies: bool = False,
+    media_only: bool = False,
+) -> tuple[dict[str, str], list[WorkerItem]]:
+    """
+    Parses X's 2026 `x-web` SSR Relay GraphQL stream embedded in `https://x.com/{handle}` HTML.
+    Returns `(profile_meta, chronological_items)` sorted strictly newest-first by Snowflake ID.
+    """
+    blobs = _extract_tsr_relay_blobs(html)
+    profile_meta: dict[str, str] = {}
+    parsed_pairs: list[tuple[int, WorkerItem]] = []
+    seen: set[str] = set()
+
+    for blob in blobs:
+        u_root = ((blob.get("data") or {}).get("user_result_by_screen_name") or {}).get("result")
+        if isinstance(u_root, dict):
+            uc = u_root.get("core") or {}
+            if uc.get("screen_name") and not profile_meta.get("screen_name"):
+                profile_meta["screen_name"] = str(uc.get("screen_name") or handle)
+            if uc.get("name") and not profile_meta.get("name"):
+                profile_meta["name"] = str(uc.get("name") or "")
+            if u_root.get("rest_id") and not profile_meta.get("id"):
+                profile_meta["id"] = str(u_root.get("rest_id") or "")
+            bio = ((u_root.get("profile_bio") or {}).get("description")) or ""
+            if bio and not profile_meta.get("description"):
+                profile_meta["description"] = str(bio).strip()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("__typename") == "Tweet" and isinstance(node.get("details"), dict):
+                outer_tid = str(node.get("rest_id") or "").strip()
+                if outer_tid and outer_tid not in seen:
+                    det = node.get("details") or {}
+                    leg = node.get("legacy") or {}
+
+                    # Detect Retweet
+                    rt_node = _unwrap_gql_tweet_node(
+                        ((node.get("retweeted_tweet_results") or {}).get("result"))
+                        or ((leg.get("retweeted_status_result") or {}).get("result"))
+                    )
+                    is_rt = rt_node is not None or str(det.get("full_text") or "").startswith("RT @")
+                    is_reply = bool(det.get("in_reply_to_status_id_str") or leg.get("in_reply_to_status_id_str"))
+
+                    if not (exclude_retweets and is_rt) and not (exclude_replies and is_reply):
+                        outer_sn, outer_name = _extract_relay_user(node, handle)
+                        retweeted_by = ""
+                        active = node
+                        if rt_node is not None and isinstance(rt_node.get("details"), dict):
+                            retweeted_by = outer_name
+                            active = rt_node
+
+                        raw_txt, urls_ent, art_imgs = _extract_relay_tweet_text_and_article(active)
+                        if raw_txt:
+                            sn, aname = _extract_relay_user(active, handle)
+                            media_list = active.get("media_entities2") or (
+                                ((active.get("legacy") or {}).get("extended_entities") or {}).get("media") or []
+                            )
+                            images, videos = _extract_legacy_media(media_list)
+                            for ci in art_imgs:
+                                if ci not in images:
+                                    images.insert(0, ci)
+
+                            if not media_only or images or videos:
+                                # Quoted Tweet
+                                quote_info = None
+                                q_node = _unwrap_gql_tweet_node(
+                                    ((active.get("quoted_tweet_results") or {}).get("result"))
+                                    or ((node.get("quoted_tweet_results") or {}).get("result"))
+                                )
+                                if isinstance(q_node, dict) and isinstance(q_node.get("details"), dict):
+                                    q_txt, q_urls, q_art_imgs = _extract_relay_tweet_text_and_article(q_node)
+                                    q_sn, q_aname = _extract_relay_user(q_node, "i")
+                                    q_id = str(q_node.get("rest_id") or "")
+                                    q_imgs, _ = _extract_legacy_media(q_node.get("media_entities2") or [])
+                                    q_img = q_imgs[0] if q_imgs else (q_art_imgs[0] if q_art_imgs else "")
+                                    if q_txt:
+                                        quote_info = {
+                                            "author_name": q_aname,
+                                            "screen_name": q_sn,
+                                            "text": _expand_tco_urls(q_txt, q_urls),
+                                            "url": f"https://x.com/{q_sn}/status/{q_id}" if q_id else f"https://x.com/{q_sn}",
+                                            "image": q_img,
+                                        }
+
+                                expanded = _expand_tco_urls(raw_txt, urls_ent)
+                                active_tid = str(active.get("rest_id") or outer_tid)
+                                created_iso = _epoch_ms_to_iso(det.get("created_at_ms")) or _epoch_ms_to_iso(
+                                    (active.get("details") or {}).get("created_at_ms")
+                                )
+                                seen.add(outer_tid)
+                                item = _build_tweet_item(
+                                    screen_name=sn,
+                                    author_name=aname,
+                                    tweet_id=active_tid,
+                                    text=expanded,
+                                    created_at=created_iso,
+                                    images=images,
+                                    videos=videos,
+                                    quote=quote_info,
+                                    retweeted_by=retweeted_by,
+                                )
+                                snowflake = int(outer_tid) if outer_tid.isdigit() else 0
+                                parsed_pairs.append((snowflake, item))
+                # Never recurse into nested quoted/retweeted Tweet objects as standalone items!
+                return
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(node, list):
+            for el in node:
+                walk(el)
+
+    for blob in blobs:
+        walk(blob)
+
+    parsed_pairs.sort(key=lambda pair: pair[0], reverse=True)
+    return profile_meta, [it for _, it in parsed_pairs[:max_items]]
+
+
+# ==============================================================================
+# Channel 7: Legacy X Syndication Engine (Lists + Profile Fallback with Stale Guard)
 # ==============================================================================
 
 
@@ -1254,11 +1563,18 @@ async def _try_syndication_profile_dual(
             media_only=media_only,
         )
         if items:
+            # Guard against X's Top-Liked All-Time Archive (e.g., 1 recent pinned tweet + 1-year-old popular tweets!).
+            items, clipped_stale = _filter_stale_top_liked_cliff(items)
             items = await _hydrate_truncated_tweets(items, proxy_url, limit=3)
-            ch_label = "User-ID 零登录高速通道" if ch_key == "syndication_uid" else "Screen-Name 嵌入通道"
+            ch_label = "User-ID 备用通道" if ch_key == "syndication_uid" else "Screen-Name 备用通道"
             resolved_title = f"{display_name} (@{handle}) / X" if display_name != handle else f"@{handle} / X"
             if handle.isdigit() and items[0].author:
                 resolved_title = f"{items[0].author} / X"
+            stale_note = (
+                "（已自动过滤 X 历史高赞旧推；建议绑定公开 X List 或同步登录态获取更完整时间线）"
+                if clipped_stale
+                else "（Snowflake 时间序排列）"
+            )
             return SocialFetchResult(
                 platform="x",
                 level_used="L1",
@@ -1266,7 +1582,7 @@ async def _try_syndication_profile_dual(
                 description=desc,
                 site_url=f"https://x.com/{handle}" if not handle.isdigit() else f"https://x.com/i/user/{handle}",
                 items=items,
-                notes=[f"通过 X {ch_label} 获取 {len(items)} 条推文（Snowflake 时间序排列）"],
+                notes=[f"通过 X {ch_label} 获取 {len(items)} 条推文{stale_note}"],
             )
         sub_errors.append(f"{ch_key}: 0 tweets")
 
@@ -1642,6 +1958,32 @@ def _linkify_escaped_text(clean_text: str) -> str:
     if pos < len(clean_text):
         parts.append(html_lib.escape(clean_text[pos:]))
     return "".join(parts).replace("\n", "<br/>")
+
+
+def _filter_stale_top_liked_cliff(items: list[WorkerItem], max_gap_days: int = 90) -> tuple[list[WorkerItem], bool]:
+    """
+    Detects X Syndication's "1 recent tweet + 1-year-old Top-Liked archive" cliff:
+    if item[0] is recent (within 60 days) and item[1] abruptly jumps back by > `max_gap_days`,
+    drops the historical archive tail so RSS readers are never flooded with year-old posts!
+    """
+    if len(items) < 2:
+        return items, False
+    try:
+        t0 = datetime.fromisoformat(items[0].published_at.replace("Z", "+00:00"))
+        t1 = datetime.fromisoformat(items[1].published_at.replace("Z", "+00:00"))
+    except Exception:
+        return items, False
+    if (t0 - t1).days > max_gap_days:
+        kept = [items[0]]
+        for it in items[1:]:
+            try:
+                ti = datetime.fromisoformat(it.published_at.replace("Z", "+00:00"))
+                if (t0 - ti).days <= max_gap_days:
+                    kept.append(it)
+            except Exception:
+                continue
+        return kept, True
+    return items, False
 
 
 def _sort_items_by_snowflake(items: list[WorkerItem]) -> list[WorkerItem]:

@@ -6,6 +6,8 @@
     lastStats: null,
     lastDiscover: null,
     lastXPreview: null,
+    activeSocialPlat: localStorage.getItem("rssbar_active_social_plat") || "x",
+    socialPlatforms: [],
     xMode: "profile",
     vaultPlat: "x.com",
     sources: [],
@@ -150,25 +152,25 @@
 
   function detectSourceBadge(src) {
     const hay = `${src.url || ""} ${src.recipe_yaml || ""}`.toLowerCase();
-    if (src.type === "newsletter") return { txt: "✉", bg: "linear-gradient(135deg,#8b5cf6,#6366f1)", isOpt: false };
-    if (src.type === "push") return { txt: "⚡", bg: "linear-gradient(135deg,#06b6d4,#0284c7)", isOpt: false };
-    if (hay.includes("x.com") || hay.includes("twitter.com") || hay.includes("social_adapter") && hay.includes("x:")) {
-      return { txt: "𝕏", bg: "linear-gradient(135deg,#0f172a,#334155)", isOpt: true };
+    if (src.type === "newsletter") return { txt: "✉", bg: "#4f46e5", isOpt: false };
+    if (src.type === "push") return { txt: "⚡", bg: "#0284c7", isOpt: false };
+    if (hay.includes("x.com") || hay.includes("twitter.com") || (hay.includes("social_adapter") && hay.includes("x:"))) {
+      return { txt: "𝕏", bg: "#181c22", isOpt: true };
     }
     if (hay.includes("mp.weixin.qq.com") || hay.includes("wechat://")) {
-      return { txt: "微", bg: "linear-gradient(135deg,#07c160,#059669)", isOpt: true };
+      return { txt: "微", bg: "#07b359", isOpt: true };
     }
     if (hay.includes("xiaohongshu.com")) {
-      return { txt: "红", bg: "linear-gradient(135deg,#ff2442,#fb7185)", isOpt: true };
+      return { txt: "红", bg: "#e8324b", isOpt: true };
     }
     if (hay.includes("zhihu.com")) {
-      return { txt: "知", bg: "linear-gradient(135deg,#0066ff,#38bdf8)", isOpt: true };
+      return { txt: "知", bg: "#006fff", isOpt: true };
     }
     if (hay.includes("bsky.app")) {
-      return { txt: "🦋", bg: "linear-gradient(135deg,#0085ff,#60a5fa)", isOpt: true };
+      return { txt: "🦋", bg: "#0284e8", isOpt: true };
     }
     const ch = (src.name || "R").trim().slice(0, 1).toUpperCase();
-    return { txt: ch, bg: "linear-gradient(135deg,#3b82f6,#6366f1)", isOpt: false };
+    return { txt: ch, bg: "#006fff", isOpt: false };
   }
 
   function copyText(txt, label) {
@@ -382,8 +384,8 @@
       const errs = st.error_sources ?? 0;
       const pct = total > 0 ? Math.round((healthy / total) * 100) : 100;
 
-      // Animate SVG Donut Ring (circumference = 2 * pi * 38 = 238.76)
-      const circ = 238.76;
+      // Animate SVG Donut Ring (circumference = 2 * pi * 36 = 226.19)
+      const circ = 226.19;
       const offset = circ * (1 - pct / 100);
       const arc = $("health-ring-arc");
       if (arc) arc.style.strokeDashoffset = offset.toFixed(2);
@@ -616,24 +618,127 @@
   }
 
   // ============================================================================
-  // Tab 2: Optimized Subscriptions (优化订阅 · X Flagship Studio + 4 Platforms)
+  // Tab 2: Optimized Subscriptions (优化订阅 · Horizontal Scalable Slider + Single Pane)
   // ============================================================================
   const PLAT_VISUALS = {
-    x: { cls: "plat-icon-x", mark: "𝕏", cardId: "card-plat-x" },
-    wechat_mp: { cls: "plat-icon-wechat", mark: "微", cardId: "card-plat-wechat" },
-    xiaohongshu: { cls: "plat-icon-xhs", mark: "红", cardId: "card-plat-xhs" },
-    zhihu: { cls: "plat-icon-zhihu", mark: "知", cardId: "card-plat-zhihu" },
-    bluesky: { cls: "plat-icon-bsky", mark: "🦋", cardId: "card-plat-bsky" },
+    x: { cls: "plat-icon-x", mark: "𝕏" },
+    wechat_mp: { cls: "plat-icon-wechat", mark: "微" },
+    xiaohongshu: { cls: "plat-icon-xhs", mark: "红" },
+    zhihu: { cls: "plat-icon-zhihu", mark: "知" },
+    bluesky: { cls: "plat-icon-bsky", mark: "🦋" },
   };
+
+  function updateRailProgress() {
+    const rail = $("social-status-grid");
+    const thumb = $("plat-progress-thumb");
+    const lbl = $("plat-progress-label");
+    if (!rail || !thumb) return;
+
+    const plats = state.socialPlatforms || [];
+    const total = Math.max(1, plats.length);
+    const activeIdx = Math.max(0, plats.findIndex((p) => p.id === state.activeSocialPlat));
+    if (lbl) lbl.textContent = `${activeIdx + 1} / ${total}`;
+
+    const maxScroll = rail.scrollWidth - rail.clientWidth;
+    if (maxScroll > 4) {
+      const visibleRatio = Math.min(1, Math.max(0.18, rail.clientWidth / rail.scrollWidth));
+      const scrollRatio = rail.scrollLeft / maxScroll;
+      const thumbW = visibleRatio * 100;
+      const thumbLeft = scrollRatio * (100 - thumbW);
+      thumb.style.width = `${thumbW.toFixed(1)}%`;
+      thumb.style.left = `${thumbLeft.toFixed(1)}%`;
+    } else {
+      // When all platforms fit on wide screens, show crisp active-segment progress indicator!
+      const segW = 100 / total;
+      thumb.style.width = `${segW.toFixed(2)}%`;
+      thumb.style.left = `${(activeIdx * segW).toFixed(2)}%`;
+    }
+  }
+
+  function selectSocialPlatform(platId, scrollTab = true) {
+    state.activeSocialPlat = platId || "x";
+    localStorage.setItem("rssbar_active_social_plat", state.activeSocialPlat);
+
+    document.querySelectorAll(".plat-tab").forEach((btn) => {
+      const active = btn.dataset.platId === state.activeSocialPlat;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      if (active && scrollTab && typeof btn.scrollIntoView === "function") {
+        btn.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      }
+    });
+
+    document.querySelectorAll(".plat-workspace-pane").forEach((pane) => {
+      pane.classList.toggle("active", pane.dataset.platPane === state.activeSocialPlat);
+    });
+    updateRailProgress();
+  }
+
+  function setupPlatformSliderControls() {
+    const rail = $("social-status-grid");
+    const track = $("plat-progress-track");
+    if (rail) {
+      rail.addEventListener("scroll", updateRailProgress, { passive: true });
+      // Allow vertical mouse-wheel over the rail to scroll horizontally when overflowing
+      rail.addEventListener(
+        "wheel",
+        (e) => {
+          if (rail.scrollWidth > rail.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+            e.preventDefault();
+            rail.scrollLeft += e.deltaY;
+          }
+        },
+        { passive: false }
+      );
+    }
+    if ($("btn-rail-prev")) {
+      $("btn-rail-prev").addEventListener("click", () => {
+        if (!rail) return;
+        if (rail.scrollWidth > rail.clientWidth) {
+          rail.scrollBy({ left: -260, behavior: "smooth" });
+        } else if (state.socialPlatforms.length) {
+          const idx = state.socialPlatforms.findIndex((p) => p.id === state.activeSocialPlat);
+          const prev = (idx - 1 + state.socialPlatforms.length) % state.socialPlatforms.length;
+          selectSocialPlatform(state.socialPlatforms[prev].id);
+        }
+      });
+    }
+    if ($("btn-rail-next")) {
+      $("btn-rail-next").addEventListener("click", () => {
+        if (!rail) return;
+        if (rail.scrollWidth > rail.clientWidth) {
+          rail.scrollBy({ left: 260, behavior: "smooth" });
+        } else if (state.socialPlatforms.length) {
+          const idx = state.socialPlatforms.findIndex((p) => p.id === state.activeSocialPlat);
+          const next = (idx + 1) % state.socialPlatforms.length;
+          selectSocialPlatform(state.socialPlatforms[next].id);
+        }
+      });
+    }
+    if (track) {
+      track.addEventListener("click", (e) => {
+        const rect = track.getBoundingClientRect();
+        const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+        if (rail && rail.scrollWidth > rail.clientWidth) {
+          rail.scrollTo({ left: ratio * (rail.scrollWidth - rail.clientWidth), behavior: "smooth" });
+        } else if (state.socialPlatforms.length) {
+          const idx = Math.min(state.socialPlatforms.length - 1, Math.floor(ratio * state.socialPlatforms.length));
+          selectSocialPlatform(state.socialPlatforms[idx].id);
+        }
+      });
+    }
+    window.addEventListener("resize", updateRailProgress, { passive: true });
+  }
+  setupPlatformSliderControls();
 
   function renderXChannels(xc) {
     const strip = $("x-channel-strip");
     if (!strip) return;
     const ch = xc || {};
     const items = [
-      { label: "User-ID 零登录通道", ready: ch.syndication_uid_ready !== false, desc: "免 Cookie 解析主页" },
-      { label: "公开 List 实时通道", ready: ch.syndication_list_ready !== false, desc: "零登录按时间序拉取" },
-      { label: "登录态直连 GraphQL", ready: Boolean(ch.byoc_graphql_ready), desc: "同步 Cookie 即可启用" },
+      { label: "零登录实时 SSR Relay", ready: ch.ssr_relay_ready !== false, desc: "直连 x.com 实时按时间序推文，无 1 年前旧推污染" },
+      { label: "公开 List 实时通道", ready: ch.syndication_list_ready !== false, desc: "零登录按时间序拉取公开 X 列表" },
+      { label: "登录态直连 GraphQL", ready: Boolean(ch.byoc_graphql_ready), desc: "同步 Cookie 启用高深度直连" },
       { label: "官方 X API v2", ready: Boolean(ch.api_v2_ready), desc: "选配 Bearer Token" },
       { label: ch.bridge_count ? `自建镜像池 (${ch.bridge_count})` : "自建镜像容灾", ready: Boolean(ch.bridge_ready), desc: "选配 Nitter/Bridge" },
       { label: "托管网关", ready: Boolean(ch.twitterapi_io_ready), desc: "选配 TwitterAPI.io" },
@@ -651,39 +756,54 @@
     try {
       const res = await api("/api/v1/social/status");
       const plats = res.platforms || [];
+      state.socialPlatforms = plats;
+      if ($("dock-social-count")) $("dock-social-count").textContent = plats.length;
+      if (plats.length && !plats.some((p) => p.id === state.activeSocialPlat)) {
+        state.activeSocialPlat = plats[0].id;
+      }
+
       $("social-status-grid").innerHTML = plats
         .map((p) => {
-          const v = PLAT_VISUALS[p.id] || { cls: "plat-icon-x", mark: "★", cardId: "" };
-          let statusPill = `<span class="pill pill-muted">未连接账号</span>`;
-          if (p.auth_expired_count > 0) statusPill = `<span class="pill pill-err">需更新登录态 (${p.auth_expired_count})</span>`;
-          else if (p.id === "bluesky") statusPill = `<span class="pill pill-ok">零登录直连</span>`;
-          else if (p.id === "x" && !p.has_credential) statusPill = `<span class="pill pill-ok">零登录可用</span>`;
-          else if (p.has_credential) statusPill = `<span class="pill pill-ok">已连接</span>`;
-          return `<div class="glass glass-interactive plat-status-card" data-scroll-card="${esc(v.cardId)}">
-            <div class="plat-status-head">
-              <div class="plat-icon ${v.cls}">${v.mark}</div>
-              ${statusPill}
+          const v = PLAT_VISUALS[p.id] || { cls: "plat-icon-x", mark: "★" };
+          let dotCls = "dot-muted";
+          let stateText = "未连接";
+          if (p.auth_expired_count > 0) {
+            dotCls = "dot-err";
+            stateText = `需重登 (${p.auth_expired_count})`;
+          } else if (p.id === "bluesky") {
+            dotCls = "dot-ok";
+            stateText = "免登录直连";
+          } else if (p.id === "x" && !p.has_credential) {
+            dotCls = "dot-ok";
+            stateText = "零登录实时";
+          } else if (p.has_credential) {
+            dotCls = "dot-ok";
+            stateText = "已就绪";
+          }
+          const activeCls = p.id === state.activeSocialPlat ? "active" : "";
+          return `<button class="plat-tab ${activeCls}" type="button" role="tab" aria-selected="${activeCls ? "true" : "false"}" data-plat-id="${esc(p.id)}">
+            <div class="plat-icon ${v.cls}">${v.mark}</div>
+            <div class="plat-tab-info">
+              <div class="plat-tab-name">${esc(p.name)}</div>
+              <div class="plat-tab-sub">
+                <span class="dot ${dotCls}"></span>
+                <span>${esc(stateText)}</span>
+                <span>· ${p.source_count} 源</span>
+              </div>
             </div>
-            <div class="plat-status-name">${esc(p.name)}</div>
-            <div class="plat-status-meta">
-              <span>${p.source_count} 个订阅源</span>
-              <span>点击直达 ↓</span>
-            </div>
-          </div>`;
+          </button>`;
         })
         .join("");
 
-      $("social-status-grid").querySelectorAll("[data-scroll-card]").forEach((card) => {
-        card.addEventListener("click", () => {
-          const target = $(card.dataset.scrollCard);
-          if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
-        });
+      $("social-status-grid").querySelectorAll(".plat-tab").forEach((btn) => {
+        btn.addEventListener("click", () => selectSocialPlatform(btn.dataset.platId));
       });
 
+      selectSocialPlatform(state.activeSocialPlat, false);
       renderXChannels(res.x_channels);
 
       $("social-infra-notes").textContent =
-        `住宅代理出口：${res.default_proxy_set ? "已开启" : "默认直连"} · 过期提醒 Webhook：${res.alert_webhook_enabled ? "已开启" : "未配置"}`;
+        `住宅出口：${res.default_proxy_set ? "已开启" : "直连"} · 过期提醒：${res.alert_webhook_enabled ? "已开启" : "未配置"}`;
     } catch {
       renderXChannels(null);
     }

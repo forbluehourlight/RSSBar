@@ -6,83 +6,78 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="format-detection" content="telephone=no" />
-  <meta name="theme-color" content="#eef4fc" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#070b14" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)" />
   <title>RSSBar · 个人智能 RSS 订阅中心</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <!-- Luminous Ambient Fluid Backdrop -->
-  <div class="ambient-backdrop" aria-hidden="true">
-    <div class="ambient-orb orb-1"></div>
-    <div class="ambient-orb orb-2"></div>
-    <div class="ambient-orb orb-3"></div>
-  </div>
-
-  <!-- Top Liquid Glass Header -->
+  <!-- UniFi Precision Console Topbar -->
   <header class="topbar">
-    <div class="brand">
-      <div class="brand-orb" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M4 11a9 9 0 0 1 9 9" />
-          <path d="M4 4a16 16 0 0 1 16 16" />
-          <circle cx="5" cy="19" r="1.6" fill="currentColor" stroke="none" />
-        </svg>
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-orb" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 11a9 9 0 0 1 9 9" />
+            <path d="M4 4a16 16 0 0 1 16 16" />
+            <circle cx="5" cy="19" r="1.6" fill="currentColor" stroke="none" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>RSSBar</h1>
+          <span class="subtitle">个人智能 RSS 订阅控制中心</span>
+        </div>
       </div>
-      <div class="brand-text">
-        <h1>RSSBar</h1>
-        <span class="subtitle">个人智能 RSS 订阅中心 · 万物皆可优雅订阅</span>
-      </div>
-    </div>
 
-    <div class="top-actions">
-      <span id="https-pill" class="pill pill-ok hidden">
-        <span class="dot dot-ok"></span>HTTPS 加密保护
-      </span>
-      <button id="health-pill" class="pill pill-muted pill-clickable" type="button" title="点击查看引擎实时运行详情">
-        <span class="dot dot-muted"></span>正在连接引擎…
-      </button>
-      <a class="btn btn-sm btn-glass" href="/opml.xml" target="_blank" rel="noopener noreferrer" title="导出所有订阅源为标准 OPML 文件">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        <span class="btn-label-text">导出 OPML</span>
-      </a>
-      <button class="btn btn-sm btn-glass" id="btn-auth" type="button">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-        <span class="btn-label-text">管理密钥</span>
-      </button>
-      <button class="btn btn-glass btn-icon" id="btn-theme" type="button" title="切换浅色 / 深色液态玻璃主题" aria-label="切换主题">
-        <svg id="theme-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-      </button>
+      <div class="top-actions">
+        <span id="https-pill" class="pill pill-ok hidden">
+          <span class="dot dot-ok"></span>HTTPS 保护
+        </span>
+        <button id="health-pill" class="pill pill-muted pill-clickable" type="button" title="点击查看引擎实时运行详情">
+          <span class="dot dot-muted"></span>连接中…
+        </button>
+        <a class="btn btn-sm btn-glass" href="/opml.xml" target="_blank" rel="noopener noreferrer" title="导出所有订阅源为标准 OPML 文件">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span class="btn-label-text">导出 OPML</span>
+        </a>
+        <button class="btn btn-sm btn-glass" id="btn-auth" type="button" title="设置管理密钥">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span class="btn-label-text">管理密钥</span>
+        </button>
+        <button class="btn btn-glass btn-icon" id="btn-theme" type="button" title="切换浅色 / 深色主题" aria-label="切换主题">
+          <svg id="theme-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+      </div>
     </div>
   </header>
 
-  <!-- Floating Liquid Glass Navigation Dock -->
+  <!-- Primary Horizontal Navigation -->
   <div class="dock-wrap">
     <nav class="nav-dock" aria-label="主导航">
       <button class="dock-tab active" data-tab="discover" type="button">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
         总览与建源
       </button>
       <button class="dock-tab" data-tab="social" type="button">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2z"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2z"/></svg>
         优化订阅
-        <span class="dock-badge">5 平台</span>
+        <span id="dock-social-count" class="dock-badge">5</span>
       </button>
       <button class="dock-tab" data-tab="sources" type="button">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg>
         我的订阅
         <span id="dock-sources-count" class="dock-badge">0</span>
       </button>
       <button class="dock-tab" data-tab="vfeeds" type="button">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
         精选合集
       </button>
       <button class="dock-tab" data-tab="vault" type="button">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
         账号与安全
       </button>
       <button class="dock-tab" data-tab="search" type="button">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         检索与动态
       </button>
     </nav>
@@ -93,20 +88,13 @@
          TAB 1: OVERVIEW & ONE-CLICK DISCOVER (总览与建源)
          ====================================================================== -->
     <section id="tab-discover" class="panel active">
-      <!-- Visual Metrics Bento -->
       <div class="bento-metrics">
-        <!-- SVG Health Donut Ring -->
+        <!-- Health Ring Telemetry -->
         <div class="glass health-widget">
           <div class="ring-box">
-            <svg class="ring-svg" width="92" height="92" viewBox="0 0 92 92" fill="none">
-              <defs>
-                <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stop-color="#34d399" />
-                  <stop offset="100%" stop-color="#007aff" />
-                </linearGradient>
-              </defs>
-              <circle class="ring-track" cx="46" cy="46" r="38" />
-              <circle id="health-ring-arc" class="ring-progress" cx="46" cy="46" r="38" stroke-dasharray="238.76" stroke-dashoffset="0" />
+            <svg class="ring-svg" width="86" height="86" viewBox="0 0 86 86" fill="none">
+              <circle class="ring-track" cx="43" cy="43" r="36" />
+              <circle id="health-ring-arc" class="ring-progress" cx="43" cy="43" r="36" stroke-dasharray="226.19" stroke-dashoffset="0" />
             </svg>
             <div class="ring-center">
               <strong id="st-health-pct">100%</strong>
@@ -124,7 +112,7 @@
           </div>
         </div>
 
-        <!-- Clean KPI Tiles -->
+        <!-- KPI Metrics -->
         <div class="glass kpi-duo">
           <div class="kpi-tile">
             <span class="kpi-label">活跃订阅源</span>
@@ -139,10 +127,10 @@
           <div class="kpi-tile">
             <span class="kpi-label">省流缓存命中</span>
             <div class="kpi-val" id="st-304">0%</div>
-            <span class="kpi-sub">无更新时不重复下载</span>
+            <span class="kpi-sub">304 无变更免下载</span>
           </div>
           <div class="kpi-tile">
-            <span class="kpi-label">平均响应 &amp; 内存</span>
+            <span class="kpi-label">响应 &amp; Core 内存</span>
             <div class="kpi-val" id="st-mem">-</div>
             <span class="kpi-sub" id="st-latency">平均耗时 - ms</span>
           </div>
@@ -152,95 +140,94 @@
         <div class="glass chart-widget">
           <div class="chart-head">
             <h3>24 小时更新活力</h3>
-            <span id="st-fetches-24h">共执行 0 次检查</span>
+            <span id="st-fetches-24h">近 24h 检查 0 次</span>
           </div>
           <div id="overview-spark-bars" class="spark-bars" aria-label="24 小时抓取活力柱状图"></div>
         </div>
       </div>
 
-      <!-- Hero Spotlight: Paste Any URL -> RSS -->
-      <div class="glass glass-hero hero-discover">
+      <!-- Hero One-Click URL-to-RSS -->
+      <div class="glass hero-discover">
         <div class="hero-header">
           <div>
-            <h2 class="hero-title">粘贴任意网址，一键变成标准 RSS</h2>
-            <p class="hero-desc">无论是新闻网站、技术博客、Substack、还是 X / 知乎 / 小红书，只需粘贴网址，系统自动识别并实时预览内容。</p>
+            <h2 class="hero-title">粘贴任意网址，一键生成标准 RSS</h2>
+            <p class="hero-desc">自动识别新闻网站、技术博客、Substack、以及 X / 知乎 / 小红书，实时预览后一键订阅。</p>
           </div>
           <span id="llm-mode-pill" class="pill pill-info">零 AI 确定性引擎</span>
         </div>
 
         <div class="spotlight-form">
           <div class="spotlight-icon" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
           </div>
-          <input id="disc-url" type="url" placeholder="粘贴想订阅的网页链接，例如：https://huggingface.co/papers 或 https://x.com/OpenAI" />
+          <input id="disc-url" type="url" placeholder="输入网页链接，例如：https://huggingface.co/papers 或 https://x.com/op7418" />
           <button id="btn-discover" class="btn btn-primary btn-lg" type="button">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-            智能识别并预览
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            识别并预览
           </button>
         </div>
 
         <div class="quick-examples">
-          <span>试试看：</span>
+          <span>示例：</span>
           <button class="chip-btn" data-try-url="https://news.ycombinator.com/rss" type="button">Hacker News</button>
-          <button class="chip-btn" data-try-url="https://huggingface.co/papers" type="button">HuggingFace 每日论文</button>
+          <button class="chip-btn" data-try-url="https://huggingface.co/papers" type="button">HuggingFace 论文</button>
           <button class="chip-btn" data-try-url="https://www.ruanyifeng.com/blog/" type="button">阮一峰博客</button>
-          <button class="chip-btn" data-try-url="https://x.com/OpenAI?exclude_retweets=1" type="button">X · @OpenAI</button>
+          <button class="chip-btn" data-try-url="https://x.com/op7418" type="button">X · @op7418</button>
           <button class="chip-btn" data-try-url="https://bsky.app/profile/bsky.app" type="button">Bluesky 官方</button>
         </div>
 
         <div class="options-bar">
           <div class="switch-group">
             <label class="toggle-pill"><input id="disc-fulltext" type="checkbox" /> 自动抓取文章全文</label>
-            <label class="toggle-pill"><input id="disc-proxy" type="checkbox" checked /> 图片防盗链中转（解决裂图）</label>
+            <label class="toggle-pill"><input id="disc-proxy" type="checkbox" checked /> 防盗链图片中转</label>
           </div>
         </div>
 
         <details class="glass-disclosure">
-          <summary>⚙️ 高级提取选项（普通用户可忽略）</summary>
+          <summary>高级提取选项（普通用户无需展开）</summary>
           <div class="form-row">
-            <label>自定义提取偏好（仅配置了云端 AI 模型时生效，默认留空即可）</label>
-            <input id="disc-hint" type="text" placeholder="选填，例如：只提取首页头条文章，忽略右侧推荐栏" />
+            <label>自定义提取偏好（仅配置云端 AI 时生效，默认留空）</label>
+            <input id="disc-hint" type="text" placeholder="选填，例如：仅提取主页最新文章列表，忽略广告栏" />
           </div>
-          <label class="toggle-pill"><input id="disc-force-ai" type="checkbox" /> 忽略网站自带 RSS，强制按页面排版重新解析</label>
+          <label class="toggle-pill"><input id="disc-force-ai" type="checkbox" /> 跳过网站自带 RSS，强制解析当前页面</label>
         </details>
 
-        <!-- Visual Discovery Result Stage -->
         <div id="discover-result" class="hidden mt-16">
           <div class="divider"></div>
           <div class="flex-between mb-16">
             <div id="disc-meta" class="btn-row"></div>
             <button id="btn-save-source" class="btn btn-success btn-lg" type="button">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-              确认订阅并复制 RSS 链接
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              确认订阅并复制 RSS
             </button>
           </div>
 
           <div class="form-row">
-            <label>给这个订阅源起个名字</label>
+            <label>订阅源名称</label>
             <input id="save-name" type="text" placeholder="订阅源名称" />
           </div>
 
-          <h4>实时抓取预览（确认内容无误后再保存）</h4>
+          <h4>实时抓取预览</h4>
           <div id="disc-preview-list" class="preview-grid"></div>
 
           <details class="glass-disclosure mt-16">
-            <summary>🛠️ 开发者选项：查看或微调底层抓取规则 (YAML)</summary>
+            <summary>查看或微调底层抓取规则 (YAML)</summary>
             <textarea id="save-recipe" rows="10" class="code-area"></textarea>
           </details>
         </div>
       </div>
 
-      <!-- Secondary Quick-Create Bento Row -->
+      <!-- Secondary Quick-Create Row -->
       <div class="three-col">
         <div class="glass glass-interactive card">
           <div class="card-title-group mb-16">
-            <span class="plat-icon" style="background:linear-gradient(135deg,#8b5cf6,#6366f1);">✉</span>
+            <span class="plat-icon" style="background:#4f46e5;">✉</span>
             <div>
               <h3>邮件简报转 RSS</h3>
-              <div class="hint-sm">免反爬 · 专属收件地址</div>
+              <div class="hint-sm">零反爬 · 专属收件邮箱</div>
             </div>
           </div>
-          <p class="hint">为你生成一个专属邮箱，用来订阅 Substack 或各类媒体邮件简报，收到邮件自动转为标准 RSS。</p>
+          <p class="hint">分配专属收件邮箱用于订阅 Substack 或媒体简报，收到邮件即刻转为标准 RSS。</p>
           <div class="inline-form">
             <input id="nl-name" type="text" placeholder="如：每日科技早报" />
             <button id="btn-create-nl" class="btn btn-primary" type="button">生成邮箱</button>
@@ -250,13 +237,13 @@
 
         <div class="glass glass-interactive card">
           <div class="card-title-group mb-16">
-            <span class="plat-icon" style="background:linear-gradient(135deg,#06b6d4,#0284c7);">⚡</span>
+            <span class="plat-icon" style="background:#0284c7;">⚡</span>
             <div>
-              <h3>浏览器伴侣 / 推送订阅</h3>
-              <div class="hint-sm">适合私密页面与 Webhook</div>
+              <h3>浏览器伴侣 / 推送通道</h3>
+              <div class="hint-sm">适用于私密流与 Webhook</div>
             </div>
           </div>
-          <p class="hint">创建一个专属推送接收通道，搭配浏览器扩展一键把当前看到的私密信息流同步进 RSS 阅读器。</p>
+          <p class="hint">创建专属推送入口，配合浏览器扩展把需要登录的页面信息一键同步进阅读器。</p>
           <div class="inline-form">
             <input id="push-name" type="text" placeholder="如：我的私密收藏流" />
             <button id="btn-create-push" class="btn btn-primary" type="button">创建通道</button>
@@ -266,10 +253,10 @@
 
         <div class="glass glass-interactive card">
           <div class="card-title-group mb-16">
-            <span class="plat-icon" style="background:linear-gradient(135deg,#f59e0b,#f97316);">★</span>
+            <span class="plat-icon" style="background:#d97706;">★</span>
             <div>
               <h3>精选预设一键导入</h3>
-              <div class="hint-sm">开箱即用的高质量源</div>
+              <div class="hint-sm">开箱即用的高质量信息源</div>
             </div>
           </div>
           <div id="presets-list" class="list-stack">
@@ -280,202 +267,212 @@
     </section>
 
     <!-- ======================================================================
-         TAB 2: OPTIMIZED SUBSCRIPTIONS (优化订阅 · 原社交围栏板块全面升级)
+         TAB 2: OPTIMIZED SUBSCRIPTIONS (优化订阅 · 横向滑动选择条 + 单焦点切换)
          ====================================================================== -->
     <section id="tab-social" class="panel">
-      <!-- 5-Platform Visual Status Dock -->
-      <div class="flex-between mb-16">
-        <div>
-          <h2 style="margin:0;font-size:20px;font-weight:800;letter-spacing:-0.02em;">优化订阅 · 专属平台加速引擎</h2>
-          <p class="hint-sm">针对主流内容平台深度定制的专属采集通道，自动处理防盗链图片、时间序整理与登录态保护。</p>
+      <!-- Scalable Horizontal Platform Selector Bar + Progress Track -->
+      <div class="glass platform-selector-card">
+        <div class="card-head" style="margin-bottom:10px;">
+          <div>
+            <h2>优化订阅</h2>
+            <div class="hint-sm">左右滑动或点击下方平台，切换专属优化订阅工作台（支持无限扩展新平台）</div>
+          </div>
+          <div class="btn-row">
+            <span id="social-infra-notes" class="hint-sm"></span>
+            <button id="btn-refresh-social" class="btn btn-sm btn-glass" type="button">刷新状态</button>
+          </div>
         </div>
-        <button id="btn-refresh-social" class="btn btn-sm btn-glass" type="button">刷新平台状态</button>
+
+        <div class="rail-shell">
+          <button id="btn-rail-prev" class="rail-arrow" type="button" aria-label="向左滑动平台">‹</button>
+          <div id="social-status-grid" class="platform-rail" role="tablist" aria-label="优化订阅平台选择">
+            <span class="hint-sm">正在检测平台状态…</span>
+          </div>
+          <button id="btn-rail-next" class="rail-arrow" type="button" aria-label="向右滑动平台">›</button>
+        </div>
+
+        <div class="rail-progress-wrap">
+          <div id="plat-progress-track" class="rail-progress-track" title="点击或拖动可快速滑动平台列表">
+            <div id="plat-progress-thumb" class="rail-progress-thumb"></div>
+          </div>
+          <span id="plat-progress-label" class="rail-progress-label">1 / 5</span>
+        </div>
       </div>
 
-      <div id="social-status-grid" class="platform-dock">
-        <div class="glass plat-status-card"><span class="hint-sm">正在检测各平台通道状态…</span></div>
-      </div>
-
-      <!-- FLAGSHIP: X (Twitter) SUPER OPTIMIZED STUDIO -->
-      <div id="card-plat-x" class="glass glass-hero x-studio">
-        <div class="x-studio-header">
-          <div class="card-title-group">
-            <div class="plat-icon plat-icon-x" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
+      <!-- SINGLE ACTIVE PLATFORM WORKSPACE (Strictly renders ONLY the chosen platform!) -->
+      <div id="plat-workspace-stage">
+        <!-- PANE 1: X (Twitter) -->
+        <div class="glass card plat-workspace-pane active" data-plat-pane="x">
+          <div class="card-head">
+            <div class="card-title-group">
+              <div class="plat-icon plat-icon-x" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
+              </div>
+              <div>
+                <h2>X (Twitter) 优化订阅</h2>
+                <div class="hint-sm">零登录 SSR Relay 实时时间线 · 公开 List 实时流 · 1C1G 低内存直连 GraphQL · 长文/引用/视频完整保留</div>
+              </div>
             </div>
-            <div>
-              <h2>X (Twitter) 超级优化订阅</h2>
-              <div class="hint-sm">8 层容灾通道 · User-ID 零登录高速通道 · 公开 List 实时流 · 1C1G 低内存直连 GraphQL · 长文/引用/视频完整保留</div>
+            <button id="btn-x-open-vault" class="btn btn-sm btn-glass" type="button">配置加速凭据 / 镜像</button>
+          </div>
+
+          <div id="x-channel-strip" class="x-channel-strip">
+            <span class="hint-sm">正在读取通道状态…</span>
+          </div>
+
+          <div class="segmented-control" role="tablist" aria-label="X 订阅模式">
+            <button class="seg-btn active" data-x-mode="profile" type="button">用户主页 (@账号)</button>
+            <button class="seg-btn" data-x-mode="list" type="button">公开列表 (List) <span class="seg-tag">零登录推荐</span></button>
+            <button class="seg-btn" data-x-mode="search" type="button">关键词 / 话题</button>
+            <button class="seg-btn" data-x-mode="status" type="button">单条推文 / X 长文</button>
+          </div>
+
+          <div class="spotlight-form">
+            <input id="soc-x-input" type="text" placeholder="输入用户名或主页链接，例如：op7418、OpenAI 或 https://x.com/karpathy" />
+            <button id="btn-soc-x-preview" class="btn btn-glass" type="button">预览效果</button>
+            <button id="btn-soc-x" class="btn btn-primary" type="button">一键订阅</button>
+          </div>
+
+          <div class="quick-examples">
+            <span>快捷示例：</span>
+            <button class="chip-btn" data-x-sample="op7418" data-x-sample-mode="profile" type="button">@op7418</button>
+            <button class="chip-btn" data-x-sample="OpenAI" data-x-sample-mode="profile" type="button">@OpenAI</button>
+            <button class="chip-btn" data-x-sample="karpathy" data-x-sample-mode="profile" type="button">@karpathy</button>
+            <button class="chip-btn" data-x-sample="1585430245762441216" data-x-sample-mode="list" type="button">AI High Signal 列表</button>
+          </div>
+
+          <div class="options-bar" id="x-filter-row">
+            <div class="switch-group">
+              <label class="toggle-pill"><input id="x-opt-no-rt" type="checkbox" checked /> 排除转推（仅原创）</label>
+              <label class="toggle-pill"><input id="x-opt-replies" type="checkbox" /> 包含互动回复</label>
+              <label class="toggle-pill"><input id="x-opt-media" type="checkbox" /> 仅看图 / 视频</label>
             </div>
+            <span id="x-mode-hint" class="hint-sm">直连 x.com 实时 SSR 时间线流，按真实发布时间排序，彻底告别历史旧推污染。</span>
           </div>
-          <button id="btn-x-open-vault" class="btn btn-sm btn-glass" type="button">⚙ 配置 X 加速凭据 / 镜像</button>
-        </div>
 
-        <!-- Live Visual Multi-Channel Readiness Strip -->
-        <div id="x-channel-strip" class="x-channel-strip">
-          <span class="hint-sm">正在读取 X 多通道就绪状态…</span>
-        </div>
-
-        <!-- 4-Mode Segmented Control -->
-        <div class="segmented-control" role="tablist" aria-label="X 订阅模式">
-          <button class="seg-btn active" data-x-mode="profile" type="button">用户主页 (@账号)</button>
-          <button class="seg-btn" data-x-mode="list" type="button">公开列表 (List) <span class="seg-tag">零登录推荐</span></button>
-          <button class="seg-btn" data-x-mode="search" type="button">关键词 / 话题</button>
-          <button class="seg-btn" data-x-mode="status" type="button">单条推文 / X 长文</button>
-        </div>
-
-        <div class="spotlight-form">
-          <input id="soc-x-input" type="text" placeholder="输入用户名或主页链接，例如：OpenAI、@karpathy 或 https://x.com/OpenAI" />
-          <button id="btn-soc-x-preview" class="btn btn-glass" type="button">预览效果</button>
-          <button id="btn-soc-x" class="btn btn-primary" type="button">一键订阅</button>
-        </div>
-
-        <div class="quick-examples" id="x-quick-examples">
-          <span>快捷示例：</span>
-          <button class="chip-btn" data-x-sample="OpenAI" data-x-sample-mode="profile" type="button">@OpenAI</button>
-          <button class="chip-btn" data-x-sample="karpathy" data-x-sample-mode="profile" type="button">@karpathy</button>
-          <button class="chip-btn" data-x-sample="1585430245762441216" data-x-sample-mode="list" type="button">AI High Signal 公开列表</button>
-          <button class="chip-btn" data-x-sample="#AI" data-x-sample-mode="search" type="button">#AI 话题</button>
-        </div>
-
-        <!-- Human-Friendly X Content Filters -->
-        <div class="options-bar" id="x-filter-row">
-          <div class="switch-group">
-            <label class="toggle-pill"><input id="x-opt-no-rt" type="checkbox" checked /> 排除转推（仅看原创）</label>
-            <label class="toggle-pill"><input id="x-opt-replies" type="checkbox" /> 包含互动回复</label>
-            <label class="toggle-pill"><input id="x-opt-media" type="checkbox" /> 仅看图片 / 视频</label>
+          <div id="x-preview-stage" class="hidden mt-16">
+            <div class="divider"></div>
+            <div class="flex-between mb-16">
+              <div id="x-preview-meta" class="btn-row"></div>
+              <button id="btn-x-confirm-save" class="btn btn-success" type="button">确认订阅并复制 RSS</button>
+            </div>
+            <div id="x-preview-cards" class="preview-grid"></div>
           </div>
-          <span id="x-mode-hint" class="hint-sm">系统会自动解析 User-ID 并按真实发布时间排序，长文与高清视频完整保留。</span>
+
+          <details class="glass-disclosure mt-16">
+            <summary>稳定获取指南（零登录实时流 · 公开列表 · 登录态直连）</summary>
+            <div class="x-tips-grid" style="margin-top:4px;">
+              <div class="tip-mini">
+                <strong>1. 零登录直连（默认已开启）</strong>
+                <p>直接输入用户名即可通过 x.com 实时 SSR Relay 通道拉取最新按时间序推文、X 长文与高清媒体，后台定时轮询自动持续归档。</p>
+              </div>
+              <div class="tip-mini">
+                <strong>2. 公开 X 列表（零登录大批量推荐）</strong>
+                <p>把多位关注的博主加入一个公开 X List，粘贴列表链接即可一次订阅全员实时动态，单次拉取可达数十条。</p>
+              </div>
+              <div class="tip-mini">
+                <strong>3. 伴侣扩展 / API / 自建镜像（进阶）</strong>
+                <p>需要关键词搜索或更高深度历史时，可在「账号与安全」同步 x.com 登录态 Cookie 或填入官方 API / 自建镜像池。</p>
+              </div>
+            </div>
+          </details>
         </div>
 
-        <!-- Live X Preview Drawer -->
-        <div id="x-preview-stage" class="hidden mt-16">
-          <div class="divider"></div>
-          <div class="flex-between mb-16">
-            <div id="x-preview-meta" class="btn-row"></div>
-            <button id="btn-x-confirm-save" class="btn btn-success" type="button">✓ 保存并复制 RSS 链接</button>
-          </div>
-          <div id="x-preview-cards" class="preview-grid"></div>
-        </div>
-
-        <!-- 3 Effortless Stability Tips for Ordinary Users -->
-        <div class="x-tips-grid">
-          <div class="tip-mini">
-            <strong>① 零登录最稳玩法：公开 X List</strong>
-            <p>把你想关注的博主放进一个公开 X 列表，把列表链接粘贴到这里，无需 Cookie 即可毫秒级实时按时间序拉取全部动态。</p>
-          </div>
-          <div class="tip-mini">
-            <strong>② 个人号直连：一键同步登录态</strong>
-            <p>安装伴侣插件并在浏览器登录 x.com 后点一下「同步」，即可开启轻量级直连通道，支持搜索、回复与全部最新推文（仅占 ~10MB 内存）。</p>
-          </div>
-          <div class="tip-mini">
-            <strong>③ 高阶容灾：API / 自建镜像池</strong>
-            <p>如持有官方 X API Token 或自建 Nitter/Bridge 镜像（支持逗号分隔多个地址自动切换），可在「账号与安全」中直接可视化填入。</p>
-          </div>
-        </div>
-      </div>
-
-      <!-- Other 4 Optimized Platforms Bento Grid -->
-      <div class="two-col-equal">
-        <!-- WeChat Official Accounts -->
-        <div id="card-plat-wechat" class="glass glass-interactive card">
+        <!-- PANE 2: WeChat Official Accounts -->
+        <div class="glass card plat-workspace-pane" data-plat-pane="wechat_mp">
           <div class="card-head">
             <div class="card-title-group">
               <div class="plat-icon plat-icon-wechat" aria-hidden="true">微</div>
               <div>
-                <h3>微信公众号</h3>
-                <div class="hint-sm">按名称搜索订阅 · 自动修复防盗链图片与全文</div>
+                <h2>微信公众号优化订阅</h2>
+                <div class="hint-sm">按名称搜索任意公众号 · 自动重写防盗链配图与全文正文</div>
               </div>
             </div>
-            <button class="btn btn-sm btn-glass" data-jump-vault="mp.weixin.qq.com" type="button">连接账号</button>
+            <button class="btn btn-sm btn-glass" data-jump-vault="mp.weixin.qq.com" type="button">配置公众平台凭据</button>
           </div>
-          <p class="hint">登录任意个人公众号后台（mp.weixin.qq.com）并用浏览器扩展同步后，即可搜索任意公众号一键订阅，完整保留高清配图。</p>
-          <div class="inline-form">
+          <p class="hint">登录任意个人公众号后台（mp.weixin.qq.com）并用浏览器伴侣扩展一键同步 Cookie 与 Token 后，即可在下方直接搜索公众号名称一键订阅。</p>
+          <div class="spotlight-form">
             <input id="wx-search-q" type="text" placeholder="输入公众号名称，例如：晚点LatePost、机器之心" />
-            <button id="btn-wx-search" class="btn btn-primary" type="button">搜索</button>
+            <button id="btn-wx-search" class="btn btn-primary" type="button">搜索公众号</button>
           </div>
-          <div id="wx-search-results" class="list-stack mt-12"></div>
+          <div id="wx-search-results" class="list-stack mt-16"></div>
+
+          <details class="glass-disclosure mt-16">
+            <summary>如何同步微信公众号后台凭据？</summary>
+            <div class="x-tips-grid" style="margin-top:4px;">
+              <div class="tip-mini"><strong>步骤 1 · 登录公众平台</strong><p>在电脑浏览器打开 mp.weixin.qq.com 并扫码进入个人公众号后台首页（地址栏包含 <code>?token=...</code>）。</p></div>
+              <div class="tip-mini"><strong>步骤 2 · 扩展一键同步</strong><p>加载 <code>extensions/edge-relay/</code> 扩展，点击「模式 A 同步登录态」，自动加密上传 Cookie + Token。</p></div>
+              <div class="tip-mini"><strong>步骤 3 · 自动防盗链中转</strong><p>订阅后 RSSBar 自动为 <code>mmbiz.qpic.cn</code> 图片注入合法 Referer，在任意阅读器中清晰显示配图。</p></div>
+            </div>
+          </details>
         </div>
 
-        <!-- Xiaohongshu -->
-        <div id="card-plat-xhs" class="glass glass-interactive card">
+        <!-- PANE 3: Xiaohongshu -->
+        <div class="glass card plat-workspace-pane" data-plat-pane="xiaohongshu">
           <div class="card-head">
             <div class="card-title-group">
               <div class="plat-icon plat-icon-xhs" aria-hidden="true">红</div>
               <div>
-                <h3>小红书</h3>
-                <div class="hint-sm">自动保留有效跳转令牌 · 支持博主主页与关键词</div>
+                <h2>小红书优化订阅</h2>
+                <div class="hint-sm">自动保留有效 xsec_token 分享链接 · 支持博主主页与关键词搜索</div>
               </div>
             </div>
-            <button class="btn btn-sm btn-glass" data-jump-vault="xiaohongshu.com" type="button">连接账号</button>
+            <button class="btn btn-sm btn-glass" data-jump-vault="xiaohongshu.com" type="button">配置小红书凭据</button>
           </div>
-          <p class="hint">粘贴任意小红书博主主页链接，自动解析最新图文与视频笔记，并保留点击可直达的原始分享链接。</p>
-          <div class="inline-form">
+          <p class="hint">粘贴任意小红书博主主页链接或搜索页链接，系统自动解析最新图文与视频笔记，并保留点击可直达的原始分享令牌。</p>
+          <div class="spotlight-form">
             <input id="soc-xhs-input" type="text" placeholder="粘贴主页链接 https://www.xiaohongshu.com/user/profile/..." />
-            <button id="btn-soc-xhs" class="btn btn-primary" type="button">一键订阅</button>
+            <button id="btn-soc-xhs" class="btn btn-primary" type="button">探测并订阅</button>
           </div>
+
+          <details class="glass-disclosure mt-16">
+            <summary>小红书长期稳定运行建议</summary>
+            <div class="x-tips-grid" style="margin-top:4px;">
+              <div class="tip-mini"><strong>同步登录态</strong><p>浏览器登录 xiaohongshu.com 后用伴侣扩展同步 <code>web_session</code> 与 <code>a1</code> Cookie。</p></div>
+              <div class="tip-mini"><strong>住宅 IP 出口</strong><p>机房 IP 若遇风控，可启用 <code>--profile tailscale</code> 挂载家庭宽带出口，或在单源设置中指定代理。</p></div>
+              <div class="tip-mini"><strong>边缘伴侣推送</strong><p>也可在浏览小红书主页时直接点扩展「模式 B」，免服务器抓取直接把笔记推送为 RSS。</p></div>
+            </div>
+          </details>
         </div>
 
-        <!-- Zhihu -->
-        <div id="card-plat-zhihu" class="glass glass-interactive card">
+        <!-- PANE 4: Zhihu -->
+        <div class="glass card plat-workspace-pane" data-plat-pane="zhihu">
           <div class="card-head">
             <div class="card-title-group">
               <div class="plat-icon plat-icon-zhihu" aria-hidden="true">知</div>
               <div>
-                <h3>知乎</h3>
-                <div class="hint-sm">支持专栏文章、答主动态与每日热榜</div>
+                <h2>知乎优化订阅</h2>
+                <div class="hint-sm">支持知乎专栏、答主回答/文章与知乎实时热榜</div>
               </div>
             </div>
-            <button class="btn btn-sm btn-glass" data-jump-vault="zhihu.com" type="button">连接账号</button>
+            <button class="btn btn-sm btn-glass" data-jump-vault="zhihu.com" type="button">配置知乎凭据</button>
           </div>
-          <p class="hint">粘贴知乎专栏或个人主页链接即可订阅；也可一键开启「知乎热榜」随时掌握全网热点讨论。</p>
-          <div class="inline-form">
-            <input id="soc-zhihu-input" type="text" placeholder="专栏或个人主页链接，如 zhuanlan.zhihu.com/..." />
-            <button id="btn-soc-zhihu" class="btn btn-primary" type="button">一键订阅</button>
+          <p class="hint">粘贴知乎专栏链接或用户个人主页链接即可订阅；也可直接一键订阅「知乎热榜」随时掌握全网热点讨论。</p>
+          <div class="spotlight-form">
+            <input id="soc-zhihu-input" type="text" placeholder="专栏或个人主页链接，如 https://zhuanlan.zhihu.com/..." />
+            <button id="btn-soc-zhihu" class="btn btn-primary" type="button">探测并订阅</button>
           </div>
           <div class="btn-row mt-12">
-            <button id="btn-soc-zhihu-hot" class="btn btn-sm btn-glass" type="button">🔥 一键订阅「知乎热榜」</button>
+            <button id="btn-soc-zhihu-hot" class="btn btn-sm btn-glass" type="button">一键订阅「知乎热榜」</button>
           </div>
         </div>
 
-        <!-- Bluesky -->
-        <div id="card-plat-bsky" class="glass glass-interactive card">
+        <!-- PANE 5: Bluesky -->
+        <div class="glass card plat-workspace-pane" data-plat-pane="bluesky">
           <div class="card-head">
             <div class="card-title-group">
               <div class="plat-icon plat-icon-bsky" aria-hidden="true">🦋</div>
               <div>
-                <h3>Bluesky</h3>
-                <div class="hint-sm">开放协议 · 零登录永不限流</div>
+                <h2>Bluesky 优化订阅</h2>
+                <div class="hint-sm">基于开放 AT Protocol 协议 · 零登录、永不限流、毫秒级直连</div>
               </div>
             </div>
             <span class="pill pill-ok">免登录直连</span>
           </div>
-          <p class="hint">基于官方开放协议直连获取用户实时动态与全部高清配图，无需登录、稳定极速。</p>
-          <div class="inline-form">
-            <input id="soc-bsky-input" type="text" placeholder="输入账号名，例如：bsky.app 或 jay.bsky.team" />
+          <p class="hint">直连官方开放 AppView 接口实时获取用户帖子与高清配图，无需配置任何 Cookie 或 API 密钥。</p>
+          <div class="spotlight-form">
+            <input id="soc-bsky-input" type="text" placeholder="输入 Bluesky Handle，例如：bsky.app 或 jay.bsky.team" />
             <button id="btn-soc-bsky" class="btn btn-primary" type="button">一键订阅</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Visual 3-Step Companion Guide -->
-      <div class="glass card mt-16">
-        <div class="card-head">
-          <h3>如何让需登录的平台长期稳定不断线？</h3>
-          <span id="social-infra-notes" class="hint-sm"></span>
-        </div>
-        <div class="x-tips-grid" style="margin-top:4px;">
-          <div class="tip-mini">
-            <strong>步骤 1 · 安装浏览器伴侣扩展</strong>
-            <p>在 Chrome / Edge 扩展管理页加载项目中的 <code>extensions/edge-relay/</code> 文件夹，填入你的 HTTPS 面板地址与管理密钥。</p>
-          </div>
-          <div class="tip-mini">
-            <strong>步骤 2 · 一键加密同步登录态</strong>
-            <p>正常在浏览器打开并登录 X、小红书、知乎或微信公众平台，点击扩展中的「同步登录态」，凭据会自动加密写入本服务器。</p>
-          </div>
-          <div class="tip-mini">
-            <strong>步骤 3 · 过期自动提醒 &amp; 唤醒</strong>
-            <p>如果某天平台登录态过期，系统会自动暂停无效请求并通知你；重新点一次同步，所有暂停的订阅源立即自动恢复更新。</p>
           </div>
         </div>
       </div>
@@ -489,7 +486,7 @@
         <div class="toolbar-row">
           <div>
             <h2>我的全部订阅源</h2>
-            <div class="hint-sm" id="sources-summary">点击卡片上的「复制 RSS」即可粘贴到 Reeder、NetNewsWire、Follow、Inoreader 等任意阅读器。</div>
+            <div class="hint-sm">复制 RSS 链接即可添加到 Reeder、NetNewsWire、Follow、Inoreader 等任意阅读器。</div>
           </div>
           <div class="btn-row sources-toolbar-right">
             <input id="sources-search" class="sources-search-input" type="text" placeholder="搜索订阅名称或网址…" />
@@ -518,7 +515,7 @@
       <div class="two-col">
         <div class="glass card">
           <h2>创建专属精选合集</h2>
-          <p class="hint">把多个订阅源合并为一个干净的主题 RSS 频道，自动按关键词精选你想看的内容、屏蔽广告与重复文章。</p>
+          <p class="hint">将多个订阅源合并为一个主题 RSS 频道，自动按关键词精选内容、屏蔽推广与重复条目。</p>
           <div class="form-row">
             <label>合集名称</label>
             <input id="vf-name" type="text" placeholder="例如：每日 AI 精华头条" />
@@ -561,12 +558,11 @@
           <div class="card-head">
             <div>
               <h2>平台账号与加速通道配置</h2>
-              <div class="hint-sm">所有凭据均使用本地 AES-256-GCM 静态加密存储，仅在你自己的 VPS 内部使用。</div>
+              <div class="hint-sm">本地 AES-256-GCM 静态加密存储，仅在你自己的 VPS 内部按需解密使用。</div>
             </div>
             <span class="pill pill-ok">AES-256-GCM</span>
           </div>
 
-          <!-- Platform Quick-Select Segmented Control -->
           <div class="segmented-control" id="vault-plat-tabs">
             <button class="seg-btn active" data-vplat="x.com" type="button">X (Twitter)</button>
             <button class="seg-btn" data-vplat="mp.weixin.qq.com" type="button">微信公众号</button>
@@ -583,40 +579,37 @@
           </div>
 
           <div class="form-row">
-            <label>备注名称（方便区分）</label>
+            <label>备注名称</label>
             <input id="cred-label" type="text" placeholder="例如：我的 X 账号 + 加速配置" />
           </div>
 
           <div class="form-row">
-            <label id="cred-cookies-label">登录态 Cookie（可选，推荐直接用浏览器伴侣扩展一键同步）</label>
+            <label id="cred-cookies-label">登录态 Cookie（可选，推荐使用浏览器伴侣扩展一键同步）</label>
             <textarea id="cred-cookies" rows="3" class="code-area" placeholder="auth_token=...; ct0=..."></textarea>
           </div>
 
-          <!-- Dedicated friendly fields for X (no raw JSON required!) -->
           <div id="vault-x-extras">
             <div class="form-row">
-              <label>官方 X API Bearer Token（选填，如有开发者额度可填）</label>
+              <label>官方 X API Bearer Token（选填）</label>
               <input id="cred-x-bearer" type="password" placeholder="AAAA..." />
             </div>
             <div class="form-row">
-              <label>自建镜像 / Bridge 地址（选填，支持英文逗号分隔多个地址自动容灾切换）</label>
+              <label>自建镜像 / Bridge 地址（选填，支持逗号分隔多个地址自动容灾切换）</label>
               <input id="cred-x-bridge" type="text" placeholder="https://nitter.myvps.com, https://backup.myvps.com" />
             </div>
             <div class="form-row">
-              <label>TwitterAPI.io Key（选填，第三方高并发网关）</label>
+              <label>TwitterAPI.io Key（选填）</label>
               <input id="cred-x-tapi" type="password" placeholder="选填" />
             </div>
           </div>
 
-          <!-- Dedicated friendly field for WeChat -->
           <div id="vault-wx-extras" class="hidden">
             <div class="form-row">
-              <label>微信公众平台后台 Token（登录后网址栏中的 token= 数字）</label>
+              <label>微信公众平台后台 Token（网址栏中的 token= 数字）</label>
               <input id="cred-wx-token" type="text" placeholder="例如：1234567890" />
             </div>
           </div>
 
-          <!-- Raw JSON headers only for custom sites -->
           <div id="vault-custom-headers" class="form-row hidden">
             <label>自定义请求头 JSON（选填）</label>
             <input id="cred-headers" type="text" class="code-area" placeholder='{"Authorization": "Bearer ..."}' />
@@ -635,7 +628,7 @@
             <h2>已保存的加密凭据</h2>
             <button id="btn-refresh-creds" class="btn btn-sm btn-glass" type="button">刷新</button>
           </div>
-          <p class="hint">出于安全考虑，保存后的 Cookie 与 Token 不会在页面上明文回显；重新保存相同域名即可安全覆盖更新并自动唤醒暂停的订阅源。</p>
+          <p class="hint">保存后的 Cookie 与 Token 不会明文回显；重新保存相同域名即可覆盖更新并自动唤醒暂停源。</p>
           <div id="creds-list" class="list-stack">
             <span class="hint-sm">加载中…</span>
           </div>
@@ -650,13 +643,13 @@
       <div class="two-col">
         <div class="glass card">
           <h2>全库文章瞬间检索</h2>
-          <p class="hint">在你订阅过的所有历史文章中按关键词毫秒级全文检索，点击任意结果即可直接在线阅读。</p>
+          <p class="hint">在已归档的全部文章中按关键词毫秒级全文检索，点击任意卡片即可在线阅读。</p>
           <div class="spotlight-form mb-16">
-            <input id="search-q" type="text" placeholder="输入关键词搜索标题或正文，按回车立即检索…" />
+            <input id="search-q" type="text" placeholder="输入关键词搜索标题或正文，按回车检索…" />
             <button id="btn-search" class="btn btn-primary" type="button">搜索</button>
           </div>
           <div id="search-results" class="preview-grid">
-            <div class="empty-state">输入任意关键词开始检索你归档的知识库</div>
+            <div class="empty-state">输入任意关键词开始检索归档知识库</div>
           </div>
         </div>
 
@@ -664,7 +657,7 @@
           <div class="card-head">
             <div>
               <h2>最近更新动态</h2>
-              <div class="hint-sm">展示每次自动检查、新文章入库与自动修复记录</div>
+              <div class="hint-sm">记录每次自动检查、新增文章与规则自愈详情</div>
             </div>
             <button id="btn-refresh-logs" class="btn btn-sm btn-glass" type="button">刷新</button>
           </div>
@@ -681,7 +674,7 @@
     </section>
   </main>
 
-  <!-- Liquid Glass Modal (Reader / Engine Info / Settings / Recipe / Auth) -->
+  <!-- Modal -->
   <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal">
       <div class="modal-head">

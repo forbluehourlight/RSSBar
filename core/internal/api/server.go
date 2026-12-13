@@ -1409,6 +1409,7 @@ func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	xChannels := map[string]any{
+		"ssr_relay_ready":        true,
 		"byoc_graphql_ready":     xHasByocCookie,
 		"api_v2_ready":           xVaultBearer,
 		"twitterapi_io_ready":    xVaultApiKey,
@@ -1423,6 +1424,9 @@ func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		if wh, err := s.worker.Health(ctx); err == nil && wh != nil && wh.Extra != nil {
 			if rawXC, ok := wh.Extra["x_channels"].(map[string]any); ok {
+				if v, ok := rawXC["ssr_relay_ready"].(bool); ok {
+					xChannels["ssr_relay_ready"] = v
+				}
 				if v, ok := rawXC["api_v2_env"].(bool); ok && v {
 					xChannels["api_v2_ready"] = true
 				}

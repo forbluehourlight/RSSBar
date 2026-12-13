@@ -8,12 +8,14 @@ from app.extractors.fulltext import extract_full_text
 from app.social.base import extract_initial_state_from_html, parse_social_url, sanitize_js_initial_state
 from app.social.wechat import parse_wechat_appmsgpublish, parse_wechat_article_html
 from app.social.x_twitter import (
+    _filter_stale_top_liked_cliff,
     clear_x_caches,
     fetch_x,
     get_x_channel_diagnostics,
     parse_fxtwitter_tweet,
     parse_syndication_entries,
     parse_x_graphql_usertweets,
+    parse_x_ssr_relay_html,
 )
 from app.social.xiaohongshu import parse_xhs_api_notes, parse_xhs_initial_state
 from app.social.zhihu import parse_zhihu_hot_list, parse_zhihu_ssr_initial_data, parse_zhihu_v4_items
@@ -504,3 +506,81 @@ async def test_x_direct_byoc_graphql_and_circuit_breaker(monkeypatch: pytest.Mon
     diag = get_x_channel_diagnostics(settings)
     assert diag["cached_users"] >= 1
     clear_x_caches()
+
+
+def test_x_ssr_relay_chronological_parser_and_stale_cliff_guard() -> None:
+    relay_obj = {
+        "data": {
+            "user_result_by_screen_name": {
+                "result": {
+                    "__typename": "User",
+                    "rest_id": "1669276256",
+                    "core": {"screen_name": "op7418", "name": "歸藏(guizang.ai)"},
+                    "profile_bio": {"description": "AI & Design"},
+                    "timeline": {
+                        "entries": [
+                            {
+                                "__typename": "Tweet",
+                                "rest_id": "2132042011633144070",
+                                "core": {"user_results": {"result": {"core": {"screen_name": "op7418", "name": "歸藏(guizang.ai)"}}}},
+                                "details": {"created_at_ms": 1797153401000, "full_text": "https://t.co/1qxYMSt1DF"},
+                                "article": {
+                                    "article_results": {
+                                        "result": {
+                                            "title": "藏师傅的 6.3 Astra 玩法大全",
+                                            "preview_text": "完整实战总结与提示词分享",
+                                        }
+                                    }
+                                },
+                                "url_entities": [{"url": "https://t.co/1qxYMSt1DF", "expanded_url": "https://x.com/i/article/123"}],
+                                "media_entities2": [],
+                            },
+                            {
+                                "__typename": "Tweet",
+                                "rest_id": "2132064284654153919",
+                                "core": {"user_results": {"result": {"core": {"screen_name": "op7418", "name": "歸藏(guizang.ai)"}}}},
+                                "details": {"created_at_ms": 1797158711000, "full_text": "最新实时动态！"},
+                                "quoted_tweet_results": {
+                                    "result": {
+                                        "__typename": "Tweet",
+                                        "rest_id": "2131981965352116608",
+                                        "core": {"user_results": {"result": {"core": {"screen_name": "thsottiaux", "name": "Tibo"}}}},
+                                        "details": {"created_at_ms": 1797140000000, "full_text": "The 3X is permanent."},
+                                        "media_entities2": [],
+                                    }
+                                },
+                                "media_entities2": [
+                                    {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/fresh.jpg"}
+                                ],
+                            },
+                        ]
+                    },
+                }
+            }
+        }
+    }
+    raw_js_str = json.dumps(json.dumps(relay_obj, ensure_ascii=False))
+    html = f"<script>($R=>$R[19]={{kind:0,value:{raw_js_str}}})</script>"
+
+    meta, items = parse_x_ssr_relay_html(html, handle="op7418")
+    assert meta["name"] == "歸藏(guizang.ai)"
+    assert meta["id"] == "1669276256"
+    assert len(items) == 2
+    # Must sort strictly newest-first by Snowflake ID (2132064... before 2132042...)
+    assert items[0].canonical_url.endswith("/2132064284654153919")
+    assert "最新实时动态" in items[0].content_text
+    assert "<blockquote" in items[0].content_html and "The 3X is permanent." in items[0].content_html
+    assert items[0].image_url == "https://pbs.twimg.com/media/fresh.jpg"
+    assert "藏师傅的 6.3 Astra 玩法大全" in items[1].content_text
+    assert items[1].published_at.startswith("2026-12-13")
+
+    # Verify stale Top-Liked Syndication cliff guard strips year-old archive pollution!
+    from app.models.schemas import WorkerItem
+
+    mixed = [
+        WorkerItem(title="Fresh Today", canonical_url="https://x.com/u/status/2", published_at="2026-12-13T10:00:00+00:00"),
+        WorkerItem(title="1 Year Ago Top Liked", canonical_url="https://x.com/u/status/1", published_at="2025-10-13T10:00:00+00:00"),
+    ]
+    kept, clipped = _filter_stale_top_liked_cliff(mixed)
+    assert clipped is True
+    assert len(kept) == 1 and kept[0].title == "Fresh Today"
