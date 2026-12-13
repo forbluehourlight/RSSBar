@@ -10,10 +10,16 @@ from typing import Any, Optional
 import yaml
 from fastapi import Depends, FastAPI, Header, HTTPException
 
+from app.ai.pruner import _detect_dom_article_cluster, extract_page_metadata
 from app.ai.synthesizer import RecipeSynthesizer
 from app.config import Settings, load_settings
 from app.extractors.adaptive import execute_recipe
 from app.extractors.fulltext import extract_full_text
+from app.extractors.visual import (
+    build_visual_recipe_and_extract,
+    sanitize_visual_snapshot,
+    validate_public_http_url,
+)
 from app.fetchers.browser import BrowserPool, fetch_with_escalation
 from app.fetchers.http_tls import HAS_CURL_CFFI, build_prefetched_page, close_http_pools, fetch_l1_tls
 from app.models.schemas import (
@@ -28,6 +34,10 @@ from app.models.schemas import (
     HealRequest,
     HealResponse,
     HealthResponse,
+    VisualExtractRequest,
+    VisualExtractResponse,
+    VisualSnapshotRequest,
+    VisualSnapshotResponse,
     WeChatSearchRequest,
     WorkerItem,
 )
@@ -374,6 +384,151 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         token = hdrs.get("X-WeChat-Token") or hdrs.get("x-wechat-token") or ""
         proxy_url = (req.credentials.proxy_url if req.credentials and req.credentials.proxy_url else req.proxy_url) or settings.default_proxy
         return await search_wechat_accounts(req.query, token=token, cookies=cookies, proxy_url=proxy_url)
+
+    @app.post("/v1/visual/snapshot", response_model=VisualSnapshotResponse, dependencies=[Depends(verify_token)])
+    async def handle_visual_snapshot(req: VisualSnapshotRequest) -> VisualSnapshotResponse:
+        t0 = time.monotonic()
+        try:
+            clean_url = await validate_public_http_url(req.url)
+        except ValueError as exc:
+            return VisualSnapshotResponse(ok=False, error=str(exc), latency_ms=int((time.monotonic() - t0) * 1000))
+
+        headers = req.credentials.headers if req.credentials else None
+        cookies = req.credentials.cookies if req.credentials else ""
+        proxy_url = (req.credentials.proxy_url if req.credentials and req.credentials.proxy_url else req.proxy_url) or ""
+        min_level = req.min_level if req.min_level in {"L1", "L2", "L3a", "L3b"} else "L1"
+        max_level = "L3b" if settings.browser_enabled else ("L2" if settings.lightpanda_cdp_url else "L1")
+
+        try:
+            page = await fetch_with_escalation(
+                clean_url,
+                settings,
+                pool,
+                min_level=min_level,
+                max_level=max_level,
+                headers=headers,
+                cookies=cookies,
+                proxy_url=proxy_url,
+            )
+        except Exception as exc:
+            return VisualSnapshotResponse(ok=False, url=clean_url, error=f"抓取网页失败：{exc}", latency_ms=int((time.monotonic() - t0) * 1000))
+
+        if page.status_code >= 400 or page.blocked_reason:
+            hint = ""
+            if page.blocked_reason and settings.profile == "lite":
+                hint = "（目标网站开启了人机校验/JS 防护，可切换至标准模式或尝试直接订阅其原生 RSS）"
+            return VisualSnapshotResponse(
+                ok=False,
+                url=clean_url,
+                final_url=page.final_url or clean_url,
+                status_code=page.status_code,
+                level_used=page.level_used,
+                error=f"目标网页返回 HTTP {page.status_code} ({page.blocked_reason or 'error'}){hint}",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+
+        raw_html = page.html or ""
+        if len(raw_html) > 3 * 1024 * 1024:
+            raw_html = raw_html[: 3 * 1024 * 1024]
+        final_url = page.final_url or clean_url
+
+        warnings: list[str] = []
+        if page.needs_js and page.level_used == "L1":
+            warnings.append("检测到该页面可能依赖前端 JS 动态渲染；若画布内容不完整，可启用 L2/L3 渲染引擎或使用伴侣扩展推送。")
+
+        def _process_snapshot() -> tuple[str, str, str, str, dict[str, dict[str, str]], list[WorkerItem], str]:
+            title, desc = extract_page_metadata(raw_html, final_url)
+            snap_html = sanitize_visual_snapshot(raw_html, final_url)
+            sug_sel = ""
+            sug_fields: dict[str, dict[str, str]] = {}
+            sug_items: list[WorkerItem] = []
+            sug_yaml = ""
+            if req.auto_suggest:
+                guess = _detect_dom_article_cluster(raw_html)
+                if guess and guess.get("item_selector"):
+                    sug_sel = str(guess["item_selector"])
+                    sug_fields = dict(guess.get("fields") or {})
+                    sug_items, sug_yaml, _ = build_visual_recipe_and_extract(
+                        url=clean_url,
+                        final_url=final_url,
+                        raw_html=raw_html,
+                        item_selector=sug_sel,
+                        fields=sug_fields,
+                        name=title,
+                        description=desc,
+                        level_used=page.level_used,
+                    )
+            return title, desc, snap_html, sug_sel, sug_fields, sug_items, sug_yaml
+
+        title, desc, snap_html, sug_sel, sug_fields, sug_items, sug_yaml = await asyncio.to_thread(_process_snapshot)
+        return VisualSnapshotResponse(
+            ok=True,
+            url=clean_url,
+            final_url=final_url,
+            title=title,
+            description=desc,
+            level_used=page.level_used,
+            status_code=page.status_code,
+            snapshot_html=snap_html,
+            raw_html=raw_html,
+            suggested_item_selector=sug_sel,
+            suggested_fields=sug_fields,
+            suggested_items=sug_items[:25],
+            suggested_recipe_yaml=sug_yaml,
+            warnings=warnings,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+
+    @app.post("/v1/visual/extract", response_model=VisualExtractResponse, dependencies=[Depends(verify_token)])
+    async def handle_visual_extract(req: VisualExtractRequest) -> VisualExtractResponse:
+        t0 = time.monotonic()
+        raw_html = req.raw_html or ""
+        final_url = req.final_url or req.url
+        level_used = req.level_used or "L1"
+
+        if not raw_html.strip():
+            try:
+                clean_url = await validate_public_http_url(req.url)
+                headers = req.credentials.headers if req.credentials else None
+                cookies = req.credentials.cookies if req.credentials else ""
+                proxy_url = (req.credentials.proxy_url if req.credentials and req.credentials.proxy_url else req.proxy_url) or ""
+                page = await fetch_with_escalation(
+                    clean_url,
+                    settings,
+                    pool,
+                    min_level=level_used if level_used in {"L1", "L2", "L3a", "L3b"} else "L1",
+                    max_level="L3b" if settings.browser_enabled else ("L2" if settings.lightpanda_cdp_url else "L1"),
+                    headers=headers,
+                    cookies=cookies,
+                    proxy_url=proxy_url,
+                )
+                raw_html = page.html or ""
+                final_url = page.final_url or clean_url
+                level_used = page.level_used
+            except Exception as exc:
+                return VisualExtractResponse(ok=False, error=f"重新拉取页面失败：{exc}", latency_ms=int((time.monotonic() - t0) * 1000))
+
+        items, recipe_yaml, warnings = await asyncio.to_thread(
+            build_visual_recipe_and_extract,
+            url=req.url,
+            final_url=final_url,
+            raw_html=raw_html,
+            item_selector=req.item_selector,
+            fields=req.fields,
+            name=req.name,
+            description=req.description,
+            level_used=level_used,
+            full_text=req.full_text,
+            proxy_media=req.proxy_media,
+            max_items=req.max_items,
+        )
+        return VisualExtractResponse(
+            ok=True,
+            items=items,
+            recipe_yaml=recipe_yaml,
+            warnings=warnings,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
 
     return app
 

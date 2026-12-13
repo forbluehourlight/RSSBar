@@ -213,6 +213,135 @@ def synthesize_heuristic_recipe(page: FetchedPage, *, full_text: bool = False, p
     return None
 
 
+UTILITY_CLASS_RE = re.compile(
+    r"^(?:flex|grid|block|inline|hidden|relative|absolute|fixed|sticky|container|wrapper|row|col|clearfix|"
+    r"m[trblxy]?-\d|p[trblxy]?-\d|w-|h-|min-|max-|text-|bg-|border|rounded|shadow|gap-|space-|items-|justify-|overflow-|z-|"
+    r"hover:|focus:|active:|sm:|md:|lg:|xl:|2xl:|dark:|group|peer)",
+    re.I,
+)
+ITEM_HINT_CLASS_RE = re.compile(
+    r"(?:item|card|post|entry|article|story|athing|box-row|list-item|news|feed|result|topic|thread|paper|blog|update)",
+    re.I,
+)
+DATE_TEXT_RE = re.compile(
+    r"(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}|\d{1,2}月\d{1,2}日|\d+\s*(?:秒|分钟|小时|天|周|月)前|\b\d+\s*(?:sec|min|hour|hr|day|week|h|m|d)s?\s*ago\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}\b)",
+    re.I,
+)
+AVATAR_HINT_RE = re.compile(r"(?:avatar|icon|logo|emoji|badge|favicon|sprite)", re.I)
+
+
+def _best_semantic_class(tag: Tag) -> str:
+    """Picks the most descriptive non-hash, non-utility CSS class on an element."""
+    raw = tag.get("class") or []
+    if isinstance(raw, str):
+        raw = raw.split()
+    valid = [
+        c
+        for c in raw
+        if c
+        and re.match(r"^[A-Za-z_-][A-Za-z0-9_-]*$", c)
+        and not HASH_CLASS_RE.match(c)
+        and not UTILITY_CLASS_RE.match(c)
+    ]
+    for c in valid:
+        if ITEM_HINT_CLASS_RE.search(c):
+            return c
+    if valid:
+        return valid[0]
+    return ""
+
+
+def _pick_primary_title_link(card: Tag) -> tuple[Tag | None, Tag | None]:
+    """Finds the most article-like (title_node, link_node) pair inside a card container."""
+    h = card.find(["h1", "h2", "h3", "h4"])
+    if h is not None:
+        h_a = h.find("a", href=True)
+        if h_a is not None and len(h_a.get_text(" ", strip=True)) >= 4:
+            return h_a, h_a
+        if card.name == "a" and card.get("href"):
+            return h, card
+        first_a = card.find("a", href=True)
+        if len(h.get_text(" ", strip=True)) >= 4:
+            return h, first_a
+
+    # Score candidate <a> links inside card: prefer longer descriptive titles, penalize user/tag/comment links!
+    best_a: Tag | None = None
+    best_s = -1.0
+    links = [card] if (card.name == "a" and card.get("href")) else card.find_all("a", href=True)
+    for a in links[:12]:
+        href = str(a.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        txt = " ".join(a.get_text(" ", strip=True).split())
+        if len(txt) < 4:
+            continue
+        s = min(len(txt), 100)
+        low_href = href.lower()
+        cls_str = " ".join(a.get("class") or []).lower()
+        if any(k in low_href for k in ("user?", "/user/", "/author/", "/tag/", "/category/", "vote?", "hide?", "from?site=", "item?id=")):
+            s -= 35
+        if any(k in cls_str for k in ("title", "headline", "u-url", "post-link", "article")):
+            s += 40
+        p = a.parent
+        if isinstance(p, Tag):
+            pcls = " ".join(p.get("class") or []).lower()
+            if p.name in ("h1", "h2", "h3", "h4") or any(k in pcls for k in ("title", "headline", "titleline")):
+                s += 45
+        if s > best_s:
+            best_s = s
+            best_a = a
+    return best_a, best_a
+
+
+def _relative_selector_for(card: Tag, target: Tag) -> str:
+    """Computes a clean CSS selector for `target` relative to `card` (avoiding hash/utility classes & tbody)."""
+    if target is card:
+        return "."
+    tcls = _best_semantic_class(target)
+    # Try simple tag.class first
+    if tcls:
+        cand = f"{target.name}.{tcls}"
+        try:
+            if card.select_one(cand) is target:
+                return cand
+        except Exception:
+            pass
+    # Try parent.class > tag or parent tag
+    parent = target.parent
+    if isinstance(parent, Tag) and parent is not card and parent.name not in ("tbody", "thead"):
+        pcls = _best_semantic_class(parent)
+        if pcls:
+            cand = f"{parent.name}.{pcls} {target.name}"
+            try:
+                if card.select_one(cand) is target:
+                    return cand
+            except Exception:
+                pass
+        if parent.name in ("h1", "h2", "h3", "h4"):
+            cand = f"{parent.name} {target.name}"
+            try:
+                if card.select_one(cand) is target:
+                    return cand
+            except Exception:
+                pass
+    # Try bare tag if unique match as first occurrence
+    try:
+        if card.select_one(target.name) is target:
+            return target.name
+    except Exception:
+        pass
+    # Fallback 2-level path
+    parts: list[str] = []
+    cur: Any = target
+    while isinstance(cur, Tag) and cur is not card and len(parts) < 3:
+        if cur.name not in ("tbody", "thead"):
+            c = _best_semantic_class(cur)
+            parts.append(f"{cur.name}.{c}" if c else cur.name)
+        cur = cur.parent
+    parts.reverse()
+    return " ".join(parts) or target.name
+
+
 def _detect_dom_article_cluster(html: str) -> dict[str, Any] | None:
     if not html:
         return None
@@ -221,55 +350,63 @@ def _detect_dom_article_cluster(html: str) -> dict[str, Any] | None:
         bad.decompose()
 
     groups: dict[tuple[int, str, str], list[Tag]] = defaultdict(list)
-    for el in soup.find_all(["article", "li", "div", "tr", "section"]):
+    for el in soup.find_all(["article", "li", "div", "tr", "section", "a"]):
         if not isinstance(el, Tag) or el.parent is None:
             continue
-        cls = el.get("class") or []
-        first_c = cls[0] if isinstance(cls, list) and cls else ""
-        groups[(id(el.parent), el.name, first_c)].append(el)
+        if el.name == "a" and not el.get("href"):
+            continue
+        sem_c = _best_semantic_class(el)
+        groups[(id(el.parent), el.name, sem_c)].append(el)
 
     best_score = 0.0
     best_group: list[Tag] = []
     best_sel = ""
 
-    for (_, tag_name, first_c), members in groups.items():
+    for (_, tag_name, sem_c), members in groups.items():
         if len(members) < 2:
             continue
         valid_cards = 0
         heading_cards = 0
         total_title_len = 0
-        for m in members[:15]:
-            a = m.find("a", href=True)
-            if not a:
+        distinct_titles: set[str] = set()
+        for m in members[:20]:
+            t_node, l_node = _pick_primary_title_link(m)
+            if t_node is None or l_node is None:
                 continue
-            href = str(a.get("href") or "")
-            if not href or href.startswith("#") or href.startswith("javascript:"):
-                continue
-            h = m.find(["h1", "h2", "h3", "h4"])
-            txt = (h or a).get_text(" ", strip=True)
+            txt = " ".join(t_node.get_text(" ", strip=True).split())
             if len(txt) >= 8:
                 valid_cards += 1
                 total_title_len += min(len(txt), 120)
-                if h is not None:
+                distinct_titles.add(txt.lower())
+                if m.find(["h1", "h2", "h3", "h4"]) is not None:
                     heading_cards += 1
 
-        if valid_cards < 2:
+        if valid_cards < 2 or len(distinct_titles) < 2:
             continue
 
         avg_len = total_title_len / valid_cards
-        score = valid_cards * 2.0 + heading_cards * 3.0 + (avg_len / 20.0)
+        score = valid_cards * 2.2 + heading_cards * 3.0 + (avg_len / 14.0)
         if tag_name == "article":
-            score += 8.0
+            score += 10.0
         elif tag_name == "li":
-            score += 2.0
-        # Penalize giant wrapper containers containing nested articles
+            score += 3.0
+        if sem_c and ITEM_HINT_CLASS_RE.search(sem_c):
+            score += 9.0
+        if tag_name == "tr" and not sem_c:
+            score *= 0.45  # generic table rows without semantic class often wrap layout/subtext
+        if tag_name == "a" and not (sem_c and ITEM_HINT_CLASS_RE.search(sem_c)):
+            # Bare <a> lists are only preferred when each <a> acts like a rich card (contains heading/p/img)
+            if not any(m.find(["h1", "h2", "h3", "h4", "p", "img"]) for m in members[:3]):
+                score *= 0.35
+        # Penalize giant wrapper containers containing nested articles or many links
         if any(len(m.find_all("a", href=True)) > 15 for m in members[:3]):
-            score *= 0.2
+            score *= 0.15
 
-        if score > best_score:
+        cand_sel = _make_group_selector(members[0], tag_name, sem_c)
+        if score > best_score and cand_sel:
             best_score = score
             best_group = members
-            best_sel = _make_group_selector(members[0], tag_name, first_c)
+            best_sel = cand_sel
 
     if not best_group or not best_sel:
         return None
@@ -277,28 +414,54 @@ def _detect_dom_article_cluster(html: str) -> dict[str, Any] | None:
     sample = best_group[min(1, len(best_group) - 1)]
     fields: dict[str, dict[str, str]] = {}
 
-    h = sample.find(["h1", "h2", "h3", "h4"])
-    if h is not None:
-        h_a = h.find("a", href=True)
-        if h_a is not None:
-            fields["title"] = {"path": f"{h.name} a"}
-            fields["link"] = {"path": f"{h.name} a", "attr": "href"}
-        else:
-            fields["title"] = {"path": h.name}
-            fields["link"] = {"path": "a", "attr": "href"}
+    t_node, l_node = _pick_primary_title_link(sample)
+    if t_node is not None:
+        t_sel = _relative_selector_for(sample, t_node)
+        fields["title"] = {"path": t_sel}
+        if l_node is not None:
+            l_sel = _relative_selector_for(sample, l_node)
+            fields["link"] = {"path": l_sel, "attr": "href"}
     else:
         fields["title"] = {"path": "a"}
         fields["link"] = {"path": "a", "attr": "href"}
 
-    p = sample.find("p")
-    if p is not None and len(p.get_text(strip=True)) >= 15:
-        fields["summary"] = {"path": "p"}
+    # Summary: prefer <p> with descriptive text distinct from title
+    title_txt = " ".join(t_node.get_text(" ", strip=True).split()) if t_node else ""
+    for p in sample.find_all("p"):
+        ptxt = " ".join(p.get_text(" ", strip=True).split())
+        if len(ptxt) >= 18 and ptxt != title_txt:
+            fields["summary"] = {"path": _relative_selector_for(sample, p)}
+            break
+
+    # Date: <time> first, else small <span>/<div> matching date patterns
     tm = sample.find("time")
     if tm is not None:
-        fields["published_at"] = {"path": "time", "attr": "datetime"} if tm.get("datetime") else {"path": "time"}
-    img = sample.find("img", src=True)
-    if img is not None:
-        fields["image"] = {"path": "img", "attr": "src"}
+        t_path = _relative_selector_for(sample, tm)
+        fields["published_at"] = {"path": t_path, "attr": "datetime"} if tm.get("datetime") else {"path": t_path}
+    else:
+        for cand_d in sample.find_all(["span", "div", "small", "em"]):
+            if cand_d is t_node or (t_node is not None and cand_d in t_node.parents):
+                continue
+            dtxt = " ".join(cand_d.get_text(" ", strip=True).split())
+            if 4 <= len(dtxt) <= 42 and DATE_TEXT_RE.search(dtxt):
+                fields["published_at"] = {"path": _relative_selector_for(sample, cand_d)}
+                break
+
+    # Image: prefer non-avatar content image (supporting src, data-src, data-original, srcset)
+    for img in sample.find_all("img"):
+        src_hint = " ".join(
+            str(img.get(k) or "") for k in ("src", "data-src", "data-original", "data-lazy-src", "class", "alt")
+        )
+        if AVATAR_HINT_RE.search(src_hint):
+            continue
+        # Skip tiny icons (<= 32px explicit width/height)
+        w = str(img.get("width") or "").rstrip("px")
+        if w.isdigit() and int(w) <= 32:
+            continue
+        has_img_url = any(img.get(k) for k in ("data-src", "data-original", "data-lazy-src", "srcset", "src"))
+        if has_img_url:
+            fields["image"] = {"path": _relative_selector_for(sample, img)}
+            break
 
     return {"item_selector": best_sel, "fields": fields}
 
@@ -306,14 +469,25 @@ def _detect_dom_article_cluster(html: str) -> dict[str, Any] | None:
 def _make_group_selector(sample: Tag, tag_name: str, first_c: str) -> str:
     parent = sample.parent
     prefix = ""
-    if isinstance(parent, Tag) and parent.name not in {"body", "html", "[document]"}:
-        pid = parent.get("id")
-        if pid and isinstance(pid, str) and not HASH_CLASS_RE.match(pid):
-            prefix = f"#{pid} > "
-        else:
-            pcls = semantic_classes(parent)
-            if pcls:
-                prefix = f"{parent.name}.{pcls[0]} > "
+    # Skip auto-inserted table wrappers like <tbody> so browser DOM & lxml selectors stay 100% consistent!
+    while isinstance(parent, Tag) and parent.name in ("tbody", "thead"):
+        parent = parent.parent
+    # Prefer nearest ancestor #id within 2 levels (prevents leaking into unrelated sidebar lists sharing a class name!)
+    anc: Any = parent
+    for hops in range(2):
+        if not isinstance(anc, Tag) or anc.name in {"body", "html", "[document]"}:
+            break
+        aid = anc.get("id")
+        if aid and isinstance(aid, str) and re.match(r"^[A-Za-z_-][A-Za-z0-9_-]*$", aid) and not HASH_CLASS_RE.match(aid):
+            comb = " > " if (hops == 0 and sample.parent is anc) else " "
+            prefix = f"#{aid}{comb}"
+            break
+        anc = anc.parent
+    if not prefix and isinstance(parent, Tag) and parent.name not in {"body", "html", "[document]"}:
+        pcls = _best_semantic_class(parent)
+        if pcls:
+            comb = " " if sample.parent is not parent else " > "
+            prefix = f"{parent.name}.{pcls}{comb}"
     if first_c and re.match(r"^[A-Za-z_-][A-Za-z0-9_-]*$", first_c):
         return f"{prefix}{tag_name}.{first_c}"
     return f"{prefix}{tag_name}"

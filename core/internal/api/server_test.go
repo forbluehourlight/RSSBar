@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/forbluehourlight/RSSBar/core/internal/config"
 	"github.com/forbluehourlight/RSSBar/core/internal/crypto"
@@ -462,5 +463,157 @@ func TestPanelHTTPSOnlyAndProxySecretEnforcement(t *testing.T) {
 	}
 	if len(st.HourlyActivity) != 12 {
 		t.Fatalf("expected 12 hourly activity buckets, got %d", len(st.HourlyActivity))
+	}
+}
+
+func TestVisualCustomSubscriptionFlow(t *testing.T) {
+	tmpDir := t.TempDir()
+	mockWorker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/visual/snapshot":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":            true,
+				"url":           "https://portal.example.org/news",
+				"final_url":     "https://portal.example.org/news",
+				"title":         "Example Tech Portal",
+				"description":   "Curated tech articles",
+				"level_used":    "L1",
+				"status_code":   200,
+				"snapshot_html": `<!doctype html><html><body><article class="card"><h2><a href="https://portal.example.org/p/1">First Visual Article</a></h2><img src="http://img.example.org/pic.jpg" /></article></body></html>`,
+				"raw_html":      `<article class="card"><h2><a href="/p/1">First Visual Article</a></h2></article>`,
+				"suggested_item_selector": "article.card",
+				"suggested_fields": map[string]map[string]string{
+					"title": {"path": "h2 a"},
+					"link":  {"path": "h2 a", "attr": "href"},
+				},
+				"suggested_items": []map[string]any{
+					{
+						"guid":          "https://portal.example.org/p/1",
+						"canonical_url": "https://portal.example.org/p/1",
+						"title":         "First Visual Article",
+						"summary":       "Picked visually in the canvas.",
+						"published_at":  "2026-12-13T10:00:00Z",
+					},
+				},
+				"suggested_recipe_yaml": "id: portal\nversion: 1\nmatch:\n  url: https://portal.example.org/news\nextract:\n  strategy: adaptive_dom\n  item_selector: article.card\n",
+			})
+		case "/v1/visual/extract":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["raw_html"] == "" {
+				t.Errorf("expected cached raw_html to be forwarded to worker /v1/visual/extract")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"items": []map[string]any{
+					{
+						"guid":          "https://portal.example.org/p/1",
+						"canonical_url": "https://portal.example.org/p/1",
+						"title":         "First Visual Article",
+						"summary":       "Picked visually in the canvas.",
+						"published_at":  "2026-12-13T10:00:00Z",
+					},
+				},
+				"recipe_yaml": "id: portal\nversion: 1\nmatch:\n  url: https://portal.example.org/news\nfetch:\n  min_level: L1\nextract:\n  strategy: adaptive_dom\n  item_selector: article.card\n  fields:\n    title:\n      path: h2 a\n    link:\n      path: h2 a\n      attr: href\n",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockWorker.Close()
+
+	cfg := config.Load()
+	cfg.PublicURL = "https://rss.visual-test.org"
+	cfg.PanelHTTPSOnly = false
+	cfg.AdminToken = "visual-admin-token"
+	cfg.SecretKey = "visual-vault-secret"
+	cfg.MediaCacheDir = tmpDir
+	cfg.SchedulerEnabled = false
+
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	vault := crypto.NewVault(cfg.SecretKey)
+	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
+	l0 := ingest.NewL0Fetcher()
+	smtpSrv := ingest.NewNewsletterServer(store, ":0", "in.visual-test.org")
+	wc := workerclient.New(mockWorker.URL, "", 5*time.Second)
+	sched := scheduler.New(cfg, store, vault, l0, wc)
+	pm := plugin.NewManager(tmpDir)
+
+	srv := NewServer(cfg, store, vault, mp, l0, smtpSrv, wc, sched, pm, nil)
+	handler := srv.Handler()
+
+	// 1. POST /api/v1/visual/snapshot
+	snapReqBody, _ := json.Marshal(map[string]any{"url": "https://portal.example.org/news"})
+	snapReq := httptest.NewRequest("POST", "/api/v1/visual/snapshot", bytes.NewReader(snapReqBody))
+	snapReq.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	snapReq.Header.Set("Content-Type", "application/json")
+	snapRR := httptest.NewRecorder()
+	handler.ServeHTTP(snapRR, snapReq)
+	if snapRR.Code != http.StatusOK {
+		t.Fatalf("visual snapshot failed: %d %s", snapRR.Code, snapRR.Body.String())
+	}
+	var snapOut struct {
+		OK              bool   `json:"ok"`
+		SessionID       string `json:"session_id"`
+		FrameURL        string `json:"frame_url"`
+		SuggestedRSSXML string `json:"suggested_rss_xml"`
+	}
+	if err := json.Unmarshal(snapRR.Body.Bytes(), &snapOut); err != nil || !snapOut.OK || snapOut.SessionID == "" {
+		t.Fatalf("unexpected snapshot response: %s", snapRR.Body.String())
+	}
+	if !strings.Contains(snapOut.SuggestedRSSXML, "<rss") || !strings.Contains(snapOut.SuggestedRSSXML, "First Visual Article") {
+		t.Fatalf("expected valid suggested RSS 2.0 XML, got: %s", snapOut.SuggestedRSSXML)
+	}
+
+	// 2. GET /api/v1/visual/frame/{id} must enforce script-src 'none' & X-Frame-Options: SAMEORIGIN
+	frameReq := httptest.NewRequest("GET", snapOut.FrameURL, nil)
+	frameRR := httptest.NewRecorder()
+	handler.ServeHTTP(frameRR, frameReq)
+	if frameRR.Code != http.StatusOK {
+		t.Fatalf("visual frame failed: %d", frameRR.Code)
+	}
+	if frameRR.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
+		t.Fatalf("expected X-Frame-Options: SAMEORIGIN on visual frame, got %q", frameRR.Header().Get("X-Frame-Options"))
+	}
+	csp := frameRR.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'none'") || !strings.Contains(csp, "frame-ancestors 'self'") {
+		t.Fatalf("expected strict script-free CSP on visual frame, got %q", csp)
+	}
+	if !strings.Contains(frameRR.Body.String(), "First Visual Article") {
+		t.Fatalf("visual frame missing expected HTML content")
+	}
+
+	// 3. POST /api/v1/visual/preview returns server-verified items, recipe_yaml, and RSS 2.0 XML
+	prevBody, _ := json.Marshal(map[string]any{
+		"session_id":    snapOut.SessionID,
+		"item_selector": "article.card",
+		"fields":        map[string]map[string]string{"title": {"path": "h2 a"}},
+	})
+	prevReq := httptest.NewRequest("POST", "/api/v1/visual/preview", bytes.NewReader(prevBody))
+	prevReq.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	prevReq.Header.Set("Content-Type", "application/json")
+	prevRR := httptest.NewRecorder()
+	handler.ServeHTTP(prevRR, prevReq)
+	if prevRR.Code != http.StatusOK {
+		t.Fatalf("visual preview failed: %d %s", prevRR.Code, prevRR.Body.String())
+	}
+	var prevOut struct {
+		OK         bool                        `json:"ok"`
+		Items      []workerclient.WorkerItem   `json:"items"`
+		RecipeYAML string                      `json:"recipe_yaml"`
+		RSSXML     string                      `json:"rss_xml"`
+	}
+	if err := json.Unmarshal(prevRR.Body.Bytes(), &prevOut); err != nil || !prevOut.OK || len(prevOut.Items) != 1 {
+		t.Fatalf("unexpected visual preview response: %s", prevRR.Body.String())
+	}
+	if !strings.Contains(prevOut.RSSXML, "<rss") || !strings.Contains(prevOut.RSSXML, "First Visual Article") {
+		t.Fatalf("expected valid RSS 2.0 XML in preview response, got: %s", prevOut.RSSXML)
 	}
 }

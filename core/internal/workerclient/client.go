@@ -209,6 +209,60 @@ type WeChatSearchResponse struct {
 	Accounts    []WeChatAccountInfo `json:"accounts"`
 }
 
+// VisualSnapshotRequest fetches & sanitizes a target web page for visual element picking.
+type VisualSnapshotRequest struct {
+	URL         string                `json:"url"`
+	MinLevel    string                `json:"min_level,omitempty"`
+	Credentials *db.CredentialPayload `json:"credentials,omitempty"`
+	ProxyURL    string                `json:"proxy_url,omitempty"`
+	AutoSuggest bool                  `json:"auto_suggest"`
+}
+
+type VisualSnapshotResponse struct {
+	OK                    bool                         `json:"ok"`
+	URL                   string                       `json:"url"`
+	FinalURL              string                       `json:"final_url"`
+	Title                 string                       `json:"title"`
+	Description           string                       `json:"description"`
+	LevelUsed             string                       `json:"level_used"`
+	StatusCode            int                          `json:"status_code"`
+	SnapshotHTML          string                       `json:"snapshot_html"`
+	RawHTML               string                       `json:"raw_html"`
+	SuggestedItemSelector string                       `json:"suggested_item_selector,omitempty"`
+	SuggestedFields       map[string]map[string]string `json:"suggested_fields,omitempty"`
+	SuggestedItems        []WorkerItem                 `json:"suggested_items,omitempty"`
+	SuggestedRecipeYAML   string                       `json:"suggested_recipe_yaml,omitempty"`
+	Warnings              []string                     `json:"warnings,omitempty"`
+	Error                 string                       `json:"error,omitempty"`
+	LatencyMs             int64                        `json:"latency_ms"`
+}
+
+// VisualExtractRequest evaluates user-selected CSS selectors against raw HTML and builds a fingerprinted recipe.
+type VisualExtractRequest struct {
+	URL          string                       `json:"url"`
+	FinalURL     string                       `json:"final_url,omitempty"`
+	RawHTML      string                       `json:"raw_html,omitempty"`
+	Name         string                       `json:"name,omitempty"`
+	Description  string                       `json:"description,omitempty"`
+	LevelUsed    string                       `json:"level_used,omitempty"`
+	ItemSelector string                       `json:"item_selector"`
+	Fields       map[string]map[string]string `json:"fields"`
+	FullText     bool                         `json:"full_text"`
+	ProxyMedia   bool                         `json:"proxy_media"`
+	MaxItems     int                          `json:"max_items,omitempty"`
+	Credentials  *db.CredentialPayload        `json:"credentials,omitempty"`
+	ProxyURL     string                       `json:"proxy_url,omitempty"`
+}
+
+type VisualExtractResponse struct {
+	OK         bool         `json:"ok"`
+	Items      []WorkerItem `json:"items"`
+	RecipeYAML string       `json:"recipe_yaml"`
+	Warnings   []string     `json:"warnings,omitempty"`
+	Error      string       `json:"error,omitempty"`
+	LatencyMs  int64        `json:"latency_ms"`
+}
+
 // HealthResponse reflects worker capabilities & active escalation tiers.
 type HealthResponse struct {
 	Status          string         `json:"status"`
@@ -290,6 +344,22 @@ func (c *Client) FullTextBatch(ctx context.Context, req BatchFullTextRequest) (*
 func (c *Client) WeChatSearch(ctx context.Context, req WeChatSearchRequest) (*WeChatSearchResponse, error) {
 	var resp WeChatSearchResponse
 	if err := c.postJSON(ctx, "/v1/social/wechat/search", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) VisualSnapshot(ctx context.Context, req VisualSnapshotRequest) (*VisualSnapshotResponse, error) {
+	var resp VisualSnapshotResponse
+	if err := c.postJSON(ctx, "/v1/visual/snapshot", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) VisualExtract(ctx context.Context, req VisualExtractRequest) (*VisualExtractResponse, error) {
+	var resp VisualExtractResponse
+	if err := c.postJSON(ctx, "/v1/visual/extract", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

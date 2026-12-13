@@ -128,6 +128,58 @@ class WeChatSearchRequest(BaseModel):
     proxy_url: str = ""
 
 
+class VisualSnapshotRequest(BaseModel):
+    url: str
+    min_level: str = "L1"
+    credentials: Optional[CredentialPayload] = None
+    proxy_url: str = ""
+    auto_suggest: bool = True
+
+
+class VisualSnapshotResponse(BaseModel):
+    ok: bool = True
+    url: str = ""
+    final_url: str = ""
+    title: str = ""
+    description: str = ""
+    level_used: str = "L1"
+    status_code: int = 200
+    snapshot_html: str = ""
+    raw_html: str = ""
+    suggested_item_selector: str = ""
+    suggested_fields: dict[str, dict[str, str]] = Field(default_factory=dict)
+    suggested_items: list[WorkerItem] = Field(default_factory=list)
+    suggested_recipe_yaml: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    error: str = ""
+    latency_ms: int = 0
+
+
+class VisualExtractRequest(BaseModel):
+    url: str
+    final_url: str = ""
+    raw_html: str = ""
+    name: str = ""
+    description: str = ""
+    level_used: str = "L1"
+    item_selector: str
+    fields: dict[str, dict[str, str]] = Field(default_factory=dict)
+    full_text: bool = False
+    proxy_media: bool = True
+    max_items: int = 30
+    credentials: Optional[CredentialPayload] = None
+    proxy_url: str = ""
+
+
+class VisualExtractResponse(BaseModel):
+    ok: bool = True
+    items: list[WorkerItem] = Field(default_factory=list)
+    recipe_yaml: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    error: str = ""
+    latency_ms: int = 0
+
+
 class HealthResponse(BaseModel):
     status: str = "ok"
     profile: str = "lite"

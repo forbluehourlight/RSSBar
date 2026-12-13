@@ -167,7 +167,10 @@ def compute_recipe_fingerprints(html: str, recipe_dict: dict[str, Any]) -> dict[
         return recipe_dict
 
     soup = BeautifulSoup(html, "lxml")
-    nodes = soup.select(item_sel)
+    try:
+        nodes = soup.select(item_sel)
+    except Exception:
+        return recipe_dict
     if not nodes:
         return recipe_dict
 
@@ -179,10 +182,16 @@ def compute_recipe_fingerprints(html: str, recipe_dict: dict[str, Any]) -> dict[
     for fname, rule in fields.items():
         if not isinstance(rule, dict):
             continue
-        sel = rule.get("path", "")
+        sel = (rule.get("path") or "").strip()
         if not sel:
             continue
-        found = sample_node.select_one(sel)
+        if sel in (".", ":scope"):
+            fps[fname] = compute_element_fingerprint(sample_node, group_size=1)
+            continue
+        try:
+            found = sample_node.select_one(sel)
+        except Exception:
+            found = None
         if found:
             fps[fname] = compute_element_fingerprint(found, group_size=1)
 
@@ -306,7 +315,13 @@ def _extract_adaptive_dom(
     fingerprints = extract.get("fingerprints") or {}
 
     soup = BeautifulSoup(page.html, "lxml")
-    nodes = soup.select(item_sel) if item_sel else []
+    nodes: list[Tag] = []
+    if item_sel:
+        try:
+            nodes = soup.select(item_sel)
+        except Exception as exc:
+            logger.warning("Invalid CSS item_selector %r: %s", item_sel, exc)
+            nodes = []
     relocated = False
 
     # Adaptive Structural Fingerprinting Fallback!
@@ -323,41 +338,57 @@ def _extract_adaptive_dom(
                 )
 
     out: list[WorkerItem] = []
+    seen_keys: set[tuple[str, str]] = set()
     for node in nodes:
         title = _extract_dom_field(node, fields.get("title"), fingerprints.get("title"))
         link = _extract_dom_field(node, fields.get("link"), fingerprints.get("link"), prefer_href=True)
-        # Smart resilience: if field selectors also broke during relocation, fall back to primary <a> / heading inside node
+        # If link wasn't explicitly set or missed, try extracting href directly from the title rule's node first.
+        if not link and isinstance(fields.get("title"), dict):
+            link = _extract_dom_field(node, fields.get("title"), fingerprints.get("title"), prefer_href=True)
+        # Smart resilience: if field selectors also broke during relocation, fall back to primary heading / <a> inside node
         if not title:
             h = node.find(["h1", "h2", "h3", "h4"]) or node.find("a", href=True)
             if h:
                 title = " ".join(h.get_text(" ", strip=True).split())
         if not link:
-            a = node if node.name == "a" and node.get("href") else node.find("a", href=True)
-            if a and a.get("href"):
-                link = str(a["href"])
+            link = _extract_best_link_url(node, node)
 
+        title = (title or "").strip()
         if not title:
             continue
         if link:
-            link = urljoin(base_url, link)
+            link = _resolve_clean_url(base_url, link)
 
-        summary = _extract_dom_field(node, fields.get("summary"), fingerprints.get("summary"))
-        author = _extract_dom_field(node, fields.get("author"), fingerprints.get("author"))
+        dedup_key = (link.lower(), title.lower())
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        summary = _extract_dom_field(node, fields.get("summary"), fingerprints.get("summary")).strip()
+        author = _extract_dom_field(node, fields.get("author"), fingerprints.get("author")).strip()
         image = _extract_dom_field(node, fields.get("image"), fingerprints.get("image"), prefer_src=True)
         if image:
-            image = urljoin(base_url, image)
-        pub_raw = _extract_dom_field(node, fields.get("published_at"), fingerprints.get("published_at"))
+            image = _resolve_clean_url(base_url, image)
+        pub_raw = _extract_dom_field(node, fields.get("published_at"), fingerprints.get("published_at"), prefer_date=True)
         pub_iso = _normalize_date(pub_raw)
+
+        # Build clean, XSS-safe HTML body combining cover image (when selected) + summary text.
+        html_parts: list[str] = []
+        if image:
+            html_parts.append(f'<p><img src="{html_lib.escape(image, quote=True)}" alt="{html_lib.escape(title, quote=True)}" /></p>')
+        if summary:
+            html_parts.append(f"<p>{html_lib.escape(summary)}</p>")
+        content_html = "\n".join(html_parts)
 
         out.append(
             WorkerItem(
                 guid=link or title,
                 canonical_url=link,
-                title=title.strip(),
-                author=author.strip(),
-                summary=summary.strip(),
-                content_html=summary,
-                content_text=_strip_text(summary),
+                title=title,
+                author=author,
+                summary=summary,
+                content_html=content_html,
+                content_text=summary or title,
                 image_url=image,
                 published_at=pub_iso,
             )
@@ -367,6 +398,179 @@ def _extract_adaptive_dom(
     return out, relocated, recipe_dict
 
 
+_BG_URL_RE = re.compile(r"""url\(\s*['"]?([^'")\s]+)['"]?\s*\)""", re.I)
+_LAZY_IMG_ATTRS = (
+    "data-src",
+    "data-original",
+    "data-lazy-src",
+    "data-actualsrc",
+    "data-echo",
+    "data-url",
+    "data-img",
+    "data-image",
+    "data-hi-res-src",
+)
+_IMG_PLACEHOLDER_PATTERNS = (
+    "data:image/svg",
+    "data:image/gif;base64,r0lgod",
+    "blank.gif",
+    "spacer.gif",
+    "transparent.png",
+    "pixel.gif",
+    "1x1.",
+)
+
+
+def _is_placeholder_image(val: str) -> bool:
+    low = (val or "").strip().lower()
+    if not low or low.startswith("javascript:") or low == "#":
+        return True
+    return any(p in low for p in _IMG_PLACEHOLDER_PATTERNS)
+
+
+def _pick_from_srcset(srcset: str) -> str:
+    """Picks the highest-resolution valid URL from an HTML srcset / data-srcset string."""
+    best_url = ""
+    best_score = -1.0
+    for part in (srcset or "").split(","):
+        toks = part.strip().split()
+        if not toks:
+            continue
+        u = toks[0].strip()
+        if _is_placeholder_image(u):
+            continue
+        score = 1.0
+        if len(toks) > 1:
+            desc = toks[1].lower()
+            m = re.match(r"^(\d+(?:\.\d+)?)(w|x)$", desc)
+            if m:
+                val = float(m.group(1))
+                score = val if m.group(2) == "w" else val * 1000.0
+        if score >= best_score:
+            best_score = score
+            best_url = u
+    return best_url
+
+
+def _resolve_clean_url(base_url: str, raw: str) -> str:
+    s = (raw or "").strip()
+    if not s or s.startswith(("javascript:", "mailto:", "tel:", "#")):
+        return ""
+    if s.startswith("data:"):
+        return ""
+    return urljoin(base_url, s)
+
+
+def _extract_best_link_url(target: Tag, container: Tag, attr: str = "") -> str:
+    if attr and attr != "href":
+        v = target.get(attr)
+        if v:
+            s = " ".join(v) if isinstance(v, list) else str(v)
+            s = s.strip()
+            if s and not s.startswith(("javascript:", "#")):
+                return s
+    # 1. Target itself has href
+    href = target.get("href")
+    if href:
+        s = str(href).strip()
+        if s and not s.startswith(("javascript:", "#")):
+            return s
+    # 2. Descendant <a href> inside target
+    for a in target.find_all("a", href=True):
+        s = str(a.get("href") or "").strip()
+        if s and not s.startswith(("javascript:", "#")):
+            return s
+    # 3. Ancestor <a href> walking up to container (inclusive)
+    cur: Any = target.parent
+    while isinstance(cur, Tag):
+        if cur.name == "a" and cur.get("href"):
+            s = str(cur.get("href") or "").strip()
+            if s and not s.startswith(("javascript:", "#")):
+                return s
+        if cur is container:
+            break
+        cur = cur.parent
+    return ""
+
+
+def _extract_best_image_url(target: Tag, attr: str = "") -> str:
+    # If caller specified a non-src attribute explicitly (e.g. data-cover), honor it first if valid.
+    if attr and attr not in ("src", "srcset", "style"):
+        v = target.get(attr)
+        if v:
+            s = str(v).strip()
+            if not _is_placeholder_image(s):
+                return s
+
+    # Collect candidate image nodes: target itself, plus inner <source> / <img> if target is <picture>/<a>/<figure>/<div>.
+    candidates: list[Tag] = [target]
+    if target.name != "img":
+        inner_img = target.find("img")
+        if isinstance(inner_img, Tag):
+            candidates.append(inner_img)
+        for src_tag in target.find_all("source"):
+            if isinstance(src_tag, Tag):
+                candidates.append(src_tag)
+
+    for el in candidates:
+        # 1. Lazy-load attributes take priority over placeholder src!
+        for la in _LAZY_IMG_ATTRS:
+            val = el.get(la)
+            if val:
+                s = str(val).strip()
+                if not _is_placeholder_image(s):
+                    return s
+        # 2. data-srcset / srcset
+        for ss in ("data-srcset", "srcset"):
+            val = el.get(ss)
+            if val:
+                picked = _pick_from_srcset(str(val))
+                if picked:
+                    return picked
+        # 3. Standard src / poster
+        for std in ("src", "poster"):
+            val = el.get(std)
+            if val:
+                s = str(val).strip()
+                if not _is_placeholder_image(s):
+                    return s
+        # 4. Inline CSS background-image: url(...)
+        style = str(el.get("style") or "")
+        if "url(" in style.lower():
+            m = _BG_URL_RE.search(style)
+            if m and not _is_placeholder_image(m.group(1)):
+                return m.group(1).strip()
+    return ""
+
+
+def _extract_best_date_raw(target: Tag, attr: str = "") -> str:
+    if attr:
+        val = target.get(attr)
+        if val:
+            s = (" ".join(val) if isinstance(val, list) else str(val)).strip()
+            if s:
+                return s
+    for a in ("datetime", "data-time", "data-timestamp", "data-pubdate", "data-date", "content"):
+        val = target.get(a)
+        if val:
+            s = str(val).strip()
+            if s:
+                return s
+    # Check inner <time datetime="..."> if user clicked a wrapper around <time>
+    tm = target.find("time")
+    if isinstance(tm, Tag):
+        if tm.get("datetime"):
+            return str(tm.get("datetime")).strip()
+        txt = " ".join(tm.get_text(" ", strip=True).split())
+        if txt:
+            return txt
+    # Check title attribute if it looks like an ISO/full date while visible text is short
+    t_attr = str(target.get("title") or "").strip()
+    if t_attr and re.search(r"\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}", t_attr):
+        return t_attr
+    return " ".join(target.get_text(" ", strip=True).split())
+
+
 def _extract_dom_field(
     node: Tag,
     rule: Any,
@@ -374,6 +578,7 @@ def _extract_dom_field(
     *,
     prefer_href: bool = False,
     prefer_src: bool = False,
+    prefer_date: bool = False,
 ) -> str:
     if not isinstance(rule, dict):
         return ""
@@ -408,15 +613,17 @@ def _extract_dom_field(
     if target is None:
         return ""
 
-    if attr:
+    if prefer_href or attr == "href":
+        raw = _extract_best_link_url(target, node, attr=attr)
+    elif prefer_src or attr in ("src", "data-src", "srcset"):
+        raw = _extract_best_image_url(target, attr=attr)
+    elif prefer_date or attr == "datetime":
+        raw = _extract_best_date_raw(target, attr=attr)
+    elif attr:
         val = target.get(attr) or ""
         if isinstance(val, list):
             val = " ".join(val)
         raw = str(val).strip()
-    elif prefer_href and target.get("href"):
-        raw = str(target["href"]).strip()
-    elif prefer_src and (target.get("src") or target.get("data-src")):
-        raw = str(target.get("src") or target.get("data-src")).strip()
     else:
         raw = " ".join(target.get_text(" ", strip=True).split())
 
@@ -651,7 +858,17 @@ def _extract_sitemap_xml(page: FetchedPage, max_items: int) -> list[WorkerItem]:
 def _normalize_date(raw: str) -> str:
     if not raw:
         return ""
-    raw = raw.strip()
+    raw = " ".join(raw.strip().split())
+    # Strip common Chinese/English label prefixes (e.g. "发布于 2026-12-13", "Posted on Dec 13, 2026")
+    raw = re.sub(
+        r"^(?:发布于|发表于|更新于|发布时间|时间|日期|Published(?:\s+on)?|Updated(?:\s+on)?|Posted(?:\s+on)?|Date)\s*[:：]?\s*",
+        "",
+        raw,
+        flags=re.I,
+    ).strip()
+    if not raw:
+        return ""
+
     now = datetime.now(timezone.utc)
 
     # Unix epoch seconds or milliseconds
@@ -660,8 +877,8 @@ def _normalize_date(raw: str) -> str:
     if re.match(r"^\d{13}$", raw):
         return datetime.fromtimestamp(int(raw) / 1000.0, tz=timezone.utc).isoformat()
 
-    # Chinese absolute dates: 2026年12月10日 14:30
-    cn_abs = re.match(r"^(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?", raw)
+    # Chinese absolute dates (also works when embedded in noisy text like "2026年12月10日 14:30 · 科技")
+    cn_abs = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?", raw)
     if cn_abs:
         y, mo, d = int(cn_abs.group(1)), int(cn_abs.group(2)), int(cn_abs.group(3))
         hh = int(cn_abs.group(4) or 0)
@@ -672,41 +889,111 @@ def _normalize_date(raw: str) -> str:
         except ValueError:
             pass
 
-    # Chinese & English relative dates: "2小时前", "30分钟前", "3天前", "3 hours ago", "2 days ago"
-    rel_cn = re.match(r"^(\d+)\s*(秒|分钟|小时|天)前$", raw)
+    # Chinese month-day without year: "12月13日 14:30"
+    cn_md = re.search(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2}):(\d{2}))?", raw)
+    if cn_md:
+        mo, d = int(cn_md.group(1)), int(cn_md.group(2))
+        hh, mm = int(cn_md.group(3) or 0), int(cn_md.group(4) or 0)
+        try:
+            dt = datetime(now.year, mo, d, hh, mm, tzinfo=timezone.utc)
+            if dt > now + timedelta(days=7):
+                dt = dt.replace(year=now.year - 1)
+            return dt.isoformat()
+        except ValueError:
+            pass
+
+    # Chinese relative dates: "2小时前", "30分钟前", "3天前", "2周前", "1个月前"
+    rel_cn = re.search(r"(\d+)\s*(秒|分钟|小时|天|周|个月|月)前", raw)
     if rel_cn:
         n = int(rel_cn.group(1))
         unit = rel_cn.group(2)
-        delta = {"秒": timedelta(seconds=n), "分钟": timedelta(minutes=n), "小时": timedelta(hours=n), "天": timedelta(days=n)}[unit]
+        delta = {
+            "秒": timedelta(seconds=n),
+            "分钟": timedelta(minutes=n),
+            "小时": timedelta(hours=n),
+            "天": timedelta(days=n),
+            "周": timedelta(weeks=n),
+            "个月": timedelta(days=n * 30),
+            "月": timedelta(days=n * 30),
+        }[unit]
         return (now - delta).isoformat()
-    if raw in ("刚刚", "just now"):
-        return now.isoformat()
-    if raw.startswith("昨天"):
-        return (now - timedelta(days=1)).isoformat()
-    if raw.startswith("今天"):
+
+    if raw in ("刚刚", "just now") or "刚刚" in raw:
         return now.isoformat()
 
-    rel_en = re.match(r"^(\d+)\s*(second|minute|hour|day|week)s?\s+ago$", raw, re.I)
+    for kw, offset_days in (("今天", 0), ("昨天", 1), ("前天", 2), ("today", 0), ("yesterday", 1)):
+        if kw in raw.lower():
+            base_day = now - timedelta(days=offset_days)
+            tm = re.search(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", raw)
+            if tm:
+                try:
+                    return base_day.replace(
+                        hour=int(tm.group(1)), minute=int(tm.group(2)), second=int(tm.group(3) or 0), microsecond=0
+                    ).isoformat()
+                except ValueError:
+                    pass
+            return base_day.isoformat()
+
+    # English relative dates: "3 hours ago", "2d ago", "15m ago", "2 weeks ago"
+    rel_en = re.search(r"\b(\d+)\s*(second|sec|s|minute|min|m|hour|hr|h|day|d|week|wk|w|month|mo)s?\s*ago\b", raw, re.I)
     if rel_en:
         n = int(rel_en.group(1))
         u = rel_en.group(2).lower()
-        delta = {
-            "second": timedelta(seconds=n),
-            "minute": timedelta(minutes=n),
-            "hour": timedelta(hours=n),
-            "day": timedelta(days=n),
-            "week": timedelta(weeks=n),
-        }[u]
-        return (now - delta).isoformat()
+        unit_map = {
+            "second": timedelta(seconds=n), "sec": timedelta(seconds=n), "s": timedelta(seconds=n),
+            "minute": timedelta(minutes=n), "min": timedelta(minutes=n), "m": timedelta(minutes=n),
+            "hour": timedelta(hours=n), "hr": timedelta(hours=n), "h": timedelta(hours=n),
+            "day": timedelta(days=n), "d": timedelta(days=n),
+            "week": timedelta(weeks=n), "wk": timedelta(weeks=n), "w": timedelta(weeks=n),
+            "month": timedelta(days=n * 30), "mo": timedelta(days=n * 30),
+        }
+        return (now - unit_map[u]).isoformat()
 
-    try:
-        dt = dateparser.parse(raw)
-        if dt is not None:
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc).isoformat()
-    except Exception:
-        pass
+    # Numeric YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD (also when embedded in noisy text)
+    num_ymd = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:?\d{2})?)?", raw)
+    if num_ymd and not raw.endswith("Z") and len(raw) > 25:
+        # Let dateparser handle clean ISO strings directly; use extracted token for noisy strings
+        raw_slice = num_ymd.group(0).replace(".", "-")
+        try:
+            dt = dateparser.parse(raw_slice)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc).isoformat()
+        except Exception:
+            pass
+
+    # Short MM-DD or MM/DD without year (common on CN blogs/portals)
+    short_md = re.match(r"^(\d{1,2})[-/.](\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$", raw)
+    if short_md:
+        mo, d = int(short_md.group(1)), int(short_md.group(2))
+        hh, mm = int(short_md.group(3) or 0), int(short_md.group(4) or 0)
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            try:
+                dt = datetime(now.year, mo, d, hh, mm, tzinfo=timezone.utc)
+                if dt > now + timedelta(days=7):
+                    dt = dt.replace(year=now.year - 1)
+                return dt.isoformat()
+            except ValueError:
+                pass
+
+    # Only invoke dateutil fuzzy parsing when the text actually looks date-like (avoid parsing usernames like "user4657" as year 4657!).
+    looks_date_like = bool(
+        re.search(
+            r"(?:\d{1,4}[-/.:]\d{1,2}|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|\b(?:mon|tue|wed|thu|fri|sat|sun)\b)",
+            raw,
+            re.I,
+        )
+    )
+    if looks_date_like:
+        try:
+            dt = dateparser.parse(raw, fuzzy=len(raw) <= 60)
+            if dt is not None and 1990 <= dt.year <= now.year + 1:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc).isoformat()
+        except Exception:
+            pass
     return ""
 
 

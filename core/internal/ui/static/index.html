@@ -196,10 +196,13 @@
           <div class="divider"></div>
           <div class="flex-between mb-16">
             <div id="disc-meta" class="btn-row"></div>
-            <button id="btn-save-source" class="btn btn-success btn-lg" type="button">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-              确认订阅并复制 RSS
-            </button>
+            <div class="btn-row">
+              <button id="btn-disc-to-visual" class="btn btn-glass" type="button">可视化微调框选</button>
+              <button id="btn-save-source" class="btn btn-success btn-lg" type="button">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                确认订阅并复制 RSS
+              </button>
+            </div>
           </div>
 
           <div class="form-row">
@@ -214,6 +217,52 @@
             <summary>查看或微调底层抓取规则 (YAML)</summary>
             <textarea id="save-recipe" rows="10" class="code-area"></textarea>
           </details>
+        </div>
+      </div>
+
+      <!-- Visual Custom Subscription Builder Section (主页自定义订阅板块) -->
+      <div class="glass custom-visual-card">
+        <div class="hero-header">
+          <div class="card-title-group">
+            <span class="plat-icon" style="background:#006fff;" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <path d="M9 3v18" />
+                <path d="M14 9l3 3-3 3" />
+              </svg>
+            </span>
+            <div>
+              <h2 class="hero-title" style="font-size:17px;">自定义订阅 · 可视化点选建源</h2>
+              <p class="hero-desc">输入任意网站地址打开可视化页面，直接点选标题、简介、图片、日期，系统自动框选全部同类条目并实时预览 RSS。</p>
+            </div>
+          </div>
+          <span class="pill pill-info">所见即所得 · 自动抗改版指纹</span>
+        </div>
+
+        <div class="spotlight-form">
+          <div class="spotlight-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          </div>
+          <input id="custom-visual-url" type="url" placeholder="输入任意网页链接开始可视化框选，例如：https://news.ycombinator.com/ 或 https://www.ruanyifeng.com/blog/" />
+          <button id="btn-open-visual" class="btn btn-primary btn-lg" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/></svg>
+            打开可视化选取器
+          </button>
+        </div>
+
+        <div class="quick-examples">
+          <span>试试点选：</span>
+          <button class="chip-btn" data-visual-url="https://news.ycombinator.com/" type="button">Hacker News</button>
+          <button class="chip-btn" data-visual-url="https://github.com/trending" type="button">GitHub Trending</button>
+          <button class="chip-btn" data-visual-url="https://huggingface.co/papers" type="button">HuggingFace 论文</button>
+          <button class="chip-btn" data-visual-url="https://www.ruanyifeng.com/blog/" type="button">阮一峰博客</button>
+          <button class="chip-btn" data-visual-url="https://lobste.rs/" type="button">Lobsters</button>
+        </div>
+
+        <div class="custom-steps-strip">
+          <div class="custom-step-pill"><span class="step-num">1</span> 输入网址加载安全可视化画布</div>
+          <div class="custom-step-pill"><span class="step-num">2</span> 点选标题 / 简介 / 图片 / 日期自动批量框选</div>
+          <div class="custom-step-pill"><span class="step-num">3</span> 右侧实时预览卡片与 RSS XML，确认一键订阅</div>
         </div>
       </div>
 
@@ -673,6 +722,194 @@
       </div>
     </section>
   </main>
+
+  <!-- Full-Viewport Visual Custom Subscription Studio (可视化自定义订阅工作台) -->
+  <div id="visual-studio" class="vs-overlay hidden" role="dialog" aria-modal="true" aria-label="可视化自定义订阅工作台">
+    <!-- Top Studio Header -->
+    <div class="vs-topbar">
+      <div class="vs-brand">
+        <span class="vs-brand-badge" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg>
+        </span>
+        <strong>自定义订阅</strong>
+        <span id="vs-level-badge" class="pill pill-muted hidden">L1</span>
+      </div>
+
+      <div class="vs-url-bar">
+        <input id="vs-url-input" type="url" placeholder="输入目标网页地址…" />
+        <button id="btn-vs-reload" class="btn btn-sm btn-primary" type="button">加载网页</button>
+      </div>
+
+      <div class="vs-top-actions">
+        <button id="btn-vs-auto" class="btn btn-sm btn-glass" type="button" title="自动识别页面文章列表与常见字段">智能自动框选</button>
+        <button id="btn-vs-reset" class="btn btn-sm btn-glass" type="button" title="清空当前所有已选框">清空重选</button>
+        <button id="btn-vs-close" class="btn btn-sm btn-glass" type="button">关闭</button>
+      </div>
+    </div>
+
+    <!-- Interactive Field Selection Toolbar -->
+    <div class="vs-fieldbar">
+      <div class="vs-field-group" role="tablist" aria-label="选择要框选的 RSS 字段">
+        <span class="vs-field-label">点选字段：</span>
+        <button class="vs-field-btn active" data-vs-field="title" data-color="#006fff" type="button">
+          <span class="vs-fdot" style="background:#006fff;"></span>
+          <span>标题</span>
+          <span class="vs-fcheck" data-fcheck="title"></span>
+          <span class="vs-fclear hidden" data-fclear="title" title="清除标题选择">×</span>
+        </button>
+        <button class="vs-field-btn" data-vs-field="summary" data-color="#00a86b" type="button">
+          <span class="vs-fdot" style="background:#00a86b;"></span>
+          <span>简介</span>
+          <span class="vs-fcheck" data-fcheck="summary"></span>
+          <span class="vs-fclear hidden" data-fclear="summary" title="清除简介选择">×</span>
+        </button>
+        <button class="vs-field-btn" data-vs-field="image" data-color="#7c3aed" type="button">
+          <span class="vs-fdot" style="background:#7c3aed;"></span>
+          <span>图片</span>
+          <span class="vs-fcheck" data-fcheck="image"></span>
+          <span class="vs-fclear hidden" data-fclear="image" title="清除图片选择">×</span>
+        </button>
+        <button class="vs-field-btn" data-vs-field="published_at" data-color="#d97706" type="button">
+          <span class="vs-fdot" style="background:#d97706;"></span>
+          <span>日期</span>
+          <span class="vs-fcheck" data-fcheck="published_at"></span>
+          <span class="vs-fclear hidden" data-fclear="published_at" title="清除日期选择">×</span>
+        </button>
+        <button class="vs-field-btn" data-vs-field="author" data-color="#0891b2" type="button">
+          <span class="vs-fdot" style="background:#0891b2;"></span>
+          <span>作者</span>
+          <span class="vs-fcheck" data-fcheck="author"></span>
+          <span class="vs-fclear hidden" data-fclear="author" title="清除作者选择">×</span>
+        </button>
+        <button class="vs-field-btn" data-vs-field="link" data-color="#e11d48" type="button">
+          <span class="vs-fdot" style="background:#e11d48;"></span>
+          <span>链接</span>
+          <span class="vs-fcheck" data-fcheck="link"></span>
+          <span class="vs-fclear hidden" data-fclear="link" title="清除链接选择">×</span>
+        </button>
+      </div>
+
+      <div class="vs-scope-group">
+        <span class="vs-field-label">条目框范围：</span>
+        <button id="btn-vs-shrink" class="btn btn-sm btn-glass" type="button" title="将每个条目容器向内缩小一层" disabled>− 缩小</button>
+        <button id="btn-vs-expand" class="btn btn-sm btn-glass" type="button" title="将每个条目容器向外扩大一层以包含图片/日期" disabled>+ 扩大</button>
+        <span id="vs-match-pill" class="pill pill-info">等待点选</span>
+      </div>
+    </div>
+
+    <!-- Split Visual Canvas + Live RSS Preview Sidebar -->
+    <div class="vs-workspace">
+      <!-- Left: Visual Sandboxed Website Canvas -->
+      <div class="vs-canvas-pane">
+        <div class="vs-canvas-hud">
+          <span id="vs-hud-dot" class="dot" style="background:#006fff;"></span>
+          <span id="vs-hud-text">点击下方网页中任意一篇文章的「标题」，系统将自动框选页面中的全部同类条目。</span>
+        </div>
+        <div id="vs-warning-banner" class="vs-warning-banner hidden"></div>
+        <div class="vs-iframe-wrap">
+          <div id="vs-loading" class="vs-loading hidden">
+            <div class="vs-spinner"></div>
+            <div id="vs-loading-text">正在安全抓取并构建可视化画布…</div>
+          </div>
+          <div id="vs-error-state" class="vs-error-state hidden"></div>
+          <iframe id="vs-iframe" class="vs-iframe" sandbox="allow-same-origin" title="可视化网页选取画布"></iframe>
+        </div>
+      </div>
+
+      <!-- Right: Live RSS Preview & Subscription Confirm Sidebar -->
+      <aside class="vs-sidebar">
+        <div class="vs-sidebar-head">
+          <div class="vs-sidebar-title-row">
+            <h3>RSS 实时预览</h3>
+            <span id="vs-sync-pill" class="pill pill-muted">等待选取</span>
+          </div>
+          <div class="segmented-control vs-preview-tabs" role="tablist" aria-label="预览模式">
+            <button class="seg-btn active" data-vs-ptab="cards" type="button">阅读器卡片</button>
+            <button class="seg-btn" data-vs-ptab="xml" type="button">RSS 2.0 XML</button>
+            <button class="seg-btn" data-vs-ptab="selectors" type="button">规则微调</button>
+          </div>
+        </div>
+
+        <div class="vs-sidebar-body">
+          <!-- Preview Tab 1: Reader Cards -->
+          <div id="vs-pane-cards" class="vs-ptab-pane active">
+            <div id="vs-preview-cards" class="vs-cards-list">
+              <div class="empty-state">
+                <strong>尚未选取内容</strong>
+                <span>在左侧网页直接点击任意文章标题，或点击上方「智能自动框选」即可实时预览 RSS 效果。</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Preview Tab 2: Live Standard RSS 2.0 XML -->
+          <div id="vs-pane-xml" class="vs-ptab-pane">
+            <div class="flex-between" style="margin-bottom:8px;">
+              <span class="hint-sm">标准 RSS 2.0 实时输出预览</span>
+              <button id="btn-vs-copy-xml" class="btn btn-sm btn-glass" type="button">复制 XML</button>
+            </div>
+            <pre id="vs-preview-xml" class="vs-xml-code">&lt;!-- 选取条目后将在此实时展示标准 RSS 2.0 XML --&gt;</pre>
+          </div>
+
+          <!-- Preview Tab 3: Manual Selector Fine-Tuning -->
+          <div id="vs-pane-selectors" class="vs-ptab-pane">
+            <p class="hint" style="margin-top:0;">所有点选会自动生成下方抗改版 CSS 规则；高级用户可直接编辑后点击「应用规则」。</p>
+            <div class="form-row">
+              <label>条目容器选择器 (item_selector)</label>
+              <input id="vs-sel-item" type="text" class="code-area" placeholder="例如：article.post-card 或 tr.athing" />
+            </div>
+            <div class="form-row">
+              <label>标题相对选择器 (title)</label>
+              <input id="vs-sel-title" type="text" class="code-area" placeholder="例如：h2 a" />
+            </div>
+            <div class="form-row">
+              <label>链接相对选择器 (link)</label>
+              <input id="vs-sel-link" type="text" class="code-area" placeholder="默认跟随标题链接" />
+            </div>
+            <div class="form-row">
+              <label>简介相对选择器 (summary)</label>
+              <input id="vs-sel-summary" type="text" class="code-area" placeholder="选填，例如：p.excerpt" />
+            </div>
+            <div class="form-row">
+              <label>图片相对选择器 (image)</label>
+              <input id="vs-sel-image" type="text" class="code-area" placeholder="选填，例如：img" />
+            </div>
+            <div class="form-row">
+              <label>日期相对选择器 (published_at)</label>
+              <input id="vs-sel-date" type="text" class="code-area" placeholder="选填，例如：time 或 span.date" />
+            </div>
+            <div class="form-row">
+              <label>作者相对选择器 (author)</label>
+              <input id="vs-sel-author" type="text" class="code-area" placeholder="选填，例如：.author" />
+            </div>
+            <button id="btn-vs-apply-selectors" class="btn btn-sm btn-primary" type="button">应用规则并重新框选</button>
+          </div>
+        </div>
+
+        <!-- Sticky Confirm Footer -->
+        <div class="vs-footer">
+          <div id="vs-created-bar" class="vs-created-bar hidden">
+            <div class="vs-created-head">
+              <strong>✓ 已生成专属 RSS 订阅</strong>
+              <button id="btn-vs-copy-rss" class="btn btn-sm btn-primary" type="button">复制 RSS</button>
+            </div>
+            <code id="vs-created-url" class="vs-created-url"></code>
+          </div>
+          <div class="form-row" style="margin-bottom:8px;">
+            <label for="vs-feed-name">订阅源名称</label>
+            <input id="vs-feed-name" type="text" placeholder="自动识别网页标题，可自定义修改" />
+          </div>
+          <div class="switch-group" style="margin-bottom:10px;gap:6px;">
+            <label class="toggle-pill"><input id="vs-opt-fulltext" type="checkbox" /> 抓取全文</label>
+            <label class="toggle-pill"><input id="vs-opt-proxy" type="checkbox" checked /> 图片中转</label>
+          </div>
+          <button id="btn-vs-confirm" class="btn btn-success btn-lg vs-confirm-btn" type="button" disabled>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+            <span id="vs-confirm-label">请先在左侧点选条目</span>
+          </button>
+        </div>
+      </aside>
+    </div>
+  </div>
 
   <!-- Modal -->
   <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">

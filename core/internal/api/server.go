@@ -42,6 +42,7 @@ type Server struct {
 	sched      *scheduler.Scheduler
 	plugins    *plugin.Manager
 	uiFS       fs.FS
+	visuals    *visualCache
 	startedAt  time.Time
 }
 
@@ -68,6 +69,7 @@ func NewServer(
 		sched:      sched,
 		plugins:    plugins,
 		uiFS:       uiFS,
+		visuals:    newVisualCache(),
 		startedAt:  time.Now().UTC(),
 	}
 }
@@ -124,6 +126,11 @@ func (s *Server) Handler() http.Handler {
 	// Walled-Garden & Federated Social Platform Endpoints (X / Xiaohongshu / Zhihu / WeChat MP / Bluesky)
 	mux.HandleFunc("GET /api/v1/social/status", s.panelHTTPSFunc(s.requireAdmin(s.handleSocialStatus)))
 	mux.HandleFunc("POST /api/v1/social/wechat/search", s.panelHTTPSFunc(s.requireAdmin(s.handleWeChatSearch)))
+
+	// Visual Custom Subscription Studio (Sandboxed Website Canvas + Live Selector Extraction & RSS 2.0 Preview)
+	mux.HandleFunc("POST /api/v1/visual/snapshot", s.panelHTTPSFunc(s.requireAdmin(s.handleVisualSnapshot)))
+	mux.HandleFunc("GET /api/v1/visual/frame/{id}", s.panelHTTPSFunc(s.handleVisualFrame))
+	mux.HandleFunc("POST /api/v1/visual/preview", s.panelHTTPSFunc(s.requireAdmin(s.handleVisualPreview)))
 
 	// Embedded Web Dashboard UI (HTTPS-only + strict CSP + automatic SHA-256 cache busting)
 	if s.uiFS != nil {
@@ -284,7 +291,7 @@ func withPanelCSP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(
 			"Content-Security-Policy",
-			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; media-src 'self' https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; media-src 'self' https:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 		)
 		next.ServeHTTP(w, r)
 	})
@@ -293,7 +300,11 @@ func withPanelCSP(next http.Handler) http.Handler {
 func (s *Server) withSecurityAndCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
+		if strings.HasPrefix(r.URL.Path, "/api/v1/visual/frame/") {
+			w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		} else {
+			w.Header().Set("X-Frame-Options", "DENY")
+		}
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("Permissions-Policy", "geolocation=(), microphone=(), camera=(), payment=()")
 		if s.isHTTPSRequest(r) {

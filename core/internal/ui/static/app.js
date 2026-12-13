@@ -1760,6 +1760,1299 @@
   });
 
   // ============================================================================
+  // Visual Custom Subscription Studio (主页自定义订阅 · 可视化点选与自动框选引擎)
+  // ============================================================================
+  const VS_FIELD_META = {
+    title: {
+      label: "标题",
+      color: "#006fff",
+      bg: "rgba(0, 111, 255, 0.12)",
+      hud: "点击网页中任意一篇文章的「标题」，系统将自动识别并框选页面全部同类条目。",
+    },
+    summary: {
+      label: "简介",
+      color: "#00a86b",
+      bg: "rgba(0, 168, 107, 0.12)",
+      hud: "点击已框选条目内的任意「简介 / 摘要」文字，系统将自动提取所有条目的简介。",
+    },
+    image: {
+      label: "图片",
+      color: "#7c3aed",
+      bg: "rgba(124, 58, 237, 0.12)",
+      hud: "点击条目内的封面图片或缩略图（自动兼容懒加载与背景图），批量提取所有封面。",
+    },
+    published_at: {
+      label: "日期",
+      color: "#d97706",
+      bg: "rgba(217, 119, 6, 0.12)",
+      hud: "点击条目内的发布日期或时间（自动识别中英文日期与相对时间），批量提取时间线。",
+    },
+    author: {
+      label: "作者",
+      color: "#0891b2",
+      bg: "rgba(8, 145, 178, 0.12)",
+      hud: "点击条目内的作者或来源名称，自动为每篇 RSS 文章标注作者。",
+    },
+    link: {
+      label: "链接",
+      color: "#e11d48",
+      bg: "rgba(225, 29, 72, 0.12)",
+      hud: "系统默认跟随标题链接；如需指定独立跳转链接，点击任意条目内的目标链接即可覆盖。",
+    },
+  };
+
+  const VS_HASH_CLASS_RE = /^(?:css|sc|jsx|styled|_)[-_]?[a-z0-9]{4,}$|^[a-z]{1,2}[0-9a-f]{5,}$/i;
+  const VS_UTILITY_CLASS_RE =
+    /^(?:flex|grid|block|inline|hidden|relative|absolute|fixed|sticky|container|wrapper|row|col|clearfix|m[trblxy]?-\d|p[trblxy]?-\d|w-|h-|min-|max-|text-|bg-|border|rounded|shadow|gap-|space-|items-|justify-|overflow-|z-|hover|focus|active|selected|first|last|odd|even|open|closed|dark|light|group|peer|rssbar-)/i;
+  const VS_ITEM_HINT_RE = /(?:item|card|post|entry|article|story|athing|box-row|list-item|news|feed|result|topic|thread|paper|blog|update)/i;
+  const VS_VALID_IDENT_RE = /^[A-Za-z_-][A-Za-z0-9_-]*$/;
+
+  const vs = {
+    open: false,
+    sessionId: "",
+    url: "",
+    finalUrl: "",
+    title: "",
+    description: "",
+    levelUsed: "L1",
+    activeField: "title",
+    itemSelector: "",
+    fields: {},
+    linkManual: false,
+    suggested: null,
+    containerChain: [],
+    containerIdx: -1,
+    anchorElement: null,
+    items: [],
+    recipeYAML: "",
+    rssXML: "",
+    previewTab: "cards",
+    previewTimer: null,
+    previewSeq: 0,
+    repaintTimer: null,
+    hoverRaf: 0,
+    hoverTarget: null,
+    createdRssUrl: "",
+  };
+
+  function vsSafeQueryAll(root, sel) {
+    if (!root || !sel) return [];
+    try {
+      return Array.from(root.querySelectorAll(sel));
+    } catch {
+      return [];
+    }
+  }
+
+  function vsSafeQueryOne(root, sel) {
+    if (!root) return null;
+    const s = String(sel || "").trim();
+    if (!s || s === "." || s === ":scope") return root;
+    try {
+      return root.querySelector(s);
+    } catch {
+      return null;
+    }
+  }
+
+  function vsSemanticClasses(el) {
+    if (!el || !el.classList) return [];
+    const out = [];
+    for (const c of Array.from(el.classList)) {
+      if (!VS_VALID_IDENT_RE.test(c)) continue;
+      if (VS_HASH_CLASS_RE.test(c) || VS_UTILITY_CLASS_RE.test(c)) continue;
+      out.push(c);
+    }
+    // Prefer item-hint classes first
+    out.sort((a, b) => (VS_ITEM_HINT_RE.test(b) ? 1 : 0) - (VS_ITEM_HINT_RE.test(a) ? 1 : 0));
+    return out;
+  }
+
+  function vsTagSelector(el) {
+    if (!el || !el.tagName) return "";
+    const tag = el.tagName.toLowerCase();
+    const cls = vsSemanticClasses(el);
+    return cls.length ? `${tag}.${cls[0]}` : tag;
+  }
+
+  function vsClosestSignificantParent(el) {
+    let p = el ? el.parentElement : null;
+    while (p && /^(tbody|thead|tfoot)$/i.test(p.tagName)) {
+      p = p.parentElement;
+    }
+    return p;
+  }
+
+  function vsBuildRelativeSelector(container, target) {
+    if (!container || !target) return "";
+    if (target === container) return ".";
+
+    const tag = target.tagName.toLowerCase();
+    const cls = vsSemanticClasses(target);
+
+    // 1. Direct tag.class
+    if (cls.length) {
+      const c1 = `${tag}.${cls[0]}`;
+      if (vsSafeQueryOne(container, c1) === target) return c1;
+      if (cls.length > 1) {
+        const c2 = `${tag}.${cls[0]}.${cls[1]}`;
+        if (vsSafeQueryOne(container, c2) === target) return c2;
+      }
+    }
+
+    // 2. Semantic parent + tag (skipping tbody/thead so Go/Python lxml matches identically)
+    const p = vsClosestSignificantParent(target);
+    if (p && p !== container && container.contains(p)) {
+      const pTag = p.tagName.toLowerCase();
+      const pCls = vsSemanticClasses(p);
+      if (pCls.length) {
+        const comb = p === target.parentElement ? " > " : " ";
+        const cand = `${pTag}.${pCls[0]}${comb}${cls.length ? `${tag}.${cls[0]}` : tag}`;
+        if (vsSafeQueryOne(container, cand) === target) return cand;
+      }
+      if (/^h[1-6]$/.test(pTag)) {
+        const cand = `${pTag} ${tag}`;
+        if (vsSafeQueryOne(container, cand) === target) return cand;
+      }
+    }
+
+    // 3. Plain tag if first/unique inside container
+    if (vsSafeQueryOne(container, tag) === target) return tag;
+
+    // 4. Short path with :nth-of-type fallback (never emits tbody/thead)
+    const parts = [];
+    let cur = target;
+    let guard = 0;
+    while (cur && cur !== container && container.contains(cur) && guard < 5) {
+      guard++;
+      const t = cur.tagName.toLowerCase();
+      if (/^(tbody|thead|tfoot)$/.test(t)) {
+        cur = cur.parentElement;
+        continue;
+      }
+      const c = vsSemanticClasses(cur);
+      let seg = c.length ? `${t}.${c[0]}` : t;
+      if (!c.length && cur.parentElement) {
+        const sameSibs = Array.from(cur.parentElement.children).filter((ch) => ch.tagName === cur.tagName);
+        if (sameSibs.length > 1) {
+          const idx = sameSibs.indexOf(cur) + 1;
+          seg = `${t}:nth-of-type(${idx})`;
+        }
+      }
+      parts.unshift(seg);
+      const joined = parts.join(" ");
+      if (vsSafeQueryOne(container, joined) === target) return joined;
+      cur = cur.parentElement;
+    }
+    return parts.join(" ") || tag;
+  }
+
+  function vsParentScopePrefix(anc) {
+    const p = vsClosestSignificantParent(anc);
+    if (!p || /^(body|html)$/i.test(p.tagName)) return { prefix: "", idPrefix: "", direct: false };
+    const direct = p === anc.parentElement;
+    const comb = direct ? " > " : " ";
+
+    // Check up to 3 ancestor levels for a clean semantic #id (prevents leaking into unrelated sidebars/comments!)
+    let idPrefix = "";
+    let cur = p;
+    for (let hop = 0; hop < 3 && cur && !/^(body|html)$/i.test(cur.tagName); hop++) {
+      const aid = cur.getAttribute("id") || "";
+      if (aid && VS_VALID_IDENT_RE.test(aid) && !VS_HASH_CLASS_RE.test(aid)) {
+        idPrefix = `#${aid}${hop === 0 && direct ? " > " : " "}`;
+        break;
+      }
+      cur = vsClosestSignificantParent(cur);
+    }
+
+    const pCls = vsSemanticClasses(p);
+    let prefix = "";
+    if (pCls.length) {
+      prefix = `${p.tagName.toLowerCase()}.${pCls[0]}${comb}`;
+    } else if (/^(ul|ol|main|section|table)$/i.test(p.tagName)) {
+      prefix = `${p.tagName.toLowerCase()}${comb}`;
+    }
+    return { prefix, idPrefix, direct };
+  }
+
+  function vsHasNestedOverlap(nodes) {
+    if (nodes.length < 2) return false;
+    const sample = nodes.slice(0, 6);
+    for (let i = 0; i < sample.length; i++) {
+      for (let j = 0; j < sample.length; j++) {
+        if (i !== j && sample[i].contains(sample[j])) return true;
+      }
+    }
+    return false;
+  }
+
+  function vsBuildContainerCandidates(doc, clickedEl) {
+    const candidates = [];
+    const seenSel = new Set();
+    let cur = clickedEl;
+    let depth = 0;
+
+    while (cur && cur.tagName && !/^(body|html)$/i.test(cur.tagName) && depth < 9) {
+      depth++;
+      const tag = cur.tagName.toLowerCase();
+      if (/^(tbody|thead|tfoot)$/.test(tag)) {
+        cur = cur.parentElement;
+        continue;
+      }
+      // Reject huge page-level containers containing too many distinct links
+      const linkCount = cur.querySelectorAll("a[href]").length;
+      if (linkCount > 22) {
+        cur = cur.parentElement;
+        continue;
+      }
+
+      const semCls = vsSemanticClasses(cur);
+      const { prefix, idPrefix } = vsParentScopePrefix(cur);
+      const rawSels = [];
+      if (semCls.length) {
+        if (idPrefix) rawSels.push(`${idPrefix}${tag}.${semCls[0]}`);
+        if (prefix) rawSels.push(`${prefix}${tag}.${semCls[0]}`);
+        rawSels.push(`${tag}.${semCls[0]}`);
+        if (semCls.length > 1) rawSels.push(`${tag}.${semCls[0]}.${semCls[1]}`);
+      }
+      if (idPrefix) rawSels.push(`${idPrefix}${tag}`);
+      if (prefix) rawSels.push(`${prefix}${tag}`);
+      if (tag === "article") rawSels.push("article");
+
+      let bestForLevel = null;
+      for (const sel of rawSels) {
+        if (!sel || seenSel.has(sel)) continue;
+        const matches = vsSafeQueryAll(doc, sel);
+        if (matches.length < 2 || matches.length > 150) continue;
+        if (!matches.includes(cur)) continue;
+        if (vsHasNestedOverlap(matches)) continue;
+
+        const relTitle = vsBuildRelativeSelector(cur, clickedEl);
+        let hits = 0;
+        const distinctText = new Set();
+        const checkSample = matches.slice(0, 25);
+        for (const m of checkSample) {
+          const found = vsSafeQueryOne(m, relTitle);
+          const txt = found ? (found.textContent || "").replace(/\s+/g, " ").trim() : "";
+          if (txt.length >= 2) {
+            hits++;
+            distinctText.add(txt.toLowerCase());
+          }
+        }
+        const hitRatio = hits / Math.max(1, checkSample.length);
+        if (hits < 2 || hitRatio < 0.45 || distinctText.size < 2) continue;
+
+        // Compute structural card quality score
+        let score = Math.min(matches.length, 35) * 1.6 + hitRatio * 14;
+        if (tag === "article") score += 15;
+        else if (tag === "li") score += 9;
+        else if (tag === "tr") score += semCls.length ? 11 : -4;
+        else if (tag === "section") score += 5;
+
+        if (semCls.some((c) => VS_ITEM_HINT_RE.test(c))) score += 14;
+        if (cur.tagName === "A" || cur.querySelector("a[href]")) score += 6;
+        if (cur.querySelector("p")) score += 5;
+        if (cur.querySelector("img, picture")) score += 5;
+        if (cur.querySelector("time")) score += 4;
+        if (cur.children.length >= 2) score += 4;
+
+        // Strong bonus when ALL matches share the same list parent (prevents leaking into sidebars/comments!)
+        const parentEl = cur.parentElement;
+        if (parentEl) {
+          const sibMatches = matches.filter((m) => m.parentElement === parentEl).length;
+          const sibRatio = sibMatches / Math.max(1, matches.length);
+          if (sibMatches >= 2) {
+            score += 18 * sibRatio;
+            if (sibRatio < 0.75) score -= 12 * (1 - sibRatio);
+          }
+        }
+        // Mildly prefer cleaner shorter selectors on ties
+        score -= sel.length * 0.04;
+
+        if (!bestForLevel || score > bestForLevel.score) {
+          bestForLevel = {
+            selector: sel,
+            element: cur,
+            count: matches.length,
+            relTitle,
+            score,
+            depth,
+          };
+        }
+      }
+
+      if (bestForLevel) {
+        seenSel.add(bestForLevel.selector);
+        candidates.push(bestForLevel);
+      }
+      cur = cur.parentElement;
+    }
+
+    return candidates;
+  }
+
+  function vsNormalizePickedElement(el, field) {
+    if (!el || !el.tagName) return null;
+    if (/^(html|body)$/i.test(el.tagName)) return null;
+    if (el.id === "rssbar-vs-overlay-root" || el.closest("#rssbar-vs-overlay-root")) return null;
+
+    if (field === "image") {
+      if (el.tagName === "IMG") return el;
+      const innerImg = el.querySelector("img");
+      if (innerImg) return innerImg;
+      const pic = el.closest("picture, figure");
+      if (pic && pic.querySelector("img")) return pic.querySelector("img");
+      return el;
+    }
+    if (field === "link") {
+      if (el.tagName === "A" && el.getAttribute("href")) return el;
+      const upA = el.closest("a[href]");
+      if (upA) return upA;
+      const downA = el.querySelector("a[href]");
+      if (downA) return downA;
+      return el;
+    }
+    if (field === "published_at") {
+      const tm = el.closest("time");
+      if (tm) return tm;
+      return el;
+    }
+    if (field === "title") {
+      // If user clicked an inline formatting wrapper inside <a> or <h1..h4>, climb up to the semantic title node.
+      const elLen = (el.textContent || "").trim().length;
+      if (/^(span|b|i|strong|em|mark|font|small)$/i.test(el.tagName)) {
+        const up = el.closest("a[href], h1, h2, h3, h4");
+        if (up) {
+          const upLen = (up.textContent || "").trim().length;
+          if (upLen <= elLen * 1.45 + 16) return up;
+        }
+      }
+    }
+    return el;
+  }
+
+  function vsResolveLinkForCard(card, titleEl) {
+    if (titleEl) {
+      if (titleEl.tagName === "A" && titleEl.getAttribute("href")) {
+        return { path: vsBuildRelativeSelector(card, titleEl), attr: "href" };
+      }
+      const innerA = titleEl.querySelector("a[href]");
+      if (innerA) {
+        return { path: vsBuildRelativeSelector(card, innerA), attr: "href" };
+      }
+      const upA = titleEl.closest("a[href]");
+      if (upA && (upA === card || card.contains(upA))) {
+        return { path: vsBuildRelativeSelector(card, upA), attr: "href" };
+      }
+    }
+    if (card.tagName === "A" && card.getAttribute("href")) {
+      return { path: ".", attr: "href" };
+    }
+    const anyA = card.querySelector("a[href]");
+    if (anyA) {
+      return { path: vsBuildRelativeSelector(card, anyA), attr: "href" };
+    }
+    return null;
+  }
+
+  function vsExtractImageFromEl(el) {
+    if (!el) return "";
+    const targets = [el];
+    if (el.tagName !== "IMG") {
+      const inner = el.querySelector("img");
+      if (inner) targets.push(inner);
+    }
+    const attrs = ["data-src", "data-original", "data-lazy-src", "data-actualsrc", "src", "poster"];
+    for (const t of targets) {
+      for (const a of attrs) {
+        const v = (t.getAttribute(a) || "").trim();
+        if (v && !v.startsWith("data:image/svg") && !v.startsWith("data:image/gif;base64,R0lGOD")) {
+          return v;
+        }
+      }
+      const style = t.getAttribute("style") || "";
+      const m = style.match(/url\(\s*['"]?([^'")\s]+)['"]?\s*\)/i);
+      if (m && m[1]) return m[1];
+    }
+    return "";
+  }
+
+  function vsExtractClientPreviewItems(doc) {
+    if (!doc || !vs.itemSelector) return [];
+    const cards = vsSafeQueryAll(doc, vs.itemSelector);
+    const out = [];
+    const seen = new Set();
+    for (const card of cards.slice(0, 35)) {
+      const tRule = vs.fields.title;
+      const tEl = tRule ? vsSafeQueryOne(card, tRule.path) : card.querySelector("h1, h2, h3, h4, a");
+      const title = tEl ? (tEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+      if (!title) continue;
+
+      let href = "";
+      const lRule = vs.fields.link || vs.fields.title;
+      const lEl = lRule ? vsSafeQueryOne(card, lRule.path) : null;
+      if (lEl) {
+        if (lEl.getAttribute("href")) href = lEl.getAttribute("href");
+        else if (lEl.querySelector("a[href]")) href = lEl.querySelector("a[href]").getAttribute("href");
+        else {
+          const upA = lEl.closest("a[href]");
+          if (upA && (upA === card || card.contains(upA))) href = upA.getAttribute("href");
+        }
+      }
+      if (!href) {
+        const fallbackA = card.tagName === "A" ? card : card.querySelector("a[href]");
+        if (fallbackA) href = fallbackA.getAttribute("href") || "";
+      }
+      if (href && !/^https?:\/\//i.test(href) && vs.finalUrl) {
+        try {
+          href = new URL(href, vs.finalUrl).toString();
+        } catch {}
+      }
+
+      const key = `${(href || "").toLowerCase()}|${title.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const sEl = vs.fields.summary ? vsSafeQueryOne(card, vs.fields.summary.path) : null;
+      const summary = sEl ? (sEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+
+      const aEl = vs.fields.author ? vsSafeQueryOne(card, vs.fields.author.path) : null;
+      const author = aEl ? (aEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+
+      const dEl = vs.fields.published_at ? vsSafeQueryOne(card, vs.fields.published_at.path) : null;
+      let pub = "";
+      if (dEl) {
+        pub = (vs.fields.published_at.attr ? dEl.getAttribute(vs.fields.published_at.attr) : "") || dEl.getAttribute("datetime") || (dEl.textContent || "").replace(/\s+/g, " ").trim();
+      }
+
+      const iEl = vs.fields.image ? vsSafeQueryOne(card, vs.fields.image.path) : null;
+      let image = iEl ? vsExtractImageFromEl(iEl) : "";
+      if (image && !/^https?:\/\//i.test(image) && vs.finalUrl) {
+        try {
+          image = new URL(image, vs.finalUrl).toString();
+        } catch {}
+      }
+
+      out.push({
+        title,
+        canonical_url: href,
+        summary,
+        content_text: summary,
+        author,
+        image_url: image,
+        published_at: pub,
+      });
+    }
+    return out;
+  }
+
+  function vsEnsureOverlayRoot(doc) {
+    if (!doc || !doc.body) return null;
+    let root = doc.getElementById("rssbar-vs-overlay-root");
+    if (!root) {
+      root = doc.createElement("div");
+      root.id = "rssbar-vs-overlay-root";
+      doc.body.appendChild(root);
+    }
+    return root;
+  }
+
+  function vsDrawHoverBox(el) {
+    const iframe = $("vs-iframe");
+    if (!iframe || !iframe.contentDocument || !iframe.contentWindow) return;
+    const doc = iframe.contentDocument;
+    const win = iframe.contentWindow;
+    const root = vsEnsureOverlayRoot(doc);
+    if (!root) return;
+
+    root.querySelectorAll(".rssbar-ov-hover, .rssbar-ov-tooltip").forEach((n) => n.remove());
+    if (!el || !el.getBoundingClientRect) return;
+
+    const norm = vsNormalizePickedElement(el, vs.activeField);
+    if (!norm) return;
+    const rect = norm.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
+
+    const meta = VS_FIELD_META[vs.activeField] || VS_FIELD_META.title;
+    const box = doc.createElement("div");
+    box.className = "rssbar-ov-box rssbar-ov-hover";
+    box.style.left = `${rect.left + win.scrollX - 2}px`;
+    box.style.top = `${rect.top + win.scrollY - 2}px`;
+    box.style.width = `${rect.width + 4}px`;
+    box.style.height = `${rect.height + 4}px`;
+    box.style.borderColor = meta.color;
+    box.style.backgroundColor = meta.bg;
+    root.appendChild(box);
+
+    const previewTxt =
+      vs.activeField === "image"
+        ? vsExtractImageFromEl(norm) ? "图片元素" : norm.tagName.toLowerCase()
+        : (norm.textContent || "").replace(/\s+/g, " ").trim().slice(0, 42);
+    const tip = doc.createElement("div");
+    tip.className = "rssbar-ov-tooltip";
+    tip.textContent = `点击设为【${meta.label}】${previewTxt ? ` · ${previewTxt}` : ""}`;
+    const tipTop = Math.max(4, rect.top + win.scrollY - 30);
+    const tipLeft = Math.max(4, Math.min(rect.left + win.scrollX, Math.max(4, doc.documentElement.scrollWidth - 330)));
+    tip.style.left = `${tipLeft}px`;
+    tip.style.top = `${tipTop}px`;
+    root.appendChild(tip);
+  }
+
+  function vsPaintOverlays() {
+    const iframe = $("vs-iframe");
+    if (!iframe || !iframe.contentDocument || !iframe.contentWindow) return;
+    const doc = iframe.contentDocument;
+    const win = iframe.contentWindow;
+    const root = vsEnsureOverlayRoot(doc);
+    if (!root) return;
+
+    // Preserve active hover elements while repainting selection boxes
+    root.querySelectorAll(".rssbar-ov-item, .rssbar-ov-field").forEach((n) => n.remove());
+    if (!vs.itemSelector) return;
+
+    const cards = vsSafeQueryAll(doc, vs.itemSelector);
+    const maxBoxes = Math.min(cards.length, 60);
+
+    for (let i = 0; i < maxBoxes; i++) {
+      const card = cards[i];
+      const rect = card.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4) continue;
+
+      const box = doc.createElement("div");
+      box.className = "rssbar-ov-box rssbar-ov-item";
+      box.style.left = `${rect.left + win.scrollX - 2}px`;
+      box.style.top = `${rect.top + win.scrollY - 2}px`;
+      box.style.width = `${rect.width + 4}px`;
+      box.style.height = `${rect.height + 4}px`;
+
+      const badge = doc.createElement("span");
+      badge.className = "rssbar-ov-item-badge";
+      badge.textContent = `#${i + 1}`;
+      box.appendChild(badge);
+      root.appendChild(box);
+
+      // Paint each selected field inside this card
+      for (const fname of ["title", "summary", "image", "published_at", "author", "link"]) {
+        const rule = vs.fields[fname];
+        if (!rule || !rule.path) continue;
+        // Skip duplicate box if link selector is identical to title selector
+        if (fname === "link" && vs.fields.title && rule.path === vs.fields.title.path && !vs.linkManual) continue;
+        const fEl = vsSafeQueryOne(card, rule.path);
+        if (!fEl || !fEl.getBoundingClientRect) continue;
+        const fr = fEl.getBoundingClientRect();
+        if (fr.width < 2 || fr.height < 2) continue;
+
+        const meta = VS_FIELD_META[fname];
+        const fbox = doc.createElement("div");
+        fbox.className = "rssbar-ov-box rssbar-ov-field";
+        fbox.style.left = `${fr.left + win.scrollX - 1}px`;
+        fbox.style.top = `${fr.top + win.scrollY - 1}px`;
+        fbox.style.width = `${fr.width + 2}px`;
+        fbox.style.height = `${fr.height + 2}px`;
+        fbox.style.borderColor = meta.color;
+        fbox.style.backgroundColor = meta.bg;
+
+        if (i < 3) {
+          const ftag = doc.createElement("span");
+          ftag.className = "rssbar-ov-field-tag";
+          ftag.style.backgroundColor = meta.color;
+          ftag.textContent = meta.label;
+          fbox.appendChild(ftag);
+        }
+        root.appendChild(fbox);
+      }
+    }
+  }
+
+  function vsScheduleRepaint() {
+    clearTimeout(vs.repaintTimer);
+    vs.repaintTimer = setTimeout(vsPaintOverlays, 50);
+  }
+
+  function vsUpdateToolbarUI() {
+    const meta = VS_FIELD_META[vs.activeField] || VS_FIELD_META.title;
+    $("vs-hud-dot").style.background = meta.color;
+
+    const iframe = $("vs-iframe");
+    const doc = iframe && iframe.contentDocument;
+    const matchCount = doc && vs.itemSelector ? vsSafeQueryAll(doc, vs.itemSelector).length : vs.items.length;
+
+    if (matchCount > 0) {
+      $("vs-hud-text").textContent = `当前正在选取【${meta.label}】— ${meta.hud}（已框选 ${matchCount} 个条目）`;
+      $("vs-match-pill").textContent = `已框选 ${matchCount} 条`;
+      $("vs-match-pill").className = "pill pill-ok";
+    } else {
+      $("vs-hud-text").textContent = meta.hud;
+      $("vs-match-pill").textContent = "等待点选";
+      $("vs-match-pill").className = "pill pill-info";
+    }
+
+    document.querySelectorAll("[data-vs-field]").forEach((btn) => {
+      const f = btn.dataset.vsField;
+      const isAct = f === vs.activeField;
+      const hasVal = Boolean(vs.fields[f] && vs.fields[f].path);
+      btn.classList.toggle("active", isAct);
+      btn.classList.toggle("has-value", hasVal);
+      const chk = btn.querySelector(`[data-fcheck="${f}"]`);
+      if (chk) chk.textContent = hasVal ? "✓" : "";
+      const clr = btn.querySelector(`[data-fclear="${f}"]`);
+      if (clr) clr.classList.toggle("hidden", !hasVal);
+    });
+
+    // Scope adjust buttons
+    const hasChain = vs.containerChain.length > 1 && vs.containerIdx >= 0;
+    $("btn-vs-shrink").disabled = !(hasChain && vs.containerIdx > 0);
+    $("btn-vs-expand").disabled = !(hasChain && vs.containerIdx < vs.containerChain.length - 1);
+
+    // Keep manual selector inputs synced
+    $("vs-sel-item").value = vs.itemSelector || "";
+    $("vs-sel-title").value = (vs.fields.title && vs.fields.title.path) || "";
+    $("vs-sel-link").value = (vs.fields.link && vs.fields.link.path) || "";
+    $("vs-sel-summary").value = (vs.fields.summary && vs.fields.summary.path) || "";
+    $("vs-sel-image").value = (vs.fields.image && vs.fields.image.path) || "";
+    $("vs-sel-date").value = (vs.fields.published_at && vs.fields.published_at.path) || "";
+    $("vs-sel-author").value = (vs.fields.author && vs.fields.author.path) || "";
+
+    // Confirm button state
+    const validCount = vs.items.length;
+    $("btn-vs-confirm").disabled = validCount === 0;
+    $("vs-confirm-label").textContent =
+      validCount > 0 ? `确认生成 RSS 订阅（${validCount} 条）` : "请先在左侧点选条目";
+  }
+
+  function vsRenderPreviewSidebar() {
+    const cardsBox = $("vs-preview-cards");
+    if (!vs.items.length) {
+      cardsBox.innerHTML = `<div class="empty-state">
+        <strong>尚未匹配到条目</strong>
+        <span>点击左侧网页任意文章标题，或点击顶部「智能自动框选」即可实时生成 RSS 预览。</span>
+      </div>`;
+    } else {
+      cardsBox.innerHTML = vs.items
+        .slice(0, 25)
+        .map((it) => {
+          const href = safeHref(it.canonical_url);
+          const excerpt = (it.summary || "").replace(/\s+/g, " ").trim().slice(0, 120);
+          const thumb =
+            it.image_url && /^https?:\/\//i.test(it.image_url)
+              ? `<img class="vs-rss-thumb" src="${esc(it.image_url)}" alt="" referrerpolicy="no-referrer" loading="lazy" />`
+              : "";
+          const dateText = it.published_at ? formatRelTime(it.published_at) : "";
+          let domainText = "";
+          if (it.canonical_url) {
+            try {
+              domainText = new URL(it.canonical_url).hostname.replace(/^www\./, "");
+            } catch {}
+          }
+          return `<article class="vs-rss-card">
+            ${thumb}
+            <div class="vs-rss-card-body">
+              <a class="vs-rss-card-title" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(it.title || "无标题")}</a>
+              ${excerpt ? `<div class="vs-rss-card-excerpt">${esc(excerpt)}</div>` : ""}
+              <div class="vs-rss-card-meta">
+                ${it.author ? `<span>👤 ${esc(it.author)}</span>` : ""}
+                ${dateText ? `<span>🕒 ${esc(dateText)}</span>` : ""}
+                ${domainText ? `<span>🔗 ${esc(domainText)}</span>` : ""}
+              </div>
+            </div>
+          </article>`;
+        })
+        .join("");
+    }
+
+    $("vs-preview-xml").textContent =
+      vs.rssXML || "<!-- 选取条目并完成校验后，将在此展示标准 RSS 2.0 XML 输出 -->";
+    vsUpdateToolbarUI();
+  }
+
+  async function vsSyncServerPreview(immediate = false) {
+    clearTimeout(vs.previewTimer);
+    if (!vs.itemSelector) {
+      vs.items = [];
+      vs.recipeYAML = "";
+      vs.rssXML = "";
+      $("vs-sync-pill").textContent = "等待选取";
+      $("vs-sync-pill").className = "pill pill-muted";
+      vsRenderPreviewSidebar();
+      return;
+    }
+
+    // Immediate optimistic client-side extraction for 0ms visual feedback
+    const iframe = $("vs-iframe");
+    if (iframe && iframe.contentDocument) {
+      const localItems = vsExtractClientPreviewItems(iframe.contentDocument);
+      if (localItems.length) {
+        vs.items = localItems;
+        vsRenderPreviewSidebar();
+      }
+    }
+
+    const runServer = async () => {
+      const seq = ++vs.previewSeq;
+      $("vs-sync-pill").textContent = "服务端校验中…";
+      $("vs-sync-pill").className = "pill pill-info";
+      try {
+        const res = await api("/api/v1/visual/preview", {
+          method: "POST",
+          body: JSON.stringify({
+            session_id: vs.sessionId,
+            url: vs.url,
+            name: $("vs-feed-name").value.trim() || vs.title,
+            description: vs.description,
+            item_selector: vs.itemSelector,
+            fields: vs.fields,
+            full_text: $("vs-opt-fulltext").checked,
+            proxy_media: $("vs-opt-proxy").checked,
+            max_items: 30,
+          }),
+        });
+        if (seq !== vs.previewSeq) return;
+        if (!res.ok) {
+          $("vs-sync-pill").textContent = "校验异常";
+          $("vs-sync-pill").className = "pill pill-err";
+          toast(res.error || "规则校验失败");
+          return;
+        }
+        vs.items = res.items || [];
+        vs.recipeYAML = res.recipe_yaml || "";
+        vs.rssXML = res.rss_xml || "";
+        const warnEl = $("vs-warning-banner");
+        if (res.warnings && res.warnings.length) {
+          warnEl.textContent = res.warnings.join(" ");
+          warnEl.classList.remove("hidden");
+        } else {
+          warnEl.classList.add("hidden");
+        }
+        $("vs-sync-pill").textContent = `已校验 · ${vs.items.length} 条`;
+        $("vs-sync-pill").className = vs.items.length ? "pill pill-ok" : "pill pill-warn";
+        vsRenderPreviewSidebar();
+      } catch (e) {
+        if (seq !== vs.previewSeq) return;
+        $("vs-sync-pill").textContent = "校验失败";
+        $("vs-sync-pill").className = "pill pill-err";
+      }
+    };
+
+    if (immediate) {
+      await runServer();
+    } else {
+      vs.previewTimer = setTimeout(runServer, 200);
+    }
+  }
+
+  function vsTryAutoExpandForSecondary(doc, clickedEl) {
+    const cards = vsSafeQueryAll(doc, vs.itemSelector);
+    if (!cards.length) return null;
+
+    // Find closest existing card by climbing LCA from clickedEl
+    let anc = clickedEl.parentElement;
+    let guard = 0;
+    while (anc && !/^(body|html)$/i.test(anc.tagName) && guard < 6) {
+      guard++;
+      const containedCards = cards.filter((c) => anc.contains(c));
+      if (containedCards.length === 1) {
+        // Found a clean single-item wrapper enclosing BOTH the existing card and the clicked secondary element!
+        const origCard = containedCards[0];
+        const origTitleEl = vs.fields.title ? vsSafeQueryOne(origCard, vs.fields.title.path) : origCard;
+        const cands = vsBuildContainerCandidates(doc, origTitleEl || origCard);
+        const matchCand = cands.find((c) => c.element === anc);
+        if (matchCand) {
+          return { newCand: matchCand, origCard, allCands: cands };
+        }
+      } else if (containedCards.length > 1) {
+        break; // Reached the list container holding multiple cards — stop!
+      }
+      anc = anc.parentElement;
+    }
+    return null;
+  }
+
+  function vsRebaseFieldsToCard(oldCard, newCard) {
+    const nextFields = {};
+    for (const [k, rule] of Object.entries(vs.fields)) {
+      if (!rule || !rule.path) continue;
+      const oldEl = vsSafeQueryOne(oldCard, rule.path);
+      if (oldEl && (oldEl === newCard || newCard.contains(oldEl))) {
+        nextFields[k] = Object.assign({}, rule, { path: vsBuildRelativeSelector(newCard, oldEl) });
+      }
+    }
+    return nextFields;
+  }
+
+  function vsHandleCanvasClick(rawEl) {
+    const iframe = $("vs-iframe");
+    if (!iframe || !iframe.contentDocument) return;
+    const doc = iframe.contentDocument;
+    const el = vsNormalizePickedElement(rawEl, vs.activeField);
+    if (!el) return;
+
+    $("vs-created-bar").classList.add("hidden");
+
+    const currentCards = vs.itemSelector ? vsSafeQueryAll(doc, vs.itemSelector) : [];
+    const containingCard = currentCards.find((c) => c === el || c.contains(el)) || null;
+
+    if (vs.activeField === "title" || !vs.itemSelector) {
+      if (!containingCard || !vs.itemSelector) {
+        const cands = vsBuildContainerCandidates(doc, el);
+        if (!cands.length) {
+          return toast("未检测到重复条目结构，请尝试点击文章列表中的标题链接。");
+        }
+        // Pick highest-scoring repeating container
+        let bestIdx = 0;
+        for (let i = 1; i < cands.length; i++) {
+          if (cands[i].score > cands[bestIdx].score) bestIdx = i;
+        }
+        const best = cands[bestIdx];
+        vs.containerChain = cands;
+        vs.containerIdx = bestIdx;
+        vs.anchorElement = el;
+        vs.itemSelector = best.selector;
+        vs.fields = { title: { path: best.relTitle } };
+        vs.linkManual = false;
+        const autoLink = vsResolveLinkForCard(best.element, el);
+        if (autoLink) vs.fields.link = autoLink;
+        toast(`已自动框选 ${best.count} 条内容！可继续点选「简介 / 图片 / 日期」，或直接生成 RSS`);
+      } else {
+        vs.anchorElement = el;
+        vs.fields.title = { path: vsBuildRelativeSelector(containingCard, el) };
+        if (!vs.linkManual) {
+          const autoLink = vsResolveLinkForCard(containingCard, el);
+          if (autoLink) vs.fields.link = autoLink;
+        }
+        toast("已更新标题选取规则");
+      }
+      vsPaintOverlays();
+      vsSyncServerPreview(false);
+      return;
+    }
+
+    // Secondary field picking (summary, image, published_at, author, link)
+    let targetCard = containingCard;
+    if (!targetCard) {
+      const expanded = vsTryAutoExpandForSecondary(doc, el);
+      if (expanded) {
+        vs.fields = vsRebaseFieldsToCard(expanded.origCard, expanded.newCand.element);
+        vs.itemSelector = expanded.newCand.selector;
+        vs.containerChain = expanded.allCands;
+        vs.containerIdx = expanded.allCands.indexOf(expanded.newCand);
+        targetCard = expanded.newCand.element;
+        toast(`已自动扩大条目框以包含【${VS_FIELD_META[vs.activeField].label}】（共 ${expanded.newCand.count} 条）`);
+      } else {
+        return toast(`该元素不在当前蓝色条目框内，请点击条目框内元素，或点击上方「+ 扩大」范围。`);
+      }
+    }
+
+    const relPath = vsBuildRelativeSelector(targetCard, el);
+    const rule = { path: relPath };
+    if (vs.activeField === "link") {
+      rule.attr = "href";
+      vs.linkManual = true;
+    } else if (vs.activeField === "published_at" && el.hasAttribute("datetime")) {
+      rule.attr = "datetime";
+    }
+    vs.fields[vs.activeField] = rule;
+    toast(`已框选全部条目的【${VS_FIELD_META[vs.activeField].label}】`);
+    vsPaintOverlays();
+    vsSyncServerPreview(false);
+  }
+
+  function vsAdjustContainerScope(delta) {
+    const iframe = $("vs-iframe");
+    if (!iframe || !iframe.contentDocument) return;
+    const nextIdx = vs.containerIdx + delta;
+    if (nextIdx < 0 || nextIdx >= vs.containerChain.length) return;
+    const prevCand = vs.containerChain[vs.containerIdx];
+    const nextCand = vs.containerChain[nextIdx];
+    if (!prevCand || !nextCand) return;
+
+    const rebased = {};
+    for (const [k, rule] of Object.entries(vs.fields)) {
+      if (!rule || !rule.path) continue;
+      const oldEl = vsSafeQueryOne(prevCand.element, rule.path);
+      if (oldEl && (oldEl === nextCand.element || nextCand.element.contains(oldEl))) {
+        rebased[k] = Object.assign({}, rule, { path: vsBuildRelativeSelector(nextCand.element, oldEl) });
+      }
+    }
+    if (!rebased.title && vs.anchorElement && nextCand.element.contains(vs.anchorElement)) {
+      rebased.title = { path: vsBuildRelativeSelector(nextCand.element, vs.anchorElement) };
+    }
+    if (!rebased.link) {
+      const autoLink = vsResolveLinkForCard(nextCand.element, vs.anchorElement);
+      if (autoLink) rebased.link = autoLink;
+    }
+
+    vs.containerIdx = nextIdx;
+    vs.itemSelector = nextCand.selector;
+    vs.fields = rebased;
+    toast(`条目框范围已${delta > 0 ? "扩大" : "缩小"}（${nextCand.selector} · ${nextCand.count} 条）`);
+    vsPaintOverlays();
+    vsSyncServerPreview(false);
+  }
+
+  function vsApplySuggestedSelection() {
+    if (!vs.suggested || !vs.suggested.item_selector) {
+      return toast("未能自动推测列表结构，请直接在左侧网页点选任意文章标题。");
+    }
+    vs.itemSelector = vs.suggested.item_selector;
+    vs.fields = JSON.parse(JSON.stringify(vs.suggested.fields || {}));
+    vs.linkManual = false;
+    vs.items = vs.suggested.items || [];
+    vs.recipeYAML = vs.suggested.recipe_yaml || "";
+    vs.rssXML = vs.suggested.rss_xml || "";
+
+    // Build scope chain from first matched card's title so +/- scope buttons work immediately
+    const iframe = $("vs-iframe");
+    if (iframe && iframe.contentDocument) {
+      const cards = vsSafeQueryAll(iframe.contentDocument, vs.itemSelector);
+      if (cards.length) {
+        const titleEl = vs.fields.title ? vsSafeQueryOne(cards[0], vs.fields.title.path) : cards[0];
+        vs.anchorElement = titleEl || cards[0];
+        const cands = vsBuildContainerCandidates(iframe.contentDocument, vs.anchorElement);
+        vs.containerChain = cands;
+        vs.containerIdx = cands.findIndex((c) => c.selector === vs.itemSelector || c.element === cards[0]);
+      }
+    }
+
+    $("vs-sync-pill").textContent = `已智能框选 · ${vs.items.length} 条`;
+    $("vs-sync-pill").className = vs.items.length ? "pill pill-ok" : "pill pill-warn";
+    vsPaintOverlays();
+    vsRenderPreviewSidebar();
+    toast(`智能自动框选完成（${vs.items.length} 条）！可直接点击网页元素补充或调整字段`);
+  }
+
+  function vsBindIframeDocument() {
+    const iframe = $("vs-iframe");
+    if (!iframe || !iframe.contentDocument || !iframe.contentWindow) return;
+    const doc = iframe.contentDocument;
+    const win = iframe.contentWindow;
+    if (doc._rssbarBound) return;
+    doc._rssbarBound = true;
+
+    vsEnsureOverlayRoot(doc);
+
+    doc.addEventListener(
+      "mousemove",
+      (e) => {
+        const target = e.target;
+        if (target === vs.hoverTarget) return;
+        vs.hoverTarget = target;
+        if (vs.hoverRaf) cancelAnimationFrame(vs.hoverRaf);
+        vs.hoverRaf = requestAnimationFrame(() => vsDrawHoverBox(target));
+      },
+      true
+    );
+
+    doc.addEventListener(
+      "mouseleave",
+      () => {
+        vs.hoverTarget = null;
+        vsDrawHoverBox(null);
+      },
+      true
+    );
+
+    doc.addEventListener(
+      "click",
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        vsHandleCanvasClick(e.target);
+      },
+      true
+    );
+
+    // Block form submission / mousedown navigation quirks
+    doc.addEventListener(
+      "submit",
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      },
+      true
+    );
+
+    win.addEventListener("resize", vsScheduleRepaint, { passive: true });
+    doc.addEventListener("load", vsScheduleRepaint, true);
+
+    // Repaint once late stylesheets/fonts settle
+    setTimeout(vsPaintOverlays, 180);
+    setTimeout(vsPaintOverlays, 700);
+    setTimeout(vsPaintOverlays, 1600);
+  }
+
+  function vsSetActiveField(field) {
+    if (!VS_FIELD_META[field]) return;
+    vs.activeField = field;
+    vsUpdateToolbarUI();
+  }
+
+  function vsSetPreviewTab(tab) {
+    vs.previewTab = tab;
+    document.querySelectorAll("[data-vs-ptab]").forEach((b) => b.classList.toggle("active", b.dataset.vsPtab === tab));
+    ["cards", "xml", "selectors"].forEach((t) => {
+      const el = $(`vs-pane-${t}`);
+      if (el) el.classList.toggle("active", t === tab);
+    });
+  }
+
+  function vsResetSelection() {
+    vs.itemSelector = "";
+    vs.fields = {};
+    vs.linkManual = false;
+    vs.containerChain = [];
+    vs.containerIdx = -1;
+    vs.anchorElement = null;
+    vs.items = [];
+    vs.recipeYAML = "";
+    vs.rssXML = "";
+    vs.activeField = "title";
+    $("vs-created-bar").classList.add("hidden");
+    $("vs-sync-pill").textContent = "等待选取";
+    $("vs-sync-pill").className = "pill pill-muted";
+    vsPaintOverlays();
+    vsRenderPreviewSidebar();
+  }
+
+  async function openVisualStudio(rawUrl) {
+    let url = String(rawUrl || "").trim();
+    if (!url) return toast("请先输入想要可视化自定义订阅的网页链接");
+    if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+
+    vs.open = true;
+    vs.url = url;
+    vsResetSelection();
+    $("visual-studio").classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+    $("vs-url-input").value = url;
+    $("vs-feed-name").value = "";
+    $("vs-warning-banner").classList.add("hidden");
+    $("vs-error-state").classList.add("hidden");
+    $("vs-loading").classList.remove("hidden");
+    $("vs-loading-text").textContent = `正在安全抓取并构建可视化画布：${url}`;
+    $("vs-iframe").removeAttribute("src");
+
+    try {
+      const res = await api("/api/v1/visual/snapshot", {
+        method: "POST",
+        body: JSON.stringify({ url, auto_suggest: true }),
+      });
+
+      if (!res.ok) {
+        $("vs-loading").classList.add("hidden");
+        $("vs-error-state").classList.remove("hidden");
+        $("vs-error-state").innerHTML = `
+          <strong style="color:var(--err-text);font-size:15px;">无法加载该网页的可视化画布</strong>
+          <div style="max-width:460px;">${esc(res.error || "目标网页返回异常")}</div>
+          <div class="btn-row">
+            <button id="vs-err-retry" class="btn btn-sm btn-primary" type="button">重试加载</button>
+            <button id="vs-err-close" class="btn btn-sm btn-glass" type="button">返回面板</button>
+          </div>`;
+        $("vs-err-retry").addEventListener("click", () => openVisualStudio($("vs-url-input").value));
+        $("vs-err-close").addEventListener("click", closeVisualStudio);
+        return;
+      }
+
+      vs.sessionId = res.session_id;
+      vs.url = res.url || url;
+      vs.finalUrl = res.final_url || url;
+      vs.title = res.title || "";
+      vs.description = res.description || "";
+      vs.levelUsed = res.level_used || "L1";
+      vs.suggested = res.suggested_item_selector
+        ? {
+            item_selector: res.suggested_item_selector,
+            fields: res.suggested_fields || {},
+            items: res.suggested_items || [],
+            recipe_yaml: res.suggested_recipe_yaml || "",
+            rss_xml: res.suggested_rss_xml || "",
+          }
+        : null;
+
+      $("vs-url-input").value = vs.finalUrl;
+      $("vs-feed-name").value = vs.title || vs.finalUrl;
+      $("vs-level-badge").textContent = `${humanLevel(vs.levelUsed)} · ${res.latency_ms || 0}ms`;
+      $("vs-level-badge").classList.remove("hidden");
+
+      if (res.warnings && res.warnings.length) {
+        $("vs-warning-banner").textContent = res.warnings.join(" ");
+        $("vs-warning-banner").classList.remove("hidden");
+      }
+
+      const iframe = $("vs-iframe");
+      iframe.onload = () => {
+        $("vs-loading").classList.add("hidden");
+        vsBindIframeDocument();
+        // If auto-suggestion found clean items, pre-populate visual boxes so user immediately sees results and can tweak!
+        if (vs.suggested && vs.suggested.items && vs.suggested.items.length >= 2) {
+          vsApplySuggestedSelection();
+        } else {
+          vsUpdateToolbarUI();
+        }
+      };
+      iframe.src = res.frame_url;
+    } catch (e) {
+      $("vs-loading").classList.add("hidden");
+      $("vs-error-state").classList.remove("hidden");
+      $("vs-error-state").innerHTML = `
+        <strong style="color:var(--err-text);font-size:15px;">加载画布失败</strong>
+        <div>${esc(e.message)}</div>
+        <button id="vs-err-close2" class="btn btn-sm btn-glass" type="button">返回面板</button>`;
+      $("vs-err-close2").addEventListener("click", closeVisualStudio);
+    }
+  }
+
+  function closeVisualStudio() {
+    vs.open = false;
+    clearTimeout(vs.previewTimer);
+    clearTimeout(vs.repaintTimer);
+    $("visual-studio").classList.add("hidden");
+    $("vs-iframe").removeAttribute("src");
+    document.body.style.overflow = "";
+  }
+
+  async function confirmVisualSubscribe() {
+    if (!vs.itemSelector) return toast("请先在左侧网页点选至少一个条目标题");
+    const btn = $("btn-vs-confirm");
+    btn.disabled = true;
+    $("vs-confirm-label").textContent = "正在编译抗改版指纹并创建 RSS…";
+    try {
+      // Guarantee authoritative server-compiled fingerprinted Recipe YAML & items
+      await vsSyncServerPreview(true);
+      if (!vs.recipeYAML || !vs.items.length) {
+        toast("当前选择器未提取到有效条目，请调整框选后再确认");
+        return;
+      }
+      const name = $("vs-feed-name").value.trim() || vs.title || vs.url;
+      const created = await api("/api/v1/sources", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          description: vs.description || "",
+          url: vs.url,
+          site_url: vs.finalUrl || vs.url,
+          current_level: vs.levelUsed || "L1",
+          recipe_yaml: vs.recipeYAML,
+          full_text: $("vs-opt-fulltext").checked,
+          proxy_media: $("vs-opt-proxy").checked,
+          initial_items: vs.items,
+        }),
+      });
+      vs.createdRssUrl = created.feed_urls.rss;
+      $("vs-created-url").textContent = vs.createdRssUrl;
+      $("vs-created-bar").classList.remove("hidden");
+      toast(`已成功创建「${name}」并复制 RSS 订阅链接！`);
+      copyText(vs.createdRssUrl, " 自定义 RSS 链接");
+      loadHealthAndStats();
+      loadSources();
+    } catch (e) {
+      toast("创建订阅失败：" + e.message);
+    } finally {
+      vsUpdateToolbarUI();
+    }
+  }
+
+  // Homepage Custom Visual Subscription bindings
+  if ($("btn-open-visual")) {
+    $("btn-open-visual").addEventListener("click", () => openVisualStudio($("custom-visual-url").value));
+  }
+  if ($("custom-visual-url")) {
+    $("custom-visual-url").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") openVisualStudio($("custom-visual-url").value);
+    });
+  }
+  document.querySelectorAll("[data-visual-url]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("custom-visual-url").value = btn.dataset.visualUrl;
+      openVisualStudio(btn.dataset.visualUrl);
+    });
+  });
+  if ($("btn-disc-to-visual")) {
+    $("btn-disc-to-visual").addEventListener("click", () => {
+      const target = (state.lastDiscover && state.lastDiscover.site_url) || $("disc-url").value.trim();
+      openVisualStudio(target);
+    });
+  }
+
+  // Visual Studio internal bindings
+  $("btn-vs-close").addEventListener("click", closeVisualStudio);
+  $("btn-vs-reload").addEventListener("click", () => openVisualStudio($("vs-url-input").value));
+  $("vs-url-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") openVisualStudio($("vs-url-input").value);
+  });
+  $("btn-vs-auto").addEventListener("click", vsApplySuggestedSelection);
+  $("btn-vs-reset").addEventListener("click", () => {
+    vsResetSelection();
+    toast("已清空框选，可重新点选任意文章标题");
+  });
+  $("btn-vs-shrink").addEventListener("click", () => vsAdjustContainerScope(-1));
+  $("btn-vs-expand").addEventListener("click", () => vsAdjustContainerScope(1));
+  $("btn-vs-confirm").addEventListener("click", confirmVisualSubscribe);
+  $("btn-vs-copy-rss").addEventListener("click", () => copyText(vs.createdRssUrl, " RSS 链接"));
+  $("btn-vs-copy-xml").addEventListener("click", () => copyText(vs.rssXML || "", " RSS 2.0 XML"));
+
+  document.querySelectorAll("[data-vs-field]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      const clr = e.target.closest("[data-fclear]");
+      if (clr) {
+        e.stopPropagation();
+        const f = clr.dataset.fclear;
+        delete vs.fields[f];
+        if (f === "link") vs.linkManual = false;
+        if (f === "title") {
+          vsResetSelection();
+          return;
+        }
+        vsPaintOverlays();
+        vsSyncServerPreview(false);
+        return;
+      }
+      vsSetActiveField(btn.dataset.vsField);
+    });
+  });
+
+  document.querySelectorAll("[data-vs-ptab]").forEach((btn) => {
+    btn.addEventListener("click", () => vsSetPreviewTab(btn.dataset.vsPtab));
+  });
+
+  $("btn-vs-apply-selectors").addEventListener("click", () => {
+    const itemSel = $("vs-sel-item").value.trim();
+    if (!itemSel) return toast("条目容器选择器 (item_selector) 不能为空");
+    vs.itemSelector = itemSel;
+    const nextFields = {};
+    const pairs = [
+      ["title", "vs-sel-title", ""],
+      ["link", "vs-sel-link", "href"],
+      ["summary", "vs-sel-summary", ""],
+      ["image", "vs-sel-image", ""],
+      ["published_at", "vs-sel-date", ""],
+      ["author", "vs-sel-author", ""],
+    ];
+    for (const [k, id, defaultAttr] of pairs) {
+      const val = $(id).value.trim();
+      if (val) {
+        nextFields[k] = defaultAttr ? { path: val, attr: defaultAttr } : { path: val };
+      }
+    }
+    vs.fields = nextFields;
+    vs.linkManual = Boolean(nextFields.link);
+    vsPaintOverlays();
+    vsSyncServerPreview(true);
+    toast("已应用自定义选择器并刷新框选与预览");
+  });
+
+  $("vs-feed-name").addEventListener("change", () => {
+    if (vs.itemSelector) vsSyncServerPreview(false);
+  });
+  $("vs-opt-proxy").addEventListener("change", () => {
+    if (vs.itemSelector) vsSyncServerPreview(false);
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && vs.open) closeVisualStudio();
+  });
+
+  // ============================================================================
   // Bootstrap
   // ============================================================================
   function bootstrap() {
