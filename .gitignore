@@ -29,6 +29,10 @@ venv/
 .ruff_cache/
 *.egg-info/
 
+# Node / Web frontend
+web/node_modules/
+web/.vite/
+
 # OS & Editors
 .DS_Store
 Thumbs.db

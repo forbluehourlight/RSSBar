@@ -5,7 +5,7 @@ import (
 	"io/fs"
 )
 
-//go:embed static/*
+//go:embed all:static
 var embedded embed.FS
 
 // FS returns the embedded static web console filesystem rooted at static/.
