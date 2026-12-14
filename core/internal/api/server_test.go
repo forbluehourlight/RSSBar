@@ -6,6 +6,9 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -26,10 +29,18 @@ import (
 )
 
 func TestFullCoreAPIPipelineFeedsAndAutoHeal(t *testing.T) {
-	// 1. Mock upstream image server for Media Proxy verification
+	// 1. Mock upstream image server for Media Proxy verification (real 32x32 colorful PNG)
+	pngImg := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+	for y := 0; y < 32; y++ {
+		for x := 0; x < 32; x++ {
+			pngImg.SetNRGBA(x, y, color.NRGBA{R: uint8(x * 8), G: uint8(y * 8), B: 180, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, pngImg)
 	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
-		_, _ = w.Write([]byte("FAKEPNGDATA"))
+		_, _ = w.Write(pngBuf.Bytes())
 	}))
 	defer imgSrv.Close()
 
@@ -226,8 +237,8 @@ health:
 	signedURL := mp.BuildProxyURL(imgSrv.URL+"/pic.png", "https://broken.example.com")
 	mediaPath := strings.TrimPrefix(signedURL, cfg.PublicURL)
 	mRR := doReq("GET", mediaPath, nil, "")
-	if mRR.Code != http.StatusOK || mRR.Body.String() != "FAKEPNGDATA" {
-		t.Fatalf("media proxy fetch failed (%d): %q", mRR.Code, mRR.Body.String())
+	if mRR.Code != http.StatusOK || !bytes.Equal(mRR.Body.Bytes(), pngBuf.Bytes()) {
+		t.Fatalf("media proxy fetch failed (%d): len=%d", mRR.Code, mRR.Body.Len())
 	}
 	badMediaRR := doReq("GET", "/media/deadbeef00000000?u=aHR0cHM6Ly9leGFtcGxlLmNvbQ&r=", nil, "")
 	if badMediaRR.Code != http.StatusForbidden {

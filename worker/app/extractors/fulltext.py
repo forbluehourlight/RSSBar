@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
-from app.netutil import sanitize_article_html
+from app.netutil import is_placeholder_image_url, sanitize_article_html
 
 logger = logging.getLogger("rssbar.extractor.fulltext")
 
@@ -102,6 +102,9 @@ def extract_full_text(html: str, url: str = "") -> FullTextResult:
             author = getattr(doc, "author", None) or ""
             pub_date = getattr(doc, "date", None) or ""
             image = getattr(doc, "image", None) or ""
+
+            if is_placeholder_image_url(image):
+                image = ""
 
         if extracted_html and len(extracted_txt) >= 80:
             return FullTextResult(

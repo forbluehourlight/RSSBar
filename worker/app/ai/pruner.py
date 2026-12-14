@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Comment, Tag
 
-from app.extractors.adaptive import HASH_CLASS_RE, semantic_classes
+from app.extractors.adaptive import HASH_CLASS_RE, _extract_best_image_url, _is_placeholder_image, semantic_classes
 from app.extractors.jsonpath import discover_article_arrays, extract_embedded_json_sources
 from app.fetchers.http_tls import FetchedPage
 
@@ -227,7 +227,7 @@ DATE_TEXT_RE = re.compile(
     r"(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}|\d{1,2}月\d{1,2}日|\d+\s*(?:秒|分钟|小时|天|周|月)前|\b\d+\s*(?:sec|min|hour|hr|day|week|h|m|d)s?\s*ago\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}\b)",
     re.I,
 )
-AVATAR_HINT_RE = re.compile(r"(?:avatar|icon|logo|emoji|badge|favicon|sprite)", re.I)
+AVATAR_HINT_RE = re.compile(r"(?:avatar|portrait|icon|logo|emoji|badge|favicon|sprite|placeholder|skeleton|loading|spinner|lazyload|corner)", re.I)
 
 
 def _best_semantic_class(tag: Tag) -> str:
@@ -451,21 +451,53 @@ def _detect_dom_article_cluster(html: str) -> dict[str, Any] | None:
                 fields["published_at"] = {"path": _relative_selector_for(sample, cand_d)}
                 break
 
-    # Image: prefer non-avatar content image (supporting src, data-src, data-original, srcset)
+    # Image: prefer non-avatar, non-placeholder content image that actually varies across cards
     for img in sample.find_all("img"):
+        if str(img.get("aria-hidden") or "").lower() == "true":
+            continue
         src_hint = " ".join(
             str(img.get(k) or "") for k in ("src", "data-src", "data-original", "data-lazy-src", "class", "alt")
         )
         if AVATAR_HINT_RE.search(src_hint):
             continue
-        # Skip tiny icons (<= 32px explicit width/height)
-        w = str(img.get("width") or "").rstrip("px")
-        if w.isdigit() and int(w) <= 32:
+        # Skip images nested inside avatar/portrait/badge containers
+        anc_bad = False
+        cur_p = img.parent
+        for _ in range(3):
+            if not isinstance(cur_p, Tag) or cur_p is sample:
+                break
+            pcls = " ".join(cur_p.get("class") or [])
+            if AVATAR_HINT_RE.search(pcls):
+                anc_bad = True
+                break
+            cur_p = cur_p.parent
+        if anc_bad:
             continue
-        has_img_url = any(img.get(k) for k in ("data-src", "data-original", "data-lazy-src", "srcset", "src"))
-        if has_img_url:
-            fields["image"] = {"path": _relative_selector_for(sample, img)}
-            break
+        # Skip tiny icons (<= 48px explicit width/height)
+        w = str(img.get("width") or "").rstrip("px")
+        h = str(img.get("height") or "").rstrip("px")
+        if (w.isdigit() and int(w) <= 48) or (h.isdigit() and int(h) <= 48):
+            continue
+        img_sel = _relative_selector_for(sample, img)
+        # Verify across sibling cards that this selector yields real, non-placeholder, non-identical images
+        valid_urls: list[str] = []
+        for card in best_group[:12]:
+            try:
+                m_el = card.select_one(img_sel) if img_sel not in ("", ".") else card
+            except Exception:
+                m_el = None
+            if m_el is None:
+                continue
+            cand_u = _extract_best_image_url(m_el)
+            if cand_u and not _is_placeholder_image(cand_u):
+                valid_urls.append(cand_u.rstrip("/"))
+        if len(valid_urls) < 2:
+            continue
+        if len(valid_urls) >= 3 and len(set(valid_urls)) == 1:
+            # Every card resolves to one identical fallback/placeholder/logo URL — skip image extraction!
+            continue
+        fields["image"] = {"path": img_sel}
+        break
 
     return {"item_selector": best_sel, "fields": fields}
 

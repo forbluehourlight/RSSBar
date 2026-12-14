@@ -17,6 +17,7 @@ from dateutil import parser as dateparser
 from app.extractors.jsonpath import extract_embedded_json_sources, query_first, query_jsonpath
 from app.fetchers.http_tls import FetchedPage
 from app.models.schemas import WorkerItem
+from app.netutil import is_placeholder_image_url, strip_bad_images_from_html
 
 logger = logging.getLogger("rssbar.extractor.adaptive")
 
@@ -201,6 +202,44 @@ def compute_recipe_fingerprints(html: str, recipe_dict: dict[str, Any]) -> dict[
     return recipe_dict
 
 
+def prune_placeholder_and_duplicate_images(items: list[WorkerItem]) -> list[WorkerItem]:
+    """
+    Removes placeholder/skeleton images and batch-repeated identical stub covers
+    (e.g. when >= 3 articles in one feed batch all point to the exact same fallback image URL),
+    stripping matching <img> tags and empty wrappers from content_html.
+    """
+    if not items:
+        return items
+
+    img_counts: Counter[str] = Counter()
+    with_img = 0
+    for it in items:
+        raw_img = (it.image_url or "").strip()
+        if raw_img and not is_placeholder_image_url(raw_img):
+            img_counts[raw_img.rstrip("/")] += 1
+            with_img += 1
+
+    bad_urls: set[str] = set()
+    if len(items) >= 3 and with_img >= 3:
+        for norm_u, cnt in img_counts.items():
+            if cnt >= 3 and (cnt / with_img) >= 0.60:
+                bad_urls.add(norm_u)
+
+    for it in items:
+        img = (it.image_url or "").strip()
+        if img and (is_placeholder_image_url(img) or img.rstrip("/") in bad_urls):
+            it.image_url = ""
+        enc = (it.enclosure_url or "").strip()
+        enc_t = (it.enclosure_type or "").lower()
+        if enc and (enc_t.startswith("image/") or (not enc_t and enc.rstrip("/") in bad_urls)):
+            if is_placeholder_image_url(enc) or enc.rstrip("/") in bad_urls:
+                it.enclosure_url = ""
+                it.enclosure_type = ""
+        if it.content_html and "<img" in it.content_html.lower():
+            it.content_html = strip_bad_images_from_html(it.content_html, bad_urls)
+    return items
+
+
 def execute_recipe(page: FetchedPage, recipe_dict: dict[str, Any]) -> tuple[list[WorkerItem], bool, dict[str, Any]]:
     """
     Executes a declarative Recipe against a FetchedPage.
@@ -213,7 +252,7 @@ def execute_recipe(page: FetchedPage, recipe_dict: dict[str, Any]) -> tuple[list
     base_url = page.final_url or page.url
 
     if strategy == "native_feed":
-        items = _extract_native_feed_xml(page, base_url, max_items)
+        items = prune_placeholder_and_duplicate_images(_extract_native_feed_xml(page, base_url, max_items))
         return items, False, recipe_dict
 
     if strategy == "sitemap":
@@ -221,17 +260,19 @@ def execute_recipe(page: FetchedPage, recipe_dict: dict[str, Any]) -> tuple[list
         return items, False, recipe_dict
 
     if strategy in ("hydration_json", "xhr_intercept", "json_api"):
-        items = _extract_json_strategy(page, extract, base_url, max_items)
+        items = prune_placeholder_and_duplicate_images(_extract_json_strategy(page, extract, base_url, max_items))
         return items, False, recipe_dict
 
     if strategy == "adaptive_dom":
-        return _extract_adaptive_dom(page, recipe_dict, base_url, max_items)
+        items, relocated, updated = _extract_adaptive_dom(page, recipe_dict, base_url, max_items)
+        return prune_placeholder_and_duplicate_images(items), relocated, updated
 
     # Fallback: try embedded JSON then DOM
-    items = _extract_json_strategy(page, extract, base_url, max_items)
+    items = prune_placeholder_and_duplicate_images(_extract_json_strategy(page, extract, base_url, max_items))
     if items:
         return items, False, recipe_dict
-    return _extract_adaptive_dom(page, recipe_dict, base_url, max_items)
+    items, relocated, updated = _extract_adaptive_dom(page, recipe_dict, base_url, max_items)
+    return prune_placeholder_and_duplicate_images(items), relocated, updated
 
 
 def _extract_json_strategy(
@@ -370,6 +411,8 @@ def _extract_adaptive_dom(
         image = _extract_dom_field(node, fields.get("image"), fingerprints.get("image"), prefer_src=True)
         if image:
             image = _resolve_clean_url(base_url, image)
+        if image and _is_placeholder_image(image):
+            image = ""
         pub_raw = _extract_dom_field(node, fields.get("published_at"), fingerprints.get("published_at"), prefer_date=True)
         pub_iso = _normalize_date(pub_raw)
 
@@ -411,22 +454,8 @@ _LAZY_IMG_ATTRS = (
     "data-image",
     "data-hi-res-src",
 )
-_IMG_PLACEHOLDER_PATTERNS = (
-    "data:image/svg",
-    "data:image/gif;base64,r0lgod",
-    "blank.gif",
-    "spacer.gif",
-    "transparent.png",
-    "pixel.gif",
-    "1x1.",
-)
-
-
 def _is_placeholder_image(val: str) -> bool:
-    low = (val or "").strip().lower()
-    if not low or low.startswith("javascript:") or low == "#":
-        return True
-    return any(p in low for p in _IMG_PLACEHOLDER_PATTERNS)
+    return is_placeholder_image_url(val)
 
 
 def _pick_from_srcset(srcset: str) -> str:

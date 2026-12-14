@@ -66,6 +66,9 @@ func NewServer(
 	trSvc := translate.New(store, vault)
 	trSvc.SetAllowPrivateNet(cfg.AllowPrivateNetwork)
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	if sched != nil && mediaProxy != nil {
+		sched.SetMediaProxy(mediaProxy)
+	}
 	return &Server{
 		cfg:        cfg,
 		store:      store,
@@ -83,6 +86,54 @@ func NewServer(
 		bgCtx:      bgCtx,
 		bgCancel:   bgCancel,
 	}
+}
+
+func (s *Server) cleanWorkerItemsImages(ctx context.Context, items []workerclient.WorkerItem, liveProbe bool) ([]workerclient.WorkerItem, int) {
+	if len(items) == 0 {
+		return items, 0
+	}
+	dbItems := make([]db.Item, len(items))
+	for i, wi := range items {
+		dbItems[i] = wi.ToDBItem()
+	}
+	var cleaned []db.Item
+	var removed int
+	if s.mediaProxy != nil {
+		cleaned, removed = s.mediaProxy.CleanItemsImages(ctx, dbItems, liveProbe)
+	} else {
+		cleaned = media.CleanItemsImagesStatic(dbItems, nil)
+	}
+	out := make([]workerclient.WorkerItem, len(items))
+	for i, wi := range items {
+		wi.ImageURL = cleaned[i].ImageURL
+		wi.EnclosureURL = cleaned[i].EnclosureURL
+		wi.EnclosureType = cleaned[i].EnclosureType
+		wi.ContentHTML = cleaned[i].ContentHTML
+		wi.Summary = cleaned[i].Summary
+		out[i] = wi
+	}
+	return out, removed
+}
+
+func stripImageRuleFromRecipeYAML(rawYAML string) (string, bool) {
+	if strings.TrimSpace(rawYAML) == "" {
+		return rawYAML, false
+	}
+	rec, err := recipe.ParseYAML(rawYAML)
+	if err != nil || rec == nil || rec.Extract.Fields == nil {
+		return rawYAML, false
+	}
+	if _, hasImg := rec.Extract.Fields["image"]; !hasImg {
+		return rawYAML, false
+	}
+	delete(rec.Extract.Fields, "image")
+	if rec.Extract.Fingerprints != nil {
+		delete(rec.Extract.Fingerprints, "image")
+	}
+	if yml, err := rec.ToYAML(); err == nil && yml != "" {
+		return yml, true
+	}
+	return rawYAML, false
 }
 
 // Wait cancels and drains server-owned background goroutines before DB shutdown.
@@ -706,6 +757,25 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	cleanedPreview, imgRemoved := s.cleanWorkerItemsImages(r.Context(), wResp.PreviewItems, true)
+	wResp.PreviewItems = cleanedPreview
+	if imgRemoved > 0 {
+		anyImgLeft := false
+		for _, it := range wResp.PreviewItems {
+			if it.ImageURL != "" {
+				anyImgLeft = true
+				break
+			}
+		}
+		if !anyImgLeft {
+			if strippedYAML, changed := stripImageRuleFromRecipeYAML(wResp.RecipeYAML); changed {
+				wResp.RecipeYAML = strippedYAML
+			}
+			wResp.ValidationNotes = append(wResp.ValidationNotes, "检测到图片为空白占位图或无法加载，已自动取消图片抓取")
+		} else {
+			wResp.ValidationNotes = append(wResp.ValidationNotes, fmt.Sprintf("已自动跳过 %d 张无法加载或空白占位图片", imgRemoved))
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":             wResp.Name,
 		"description":      wResp.Description,
@@ -788,6 +858,12 @@ func (s *Server) writeDiscoveredL0Feed(w http.ResponseWriter, in discoverInput, 
 	}
 	rec.Normalize()
 	yml, _ := rec.ToYAML()
+	previewSlice := l0Res.Items[:min(len(l0Res.Items), 10)]
+	if s.mediaProxy != nil {
+		previewSlice, _ = s.mediaProxy.CleanItemsImages(context.Background(), previewSlice, true)
+	} else {
+		previewSlice = media.CleanItemsImagesStatic(previewSlice, nil)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":             rec.Name,
 		"description":      rec.Description,
@@ -797,7 +873,7 @@ func (s *Server) writeDiscoveredL0Feed(w http.ResponseWriter, in discoverInput, 
 		"strategy":         "native_feed",
 		"used_ai":          false,
 		"recipe_yaml":      yml,
-		"preview_items":    l0Res.Items[:min(len(l0Res.Items), 10)],
+		"preview_items":    previewSlice,
 		"validation_notes": []string{fmt.Sprintf("%s (%d items)", notePrefix, len(l0Res.Items))},
 	})
 }
@@ -921,6 +997,11 @@ func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 		dbItems := make([]db.Item, 0, len(in.InitialItems))
 		for _, wi := range in.InitialItems {
 			dbItems = append(dbItems, wi.ToDBItem())
+		}
+		if s.mediaProxy != nil {
+			dbItems, _ = s.mediaProxy.CleanItemsImages(r.Context(), dbItems, true)
+		} else {
+			dbItems = media.CleanItemsImagesStatic(dbItems, nil)
 		}
 		inserted, _ := s.store.UpsertItems(r.Context(), src.ID, dbItems)
 		_ = s.store.RecordFetchResult(r.Context(), src.ID, src.CurrentLevel, "ok", "", "", "", len(dbItems), inserted, 0, pollSec, time.Now().UTC().Add(time.Duration(pollSec)*time.Second))
@@ -1065,6 +1146,11 @@ func (s *Server) handlePushIngest(w http.ResponseWriter, r *http.Request) {
 	dbItems := make([]db.Item, 0, len(payload.Items))
 	for _, wi := range payload.Items {
 		dbItems = append(dbItems, wi.ToDBItem())
+	}
+	if s.mediaProxy != nil {
+		dbItems, _ = s.mediaProxy.CleanItemsImages(r.Context(), dbItems, true)
+	} else {
+		dbItems = media.CleanItemsImagesStatic(dbItems, nil)
 	}
 	inserted, err := s.store.UpsertItems(r.Context(), src.ID, dbItems)
 	if err != nil {
@@ -1299,6 +1385,7 @@ func (s *Server) handleSourceItems(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	items = media.CleanItemsImagesStatic(items, s.mediaProxy)
 	if r.URL.Query().Get("raw") != "1" && src.Translation != nil && src.Translation.Enabled {
 		items, _ = s.store.ApplyTranslations(r.Context(), items, map[string]*db.SourceTranslation{src.ID: src.Translation})
 	}
@@ -1351,6 +1438,11 @@ func (s *Server) handleTriggerHeal(w http.ResponseWriter, r *http.Request) {
 		dbItems := make([]db.Item, 0, len(healResp.PreviewItems))
 		for _, wi := range healResp.PreviewItems {
 			dbItems = append(dbItems, wi.ToDBItem())
+		}
+		if s.mediaProxy != nil {
+			dbItems, _ = s.mediaProxy.CleanItemsImages(r.Context(), dbItems, true)
+		} else {
+			dbItems = media.CleanItemsImagesStatic(dbItems, nil)
 		}
 		inserted, _ := s.store.UpsertItems(r.Context(), src.ID, dbItems)
 		_ = s.store.RecordFetchResult(r.Context(), src.ID, healResp.LevelUsed, "healed", "", "", "", len(dbItems), inserted, 0, src.PollIntervalSec, time.Now().UTC().Add(time.Duration(src.PollIntervalSec)*time.Second))

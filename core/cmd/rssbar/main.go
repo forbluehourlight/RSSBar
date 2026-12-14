@@ -42,6 +42,7 @@ func main() {
 	smtpSrv := ingest.NewNewsletterServer(store, cfg.SMTPAddr, cfg.SMTPDomain)
 	worker := workerclient.New(cfg.WorkerURL, cfg.WorkerToken, cfg.WorkerTimeout)
 	sched := scheduler.New(cfg, store, vault, l0, worker)
+	sched.SetMediaProxy(mediaProxy)
 	smtpSrv.SetOnItemIngested(func(sourceID string, inserted int) {
 		sched.EnqueueTranslate(sourceID, min(inserted, 5))
 	})

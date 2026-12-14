@@ -404,6 +404,16 @@ def build_visual_recipe_and_extract(
         warnings.append("当前选择器在服务端原始 HTML 中未匹配到条目，请尝试调整容器范围或检查是否依赖前端 JS 动态加载。")
     elif all(not it.canonical_url for it in items):
         warnings.append("已提取到标题，但未检测到条目链接（可点击「链接」字段手动点选文章链接）。")
+    elif "image" in clean_fields and all(not it.image_url for it in items):
+        # Selected image field only yielded placeholders or repeated stub covers — drop image rule automatically!
+        ext_block = updated_rec.get("extract") or {}
+        ext_fields = ext_block.get("fields")
+        if isinstance(ext_fields, dict):
+            ext_fields.pop("image", None)
+        ext_fps = ext_block.get("fingerprints")
+        if isinstance(ext_fps, dict):
+            ext_fps.pop("image", None)
+        warnings.append("检测到的封面图片均为占位图或重复默认图，已自动取消图片抓取，避免阅读器出现空白图片。")
 
     recipe_yaml = yaml.safe_dump(updated_rec, sort_keys=False, allow_unicode=True)
     return items, recipe_yaml, warnings

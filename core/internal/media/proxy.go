@@ -52,6 +52,9 @@ type Proxy struct {
 	fetchSem        chan struct{}
 	inflightMu      sync.Mutex
 	inflight        map[string]*inflightFetch
+	verdictMu       sync.RWMutex
+	verdicts        map[string]imageVerdict
+	probeSem        chan struct{}
 	writeCount      atomic.Uint64
 	evictRunning    atomic.Bool
 }
@@ -74,6 +77,8 @@ func NewProxy(vault *crypto.Vault, publicURL, cacheDir string, maxMB int64) *Pro
 		maxBytes:  maxMB * 1024 * 1024,
 		fetchSem:  make(chan struct{}, maxConcurrentMediaFet),
 		inflight:  make(map[string]*inflightFetch),
+		verdicts:  make(map[string]imageVerdict),
+		probeSem:  make(chan struct{}, maxImageProbeConcurrency),
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	p.httpClient = &http.Client{
@@ -94,8 +99,7 @@ func (p *Proxy) SetAllowPrivateNet(allow bool) {
 	p.allowPrivateNet.Store(allow)
 }
 
-// resolveSmartReferer picks platform-required anti-hotlink Referer headers for walled-garden CDNs
-// (WeChat mmbiz.qpic.cn, Xiaohongshu xhscdn.com, Zhihu zhimg.com, X twimg.com, Weibo sinaimg.cn).
+// resolveSmartReferer picks platform-required anti-hotlink Referer headers for walled-garden & publisher CDNs.
 func resolveSmartReferer(host, fallback string) string {
 	h := strings.ToLower(strings.TrimSpace(host))
 	switch {
@@ -109,9 +113,24 @@ func resolveSmartReferer(host, fallback string) string {
 		return "https://x.com/"
 	case strings.HasSuffix(h, "sinaimg.cn"):
 		return "https://weibo.com/"
+	case strings.HasSuffix(h, "sspai.com"):
+		return "https://sspai.com/"
+	case strings.HasSuffix(h, "36krcdn.com") || strings.HasSuffix(h, "36kr.com"):
+		return "https://36kr.com/"
+	case strings.HasSuffix(h, "doubanio.com"):
+		return "https://www.douban.com/"
+	case strings.HasSuffix(h, "hdslb.com"):
+		return "https://www.bilibili.com/"
+	case strings.HasSuffix(h, "jianshu.io"):
+		return "https://www.jianshu.com/"
 	default:
 		return fallback
 	}
+}
+
+func mediaCacheKey(mediaURL string) string {
+	keyBytes := sha256.Sum256([]byte(mediaURL))
+	return hex.EncodeToString(keyBytes[:16])
 }
 
 func isAllowedMediaMIME(ct string) bool {
@@ -194,8 +213,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	keyBytes := sha256.Sum256([]byte(mediaURL))
-	key := hex.EncodeToString(keyBytes[:16])
+	key := mediaCacheKey(mediaURL)
 	dataPath := filepath.Join(p.cacheDir, key+".bin")
 	metaPath := filepath.Join(p.cacheDir, key+".json")
 
@@ -277,9 +295,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, netutil.ErrBlockedSSRF) || strings.Contains(err.Error(), "blocked SSRF") {
 			call.statusCode = http.StatusForbidden
 			call.errMsg = "blocked unsafe media target"
+			p.MarkBad(mediaURL, "ssrf_blocked", imageBadTTL)
 		} else {
 			call.statusCode = http.StatusBadGateway
 			call.errMsg = "upstream media fetch failed"
+			p.MarkBad(mediaURL, "network_error", imageTransientBadTTL)
 		}
 		http.Error(w, call.errMsg, call.statusCode)
 		return
@@ -288,6 +308,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if resp.StatusCode >= 400 {
 		call.statusCode = http.StatusBadGateway
 		call.errMsg = fmt.Sprintf("upstream returned %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			p.MarkBad(mediaURL, "upstream_transient", imageTransientBadTTL)
+		} else {
+			p.MarkBad(mediaURL, "http_4xx", imageBadTTL)
+		}
 		http.Error(w, call.errMsg, call.statusCode)
 		return
 	}
@@ -319,8 +344,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !isAllowedMediaMIME(ct) {
 		call.statusCode = http.StatusUnsupportedMediaType
 		call.errMsg = "disallowed upstream media content-type"
+		p.MarkBad(mediaURL, "not_image", imageBadTTL)
 		http.Error(w, call.errMsg, call.statusCode)
 		return
+	}
+	lowCT := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+	if strings.HasPrefix(lowCT, "image/") && len(body) <= maxImageProbeBytes {
+		if bad, reason := inspectImagePayload(body, lowCT, true); bad {
+			call.statusCode = http.StatusUnprocessableEntity
+			call.errMsg = "skipped blank or invalid upstream image"
+			p.MarkBad(mediaURL, reason, imageBadTTL)
+			http.Error(w, call.errMsg, call.statusCode)
+			return
+		}
 	}
 
 	p.writeCacheAtomic(dataPath, metaPath, body, cacheMeta{
@@ -328,6 +364,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		OriginalURL: mediaURL,
 		CachedAt:    time.Now().Unix(),
 	})
+	p.MarkOK(mediaURL)
 	call.statusCode = http.StatusOK
 	call.contentType = ct
 

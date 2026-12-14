@@ -13,6 +13,7 @@ import (
 
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
 	"github.com/forbluehourlight/RSSBar/core/internal/ingest"
+	"github.com/forbluehourlight/RSSBar/core/internal/media"
 	"github.com/forbluehourlight/RSSBar/core/internal/netutil"
 	"github.com/forbluehourlight/RSSBar/core/internal/recipe"
 	"github.com/forbluehourlight/RSSBar/core/internal/translate"
@@ -467,6 +468,13 @@ func (s *Server) handleRSSProbe(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	out := s.probeExternalRSS(ctx, in.URL, in.Headers, in.ProxyURL)
+	if out.OK && len(out.PreviewItems) > 0 {
+		cleanedPrev, removed := s.cleanWorkerItemsImages(ctx, out.PreviewItems, true)
+		out.PreviewItems = cleanedPrev
+		if removed > 0 {
+			out.Notes = append(out.Notes, fmt.Sprintf("已自动跳过 %d 张无法加载或空白占位图片", removed))
+		}
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -588,6 +596,13 @@ func (s *Server) createImportedRSSSource(
 		creds := s.sched.ResolveCredentials(ctx, cleanURL)
 		proxyURL := s.sched.ResolveProxyURL(src, creds)
 		items = s.sched.HydrateItems(ctx, src, items, creds, proxyURL)
+	}
+	if len(items) > 0 {
+		if s.mediaProxy != nil {
+			items, _ = s.mediaProxy.CleanItemsImages(ctx, items, true)
+		} else {
+			items = media.CleanItemsImagesStatic(items, nil)
+		}
 	}
 
 	inserted := 0

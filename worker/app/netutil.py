@@ -48,6 +48,32 @@ _SENSITIVE_HEADER_KEYS = {
 _SECRET_QUERY_KEYS = {"token", "key", "api_key", "apikey", "access_token", "secret", "password", "auth", "cookie"}
 _CTRL_SPACE_RE = re.compile(r"[\x00-\x20]+")
 _DANGEROUS_URL_RE = re.compile(r"^(?:javascript|vbscript|file|data\s*:\s*text/html|data\s*:\s*application/xhtml)", re.I)
+_PLACEHOLDER_PATH_RE = re.compile(
+    r"(?:^|[/._-])(?:"
+    r"img[-_]?placeholder|image[-_]?placeholder|placeholder|"
+    r"lazyload|lazy[-_]?load|lazy[-_]?img|"
+    r"no[-_]?(?:image|img|photo|pic)|noimage|nophoto|nopic|"
+    r"default[-_]?(?:cover|img|image|thumb|thumbnail|banner|pic|avatar|photo)"
+    r")(?:[/._-]|$)",
+    re.I,
+)
+_PLACEHOLDER_BASENAME_RE = re.compile(
+    r"(?:^|/)(?:blank|spacer|transparent|pixel|1x1|grey|gray|loading|loader|spinner|skeleton|dummy|fallback|empty|missing|broken|nopic|noimg)"
+    r"(?:[-_]?(?:img|image|icon|pic|bg|cover|thumb|1x1|placeholder))?"
+    r"\.(?:gif|png|jpe?g|webp|svg|bmp|ico)$",
+    re.I,
+)
+_LAZY_FALLBACK_ATTRS = (
+    "data-src",
+    "data-original",
+    "data-lazy-src",
+    "data-actualsrc",
+    "data-echo",
+    "data-url",
+    "data-img",
+    "data-image",
+    "data-hi-res-src",
+)
 
 _ALLOWED_ARTICLE_TAGS = {
     "p", "br", "hr", "div", "section", "article", "header", "footer", "main",
@@ -236,6 +262,67 @@ def is_safe_http_url(val: str) -> bool:
     return low.startswith(("http://", "https://", "mailto:", "#", "/"))
 
 
+def is_placeholder_image_url(val: str) -> bool:
+    """Returns True for data:/blob: URIs, empty/invalid URLs, and lazy-load placeholder/skeleton image URLs."""
+    raw = _CTRL_SPACE_RE.sub("", val or "").strip()
+    if not raw or raw == "#":
+        return True
+    low = raw.lower()
+    if low.startswith(("javascript:", "vbscript:", "data:", "blob:", "about:", "mailto:", "tel:")):
+        return True
+    try:
+        parsed = urlparse(low)
+        path = parsed.path or low
+    except Exception:
+        path = low
+    if _PLACEHOLDER_PATH_RE.search(path):
+        return True
+    if _PLACEHOLDER_BASENAME_RE.search(path):
+        return True
+    return False
+
+
+def _prune_empty_media_parents(parent: Optional[Tag]) -> None:
+    cur = parent
+    for _ in range(3):
+        if not isinstance(cur, Tag) or cur.parent is None:
+            break
+        tname = (cur.name or "").lower()
+        if tname not in ("picture", "figure", "a", "p", "span"):
+            break
+        if cur.find(["img", "video", "audio", "iframe", "table", "pre", "code", "hr"]):
+            break
+        if cur.get_text(" ", strip=True):
+            break
+        nxt = cur.parent
+        cur.decompose()
+        cur = nxt
+
+
+def strip_bad_images_from_html(raw_html: str, bad_urls: Optional[set[str]] = None) -> str:
+    """Removes broken/placeholder <img> tags and collapses now-empty <figure>/<picture>/<p> wrappers."""
+    if not raw_html or "<img" not in raw_html.lower():
+        return raw_html
+    norm_bad = {(u or "").strip().rstrip("/") for u in (bad_urls or set()) if u}
+    soup = BeautifulSoup(raw_html, "lxml")
+    changed = False
+    for img in list(soup.find_all("img")):
+        if not isinstance(img, Tag) or img.parent is None:
+            continue
+        src = str(img.get("src") or "").strip()
+        if not src or is_placeholder_image_url(src) or src.rstrip("/") in norm_bad:
+            parent = img.parent
+            img.decompose()
+            _prune_empty_media_parents(parent)
+            changed = True
+    if not changed:
+        return raw_html
+    body = soup.body
+    if body is not None:
+        return body.decode_contents().strip()
+    return str(soup).strip()
+
+
 def sanitize_article_html(raw_html: str, base_url: str = "") -> str:
     """Strict allowlist HTML sanitizer for full-text & social article bodies."""
     if not raw_html or not raw_html.strip():
@@ -256,6 +343,15 @@ def sanitize_article_html(raw_html: str, base_url: str = "") -> str:
         if tname not in _ALLOWED_ARTICLE_TAGS:
             tag.unwrap()
             continue
+        # Promote real lazy-load image URL before stripping non-allowlisted data-* attrs
+        if tname == "img":
+            cur_src = str(tag.get("src") or "").strip()
+            if not cur_src or is_placeholder_image_url(cur_src):
+                for la in _LAZY_FALLBACK_ATTRS:
+                    lv = str(tag.get(la) or "").strip()
+                    if lv and not is_placeholder_image_url(lv):
+                        tag["src"] = lv
+                        break
         allowed_attrs = _ALLOWED_TAG_ATTRS.get(tname, set())
         for attr in list(tag.attrs.keys()):
             low_a = attr.lower()
@@ -288,6 +384,12 @@ def sanitize_article_html(raw_html: str, base_url: str = "") -> str:
             tag["rel"] = "noopener noreferrer"
             tag["target"] = "_blank"
         elif tname == "img":
+            final_src = str(tag.get("src") or "").strip()
+            if not final_src or is_placeholder_image_url(final_src):
+                parent = tag.parent
+                tag.decompose()
+                _prune_empty_media_parents(parent)
+                continue
             tag["referrerpolicy"] = "no-referrer"
 
     body = soup.body

@@ -190,3 +190,73 @@ def test_social_adapters_xss_escape_bridge_redaction_and_gql_core() -> None:
     assert "Original timeless post" in x_items[0].content_text  # Fresh RT stays on top!
     assert "Bob Core" in x_items[0].author
     assert "Earlier original post" in x_items[1].content_text
+
+
+def test_placeholder_and_duplicate_image_auto_skip():
+    from app.ai.pruner import synthesize_heuristic_recipe
+    from app.extractors.adaptive import execute_recipe
+    from app.extractors.visual import build_visual_recipe_and_extract
+    from app.fetchers.http_tls import FetchedPage
+    from app.netutil import is_placeholder_image_url, sanitize_article_html
+
+    assert is_placeholder_image_url("https://cdn-static.sspai.com/ui/img-placeholder.png")
+    assert is_placeholder_image_url("https://site.example/assets/loading.gif")
+    assert is_placeholder_image_url("https://site.example/static/default-cover.jpg")
+    assert not is_placeholder_image_url("https://site.example/2026/gray-macbook-pro-review.jpg")
+
+    # sspai-style SSR HTML where every card uses img-placeholder.png + 48x48 author avatar
+    sspai_like_html = """<!doctype html><html><head><title>#派早报 - 少数派</title></head><body>
+    <div class="article">
+      <div class="articleCard">
+        <a href="/post/1"><img class="card_img" src="https://cdn-static.sspai.com/ui/img-placeholder.png" /></a>
+        <div class="ss__portrait"><img src="https://cdnfile.sspai.com/avatar.jpeg" width="48" height="48" /></div>
+        <div class="card_content"><a href="/post/1">派早报：蔚来举办 2026 创新科技日</a></div>
+      </div>
+      <div class="articleCard">
+        <a href="/post/2"><img class="card_img" src="https://cdn-static.sspai.com/ui/img-placeholder.png" /></a>
+        <div class="ss__portrait"><img src="https://cdnfile.sspai.com/avatar.jpeg" width="48" height="48" /></div>
+        <div class="card_content"><a href="/post/2">派早报：1Password 确认内部系统遭入侵</a></div>
+      </div>
+      <div class="articleCard">
+        <a href="/post/3"><img class="card_img" src="https://cdn-static.sspai.com/ui/img-placeholder.png" /></a>
+        <div class="ss__portrait"><img src="https://cdnfile.sspai.com/avatar.jpeg" width="48" height="48" /></div>
+        <div class="card_content"><a href="/post/3">派早报：英伟达扩大国家安全与出口管制</a></div>
+      </div>
+    </div></body></html>"""
+    page = FetchedPage(url="https://sspai.com/tag/morning", final_url="https://sspai.com/tag/morning", status_code=200, html=sspai_like_html)
+    rec = synthesize_heuristic_recipe(page)
+    assert rec is not None
+    assert "image" not in rec["extract"]["fields"], f"placeholder/avatar image must be skipped, got {rec['extract']['fields']}"
+    items, _, _ = execute_recipe(page, rec)
+    assert len(items) == 3
+    assert all(it.image_url == "" and "<img" not in it.content_html for it in items)
+
+    # Even if user manually picks a placeholder/duplicate image in Visual Studio, auto-drop image rule & warn!
+    v_items, v_yaml, v_warns = build_visual_recipe_and_extract(
+        url="https://sspai.com/tag/morning",
+        final_url="https://sspai.com/tag/morning",
+        raw_html=sspai_like_html,
+        item_selector="div.article > div.articleCard",
+        fields={
+            "title": {"path": "div.card_content a"},
+            "link": {"path": "div.card_content a", "attr": "href"},
+            "image": {"path": "img.card_img"},
+        },
+    )
+    assert len(v_items) == 3
+    assert all(it.image_url == "" and "<img" not in it.content_html for it in v_items)
+    assert "image:" not in v_yaml
+    assert any("占位图" in w for w in v_warns)
+
+    # Full-text sanitizer promotes lazy data-src and drops placeholder-only <img> with empty <p> wrapper
+    cleaned_body = sanitize_article_html(
+        '<p><img src="https://cdn.example/img-placeholder.png"/></p>'
+        '<p><img src="https://cdn.example/blank.gif" data-src="https://cdn.example/real-photo.jpg"/></p>'
+        '<p>Good prose</p>',
+        "https://cdn.example/post/1",
+    )
+    assert "img-placeholder.png" not in cleaned_body
+    assert "blank.gif" not in cleaned_body
+    assert "https://cdn.example/real-photo.jpg" in cleaned_body
+    assert "<p></p>" not in cleaned_body
+

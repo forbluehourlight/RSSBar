@@ -78,6 +78,7 @@ type rssItem struct {
 
 // RenderRSS2 renders items into a standards-compliant RSS 2.0 XML document.
 func RenderRSS2(meta Meta, items []db.Item, proxy *media.Proxy) ([]byte, error) {
+	items = media.CleanItemsImagesStatic(items, proxy)
 	now := time.Now().UTC()
 	outItems := make([]rssItem, 0, len(items))
 	for _, it := range items {
@@ -106,7 +107,7 @@ func RenderRSS2(meta Meta, items []db.Item, proxy *media.Proxy) ([]byte, error) 
 		encType := it.EnclosureType
 		if encURL == "" && it.ImageURL != "" {
 			encURL = it.ImageURL
-			encType = "image/jpeg"
+			encType = media.InferImageMIME(encURL)
 		}
 		if encURL != "" {
 			if meta.ProxyMedia && proxy != nil {
@@ -200,6 +201,7 @@ type atomEntry struct {
 
 // RenderAtom renders items into an Atom 1.0 XML document.
 func RenderAtom(meta Meta, items []db.Item, proxy *media.Proxy) ([]byte, error) {
+	items = media.CleanItemsImagesStatic(items, proxy)
 	updated := time.Now().UTC()
 	if len(items) > 0 && !items[0].PublishedAt.IsZero() {
 		updated = items[0].PublishedAt.UTC()
@@ -295,6 +297,7 @@ type jsonFeedDoc struct {
 
 // RenderJSONFeed renders items into a JSON Feed 1.1 document.
 func RenderJSONFeed(meta Meta, items []db.Item, proxy *media.Proxy) ([]byte, error) {
+	items = media.CleanItemsImagesStatic(items, proxy)
 	jfItems := make([]jsonFeedItem, 0, len(items))
 	for _, it := range items {
 		bodyHTML := resolveBodyHTML(it, meta.ProxyMedia, proxy)

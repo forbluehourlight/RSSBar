@@ -15,6 +15,7 @@ import (
 	"github.com/forbluehourlight/RSSBar/core/internal/crypto"
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
 	"github.com/forbluehourlight/RSSBar/core/internal/ingest"
+	"github.com/forbluehourlight/RSSBar/core/internal/media"
 	"github.com/forbluehourlight/RSSBar/core/internal/notify"
 	"github.com/forbluehourlight/RSSBar/core/internal/recipe"
 	"github.com/forbluehourlight/RSSBar/core/internal/translate"
@@ -48,6 +49,7 @@ type Scheduler struct {
 	vault       *crypto.Vault
 	l0          *ingest.L0Fetcher
 	worker      *workerclient.Client
+	mediaProxy  *media.Proxy
 	translator  *translate.Service
 	alerter     *notify.Alerter
 	l0Sem       chan struct{}
@@ -138,6 +140,26 @@ func (s *Scheduler) EnqueueTranslate(sourceID string, maxItems int) {
 // SetAlerter injects a custom HITL webhook alerter (useful for testing or runtime reconfiguration).
 func (s *Scheduler) SetAlerter(a *notify.Alerter) {
 	s.alerter = a
+}
+
+// SetMediaProxy attaches the media proxy so scheduler fetches automatically verify and skip
+// broken, unreachable, blank, or placeholder images before persisting items.
+func (s *Scheduler) SetMediaProxy(p *media.Proxy) {
+	if s == nil {
+		return
+	}
+	s.mediaProxy = p
+}
+
+func (s *Scheduler) cleanItemsImages(ctx context.Context, items []db.Item) []db.Item {
+	if len(items) == 0 {
+		return items
+	}
+	if s != nil && s.mediaProxy != nil {
+		cleaned, _ := s.mediaProxy.CleanItemsImages(ctx, items, true)
+		return cleaned
+	}
+	return media.CleanItemsImagesStatic(items, nil)
 }
 
 // Start runs the background polling loop until ctx is cancelled.
@@ -364,6 +386,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			}
 
 			items := s.hydrateOnlyNewItems(ctx, src, l0Res.Items, creds, proxyURL)
+			items = s.cleanItemsImages(ctx, items)
 			inserted, err := s.store.UpsertItems(ctx, src.ID, items)
 			if err == nil {
 				if inserted > 0 && s.translator != nil {
@@ -451,6 +474,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 				dbItems = append(dbItems, it)
 			}
 			dbItems = s.hydrateOnlyNewItems(ctx, src, dbItems, creds, proxyURL)
+			dbItems = s.cleanItemsImages(ctx, dbItems)
 			inserted, upErr := s.store.UpsertItems(ctx, src.ID, dbItems)
 			if upErr == nil {
 				if inserted > 0 && s.translator != nil {
@@ -507,6 +531,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 				dbItems = append(dbItems, wi.ToDBItem())
 			}
 			dbItems = s.hydrateOnlyNewItems(ctx, src, dbItems, creds, proxyURL)
+			dbItems = s.cleanItemsImages(ctx, dbItems)
 			inserted, _ := s.store.UpsertItems(ctx, src.ID, dbItems)
 			if inserted > 0 && s.translator != nil {
 				s.EnqueueTranslate(src.ID, min(inserted, 10))

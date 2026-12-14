@@ -245,6 +245,24 @@ func (s *Server) handleVisualSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	suggestedRSS := ""
 	if len(wResp.SuggestedItems) > 0 {
+		cleanedSug, sugRemoved := s.cleanWorkerItemsImages(r.Context(), wResp.SuggestedItems, true)
+		wResp.SuggestedItems = cleanedSug
+		if sugRemoved > 0 {
+			anyLeft := false
+			for _, it := range wResp.SuggestedItems {
+				if it.ImageURL != "" {
+					anyLeft = true
+					break
+				}
+			}
+			if !anyLeft {
+				delete(wResp.SuggestedFields, "image")
+				if yml, changed := stripImageRuleFromRecipeYAML(wResp.SuggestedRecipeYAML); changed {
+					wResp.SuggestedRecipeYAML = yml
+				}
+				wResp.Warnings = append(wResp.Warnings, "检测到页面封面图为空白占位图或无法加载，已自动取消图片抓取。")
+			}
+		}
 		suggestedRSS = s.renderVisualRSSPreview(wResp.Title, wResp.Description, finalURL, wResp.SuggestedItems, true)
 	}
 
@@ -396,6 +414,26 @@ func (s *Server) handleVisualPreview(w http.ResponseWriter, r *http.Request) {
 			"error": firstNonEmpty(wResp.Error, "extraction failed"),
 		})
 		return
+	}
+
+	cleanedItems, imgRemoved := s.cleanWorkerItemsImages(r.Context(), wResp.Items, true)
+	wResp.Items = cleanedItems
+	if imgRemoved > 0 {
+		anyLeft := false
+		for _, it := range wResp.Items {
+			if it.ImageURL != "" {
+				anyLeft = true
+				break
+			}
+		}
+		if !anyLeft {
+			if yml, changed := stripImageRuleFromRecipeYAML(wResp.RecipeYAML); changed {
+				wResp.RecipeYAML = yml
+			}
+			wResp.Warnings = append(wResp.Warnings, "检测到所选图片为空白占位图或无法加载，已自动跳过并取消图片抓取，避免阅读器出现空白图片。")
+		} else {
+			wResp.Warnings = append(wResp.Warnings, fmt.Sprintf("已自动跳过 %d 张无法加载或空白占位图片，保留可正常显示的图片。", imgRemoved))
+		}
 	}
 
 	rssXML := s.renderVisualRSSPreview(name, desc, firstNonEmpty(finalURL, targetURL), wResp.Items, proxyMedia)

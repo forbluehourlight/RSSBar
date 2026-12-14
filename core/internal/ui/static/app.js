@@ -4761,6 +4761,22 @@
   // ============================================================================
   // Bootstrap
   // ============================================================================
+  // Auto-hide any client-side broken/unrenderable preview or reader images without leaving empty boxes
+  document.addEventListener(
+    "error",
+    (e) => {
+      const el = e.target;
+      if (!el || el.tagName !== "IMG") return;
+      if (!el.closest("#disc-preview-list, #x-preview-cards, #rss-imp-preview-list, #vs-preview-cards, #modal-body")) return;
+      const parent = el.parentElement;
+      el.remove();
+      if (parent && /^(P|FIGURE|PICTURE)$/.test(parent.tagName) && !parent.textContent.trim() && !parent.querySelector("img,video,audio")) {
+        parent.remove();
+      }
+    },
+    true
+  );
+
   function bootstrap() {
     loadHealthAndStats();
     loadPresets();
