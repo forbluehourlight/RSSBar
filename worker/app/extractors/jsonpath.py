@@ -125,11 +125,11 @@ def extract_embedded_json_sources(html: str) -> dict[str, Any]:
     return found
 
 
-TITLE_KEYS = {"title", "headline", "name", "subject"}
-LINK_KEYS = {"url", "link", "href", "slug", "permalink", "canonical_url", "path"}
-DATE_KEYS = {"publishedAt", "published_at", "datePublished", "pubDate", "createdAt", "created_at", "date", "time", "updatedAt"}
-SUMMARY_KEYS = {"summary", "description", "excerpt", "abstract", "lead", "snippet", "subtitle"}
-AUTHOR_KEYS = {"author", "creator", "byline", "authors"}
+TITLE_KEYS = ("title", "headline", "name", "subject")
+LINK_KEYS = ("url", "link", "href", "canonical_url", "permalink", "path", "slug")
+DATE_KEYS = ("publishedAt", "published_at", "datePublished", "pubDate", "createdAt", "created_at", "date", "time", "updatedAt")
+SUMMARY_KEYS = ("summary", "description", "excerpt", "abstract", "lead", "snippet", "subtitle")
+AUTHOR_KEYS = ("author", "creator", "byline", "authors")
 
 
 def discover_article_arrays(obj: Any, prefix: str = "$", depth: int = 0) -> list[dict[str, Any]]:
@@ -214,8 +214,8 @@ def discover_article_arrays(obj: Any, prefix: str = "$", depth: int = 0) -> list
     return results
 
 
-def _first_matching_key(keys: set[str], candidates: set[str]) -> str | None:
-    lower_map = {k.lower(): k for k in keys}
+def _first_matching_key(keys: set[str], candidates: tuple[str, ...]) -> str | None:
+    lower_map = {k.lower(): k for k in sorted(keys)}
     for cand in candidates:
         if cand in keys:
             return cand

@@ -117,6 +117,7 @@ $("btn-sync-cookie").addEventListener("click", async () => {
         label: `Edge Relay · ${plat.label} (${new Date().toLocaleDateString()})`,
         cookies: cookieHeader,
         headers,
+        merge_existing: true,
       }),
     });
     const data = await res.json().catch(() => ({}));
@@ -142,6 +143,13 @@ $("btn-push-page").addEventListener("click", async () => {
       target: { tabId: tab.id },
       args: [plat.id],
       func: (platformId) => {
+        const escHtml = (s) =>
+          String(s ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
         const seen = new Set();
         const out = [];
 
@@ -157,8 +165,8 @@ $("btn-push-page").addEventListener("click", async () => {
             const userEl = art.querySelector('[data-testid="User-Name"]');
             const author = userEl ? userEl.innerText.split("\n")[0].trim() : "";
             const imgs = Array.from(art.querySelectorAll('img[src*="pbs.twimg.com/media"]')).map((i) => i.src);
-            const htmlParts = [`<p>${text.replace(/\n/g, "<br/>")}</p>`];
-            imgs.forEach((src) => htmlParts.push(`<p><img src="${src}" /></p>`));
+            const htmlParts = [`<p>${escHtml(text).replace(/\n/g, "<br/>")}</p>`];
+            imgs.forEach((src) => htmlParts.push(`<p><img src="${escHtml(src)}" /></p>`));
             const title = (author ? `${author}: ` : "") + (text.replace(/\s+/g, " ").slice(0, 90) || "[Tweet]");
             out.push({
               guid: linkEl.href,
@@ -193,7 +201,7 @@ $("btn-push-page").addEventListener("click", async () => {
               title,
               author,
               summary: author ? `小红书 · ${author}` : title,
-              content_html: `<p>${title}</p>${img ? `<p><img src="${img}" /></p>` : ""}`,
+              content_html: `<p>${escHtml(title)}</p>${img ? `<p><img src="${escHtml(img)}" /></p>` : ""}`,
               content_text: title,
               image_url: img,
             });

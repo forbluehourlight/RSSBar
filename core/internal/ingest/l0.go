@@ -15,10 +15,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
+	"github.com/forbluehourlight/RSSBar/core/internal/netutil"
 	"github.com/mmcdole/gofeed"
 	"golang.org/x/net/html"
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -43,6 +45,7 @@ type FeedCandidate struct {
 type L0Result struct {
 	NotModified     bool
 	StatusCode      int
+	RetryAfterSec   int
 	ETag            string
 	LastModified    string
 	Title           string
@@ -75,17 +78,22 @@ type L0ProbeResult struct {
 // L0Fetcher performs zero-browser conditional HTTP fetches with hardened transport timeouts,
 // transient retry/backoff, Retry-After support, gzip decompression, and media/relative-URL normalization.
 type L0Fetcher struct {
-	client *http.Client
-	parser *gofeed.Parser
+	client       *http.Client
+	parser       *gofeed.Parser
+	allowPrivate atomic.Bool
 }
 
 func NewL0Fetcher() *L0Fetcher {
+	f := &L0Fetcher{
+		parser: gofeed.NewParser(),
+	}
+	dialer := &net.Dialer{
+		Timeout:   8 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   8 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           netutil.SafeDialContext(f.allowPrivate.Load, dialer),
 		TLSHandshakeTimeout:   8 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
@@ -95,12 +103,18 @@ func NewL0Fetcher() *L0Fetcher {
 		IdleConnTimeout:       90 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
-	return &L0Fetcher{
-		client: &http.Client{
-			Timeout:   20 * time.Second,
-			Transport: transport,
-		},
-		parser: gofeed.NewParser(),
+	f.client = &http.Client{
+		Timeout:       20 * time.Second,
+		Transport:     transport,
+		CheckRedirect: netutil.SafeCheckRedirect(5, f.allowPrivate.Load),
+	}
+	return f
+}
+
+// SetAllowPrivateNet permits loopback/private upstream fetches (for local tests or trusted LAN opt-in).
+func (f *L0Fetcher) SetAllowPrivateNet(allow bool) {
+	if f != nil {
+		f.allowPrivate.Store(allow)
 	}
 }
 
@@ -130,6 +144,9 @@ func parseRetryAfter(val string) time.Duration {
 // doGet performs a conditional HTTP GET with up to 2 automatic retries on transient
 // network resets and 429/502/503/504 responses, respecting short Retry-After delays.
 func (f *L0Fetcher) doGet(ctx context.Context, targetURL, etag, lastMod string, headers map[string]string) (*http.Response, error) {
+	if _, err := netutil.ValidateOutboundURL(targetURL, f.allowPrivate.Load()); err != nil {
+		return nil, err
+	}
 	const maxAttempts = 3
 	var lastResp *http.Response
 	var lastErr error
@@ -226,6 +243,9 @@ func (f *L0Fetcher) FetchNativeFeed(ctx context.Context, feedURL, etag, lastMod 
 		return res, nil
 	}
 	if resp.StatusCode >= 400 {
+		if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+			res.RetryAfterSec = int(ra.Seconds())
+		}
 		return res, fmt.Errorf("L0 feed HTTP %d", resp.StatusCode)
 	}
 	body, err := readBodyMaybeGzip(resp, feedURL, 8*1024*1024)
@@ -476,6 +496,10 @@ type xmlSitemapIndex struct {
 // FetchSitemap fetches a Google News Sitemap or standard Sitemap XML (including .xml.gz)
 // and converts entries into RSS items.
 func (f *L0Fetcher) FetchSitemap(ctx context.Context, sitemapURL, etag, lastMod string, headers map[string]string, maxItems int) (*L0Result, error) {
+	return f.fetchSitemapDepth(ctx, sitemapURL, etag, lastMod, headers, maxItems, 0)
+}
+
+func (f *L0Fetcher) fetchSitemapDepth(ctx context.Context, sitemapURL, etag, lastMod string, headers map[string]string, maxItems, depth int) (*L0Result, error) {
 	if maxItems <= 0 {
 		maxItems = 30
 	}
@@ -496,6 +520,9 @@ func (f *L0Fetcher) FetchSitemap(ctx context.Context, sitemapURL, etag, lastMod 
 		return res, nil
 	}
 	if resp.StatusCode >= 400 {
+		if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+			res.RetryAfterSec = int(ra.Seconds())
+		}
 		return res, fmt.Errorf("L0 sitemap HTTP %d", resp.StatusCode)
 	}
 	body, err := readBodyMaybeGzip(resp, sitemapURL, 8*1024*1024)
@@ -503,7 +530,7 @@ func (f *L0Fetcher) FetchSitemap(ctx context.Context, sitemapURL, etag, lastMod 
 		return res, err
 	}
 	body = bytes.TrimLeft(bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF}), " \t\r\n")
-	parsedRes, err := f.parseSitemapBytes(ctx, body, sitemapURL, headers, maxItems)
+	parsedRes, err := f.parseSitemapBytesDepth(ctx, body, sitemapURL, headers, maxItems, depth)
 	if err != nil {
 		return res, err
 	}
@@ -514,25 +541,39 @@ func (f *L0Fetcher) FetchSitemap(ctx context.Context, sitemapURL, etag, lastMod 
 }
 
 func (f *L0Fetcher) parseSitemapBytes(ctx context.Context, body []byte, sitemapURL string, headers map[string]string, maxItems int) (*L0Result, error) {
+	return f.parseSitemapBytesDepth(ctx, body, sitemapURL, headers, maxItems, 0)
+}
+
+func (f *L0Fetcher) parseSitemapBytesDepth(ctx context.Context, body []byte, sitemapURL string, headers map[string]string, maxItems, depth int) (*L0Result, error) {
 	if maxItems <= 0 {
 		maxItems = 30
 	}
 	body = bytes.TrimLeft(bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF}), " \t\r\n")
 
-	// If it's a sitemap index, follow the most recent/news child sitemap once.
+	// If it's a sitemap index, follow the most recent/news child sitemap up to depth 2,
+	// stripping sensitive auth/cookie headers if the child sitemap is on another origin.
 	if bytes.Contains(body, []byte("<sitemapindex")) {
+		if depth >= 2 {
+			return &L0Result{StatusCode: http.StatusOK, Strategy: "sitemap"}, fmt.Errorf("sitemapindex recursion depth exceeded")
+		}
 		var idx xmlSitemapIndex
 		if err := xml.Unmarshal(body, &idx); err == nil && len(idx.Sitemaps) > 0 {
-			chosen := idx.Sitemaps[0].Loc
+			chosen := strings.TrimSpace(idx.Sitemaps[0].Loc)
 			for _, sm := range idx.Sitemaps {
 				low := strings.ToLower(sm.Loc)
 				if strings.Contains(low, "news") || strings.Contains(low, "post") || strings.Contains(low, "article") {
-					chosen = sm.Loc
+					chosen = strings.TrimSpace(sm.Loc)
 					break
 				}
 			}
 			if chosen != "" && chosen != sitemapURL {
-				return f.FetchSitemap(ctx, chosen, "", "", headers, maxItems)
+				childHeaders := headers
+				parentU, err1 := url.Parse(sitemapURL)
+				childU, err2 := url.Parse(chosen)
+				if err1 != nil || err2 != nil || !netutil.SameOrigin(parentU, childU) {
+					childHeaders = netutil.StripSensitiveHeadersMap(headers)
+				}
+				return f.fetchSitemapDepth(ctx, chosen, "", "", childHeaders, maxItems, depth+1)
 			}
 		}
 	}

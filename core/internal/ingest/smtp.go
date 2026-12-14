@@ -13,6 +13,7 @@ import (
 	"mime/quotedprintable"
 	"net/mail"
 	"strings"
+	"sync"
 	"time"
 
 	gosmtp "github.com/emersion/go-smtp"
@@ -24,17 +25,20 @@ import (
 // that converts incoming Newsletter emails (including GBK/GB18030/ISO-8859-1 charsets)
 // directly into persisted RSS items.
 type NewsletterServer struct {
-	store  *db.Store
-	addr   string
-	domain string
-	server *gosmtp.Server
+	store      *db.Store
+	addr       string
+	domain     string
+	server     *gosmtp.Server
+	connSem    chan struct{}
+	onIngested func(sourceID string, inserted int)
 }
 
 func NewNewsletterServer(store *db.Store, addr, domain string) *NewsletterServer {
 	ns := &NewsletterServer{
-		store:  store,
-		addr:   addr,
-		domain: strings.ToLower(strings.TrimSpace(domain)),
+		store:   store,
+		addr:    addr,
+		domain:  strings.ToLower(strings.TrimSpace(domain)),
+		connSem: make(chan struct{}, 16),
 	}
 	s := gosmtp.NewServer(ns)
 	s.Addr = addr
@@ -48,6 +52,11 @@ func NewNewsletterServer(store *db.Store, addr, domain string) *NewsletterServer
 	return ns
 }
 
+// SetOnItemIngested registers a post-ingest hook (e.g. to queue auto-translation for inbound newsletters).
+func (n *NewsletterServer) SetOnItemIngested(fn func(sourceID string, inserted int)) {
+	n.onIngested = fn
+}
+
 // Start runs the SMTP server until stopped.
 func (n *NewsletterServer) Start() error {
 	log.Printf("[smtp] newsletter inbound server listening on %s (domain=%s)", n.addr, n.domain)
@@ -59,15 +68,25 @@ func (n *NewsletterServer) Close() error {
 	return n.server.Close()
 }
 
-// NewSession implements gosmtp.Backend.
+// NewSession implements gosmtp.Backend with bounded concurrent sessions to protect 1C1G VPS RAM.
 func (n *NewsletterServer) NewSession(_ *gosmtp.Conn) (gosmtp.Session, error) {
-	return &smtpSession{ns: n}, nil
+	select {
+	case n.connSem <- struct{}{}:
+		return &smtpSession{ns: n}, nil
+	default:
+		return nil, &gosmtp.SMTPError{
+			Code:         421,
+			EnhancedCode: gosmtp.EnhancedCode{4, 7, 0},
+			Message:      "too many concurrent newsletter SMTP sessions, try again shortly",
+		}
+	}
 }
 
 type smtpSession struct {
-	ns         *NewsletterServer
-	from       string
-	recipients []string
+	ns          *NewsletterServer
+	from        string
+	recipients  []string
+	releaseOnce sync.Once
 }
 
 func (s *smtpSession) Mail(from string, _ *gosmtp.MailOptions) error {
@@ -115,6 +134,9 @@ func (s *smtpSession) Reset() {
 }
 
 func (s *smtpSession) Logout() error {
+	s.releaseOnce.Do(func() {
+		<-s.ns.connSem
+	})
 	return nil
 }
 
@@ -205,34 +227,52 @@ func (n *NewsletterServer) IngestRawEmail(ctx context.Context, toAddress string,
 		return nil, err
 	}
 	_ = n.store.RecordFetchResult(ctx, src.ID, "SMTP", "ok", "", "", "", 1, inserted, 0, src.PollIntervalSec, time.Now().UTC().Add(24*time.Hour))
+	if inserted > 0 && n.onIngested != nil {
+		n.onIngested(src.ID, inserted)
+	}
 	return &item, nil
 }
 
+const (
+	maxMIMEPartDepth = 12
+	maxMIMEPartCount = 64
+	maxMIMEPartBytes = 8 * 1024 * 1024
+)
+
 func extractEmailBodies(contentType, transferEncoding string, body io.Reader) (htmlBody string, textBody string) {
+	partsSeen := 0
+	return extractEmailBodiesBounded(contentType, transferEncoding, body, 0, &partsSeen)
+}
+
+func extractEmailBodiesBounded(contentType, transferEncoding string, body io.Reader, depth int, partsSeen *int) (htmlBody string, textBody string) {
+	if depth > maxMIMEPartDepth || *partsSeen >= maxMIMEPartCount {
+		return "", ""
+	}
+	*partsSeen++
 	if contentType == "" {
 		contentType = "text/plain; charset=utf-8"
 	}
 	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
-		b, _ := io.ReadAll(body)
+		b, _ := io.ReadAll(io.LimitReader(body, maxMIMEPartBytes))
 		return "", string(b)
 	}
 
 	if strings.HasPrefix(mediaType, "multipart/") {
 		boundary := params["boundary"]
 		if boundary == "" {
-			b, _ := io.ReadAll(body)
+			b, _ := io.ReadAll(io.LimitReader(body, maxMIMEPartBytes))
 			return "", string(b)
 		}
 		mr := multipart.NewReader(body, boundary)
-		for {
+		for *partsSeen < maxMIMEPartCount {
 			part, err := mr.NextPart()
 			if err != nil {
 				break
 			}
 			partCT := part.Header.Get("Content-Type")
 			partTE := part.Header.Get("Content-Transfer-Encoding")
-			h, t := extractEmailBodies(partCT, partTE, part)
+			h, t := extractEmailBodiesBounded(partCT, partTE, part, depth+1, partsSeen)
 			if h != "" && htmlBody == "" {
 				htmlBody = h
 			}
@@ -240,11 +280,14 @@ func extractEmailBodies(contentType, transferEncoding string, body io.Reader) (h
 				textBody = t
 			}
 			_ = part.Close()
+			if htmlBody != "" && textBody != "" {
+				break
+			}
 		}
 		return htmlBody, textBody
 	}
 
-	decoded := decodeTransfer(body, transferEncoding)
+	decoded := decodeTransfer(io.LimitReader(body, maxMIMEPartBytes), transferEncoding)
 	textStr := decodeCharsetToUTF8(decoded, params["charset"])
 	switch {
 	case strings.HasPrefix(mediaType, "text/html"):
@@ -265,7 +308,7 @@ func decodeCharsetToUTF8(data []byte, cs string) string {
 	if err != nil {
 		return string(data)
 	}
-	out, err := io.ReadAll(r)
+	out, err := io.ReadAll(io.LimitReader(r, maxMIMEPartBytes))
 	if err != nil {
 		return string(data)
 	}
@@ -275,17 +318,17 @@ func decodeCharsetToUTF8(data []byte, cs string) string {
 func decodeTransfer(r io.Reader, encoding string) []byte {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "base64":
-		b, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, r))
+		b, err := io.ReadAll(io.LimitReader(base64.NewDecoder(base64.StdEncoding, r), maxMIMEPartBytes))
 		if err == nil {
 			return b
 		}
 	case "quoted-printable":
-		b, err := io.ReadAll(quotedprintable.NewReader(r))
+		b, err := io.ReadAll(io.LimitReader(quotedprintable.NewReader(r), maxMIMEPartBytes))
 		if err == nil {
 			return b
 		}
 	}
-	b, _ := io.ReadAll(r)
+	b, _ := io.ReadAll(io.LimitReader(r, maxMIMEPartBytes))
 	return b
 }
 

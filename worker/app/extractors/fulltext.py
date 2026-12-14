@@ -3,8 +3,11 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
+
+from app.netutil import sanitize_article_html
 
 logger = logging.getLogger("rssbar.extractor.fulltext")
 
@@ -30,8 +33,11 @@ def extract_full_text(html: str, url: str = "") -> FullTextResult:
     if not html or not html.strip():
         return FullTextResult()
 
-    # Tier 0: Specialized WeChat Official Account article cleaner (`#js_content` + lazy `data-src` -> `src`)
-    if "mp.weixin.qq.com" in (url or "") or 'id="js_content"' in html[:120000]:
+    # Tier 0: Specialized WeChat Official Account article cleaner ONLY for genuine mp.weixin.qq.com URLs
+    # (or unit tests with empty url containing both js_content + WeChat msg_title marker).
+    host = (urlparse(url or "").hostname or "").lower()
+    is_wechat_url = host == "mp.weixin.qq.com" or (not url and 'id="js_content"' in html[:120000] and "msg_title" in html[:120000])
+    if is_wechat_url:
         try:
             from app.social.wechat import parse_wechat_article_html
 
@@ -42,7 +48,7 @@ def extract_full_text(html: str, url: str = "") -> FullTextResult:
                     author=wx_item.author,
                     published_at=wx_item.published_at,
                     image_url=wx_item.image_url,
-                    content_html=wx_item.content_html,
+                    content_html=sanitize_article_html(wx_item.content_html, url),
                     content_text=wx_item.content_text,
                     extractor="wechat_js_content",
                 )
@@ -103,7 +109,7 @@ def extract_full_text(html: str, url: str = "") -> FullTextResult:
                 author=author,
                 published_at=pub_date,
                 image_url=image,
-                content_html=extracted_html,
+                content_html=sanitize_article_html(extracted_html, url),
                 content_text=extracted_txt,
                 extractor="trafilatura",
             )
@@ -121,7 +127,7 @@ def extract_full_text(html: str, url: str = "") -> FullTextResult:
         if len(text) >= 60:
             return FullTextResult(
                 title=(doc.short_title() or "").strip(),
-                content_html=summary_html,
+                content_html=sanitize_article_html(summary_html, url),
                 content_text=text,
                 extractor="readability",
             )
@@ -139,7 +145,7 @@ def extract_full_text(html: str, url: str = "") -> FullTextResult:
     text = " ".join(container.get_text(" ", strip=True).split())
     return FullTextResult(
         title=title,
-        content_html=str(container),
+        content_html=sanitize_article_html(str(container), url),
         content_text=text,
         extractor="semantic_fallback",
     )

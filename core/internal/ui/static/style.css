@@ -29,6 +29,9 @@
   --ok: #00a86b;
   --ok-text: #047852;
   --ok-soft: rgba(0, 168, 107, 0.10);
+  --ok-btn-bg: #048758;
+  --ok-btn-hover: #03714a;
+  --ok-btn-text: #ffffff;
 
   --warn: #e59500;
   --warn-text: #a16207;
@@ -77,6 +80,9 @@
   --ok: #18c97e;
   --ok-text: #4ade9d;
   --ok-soft: rgba(24, 201, 126, 0.13);
+  --ok-btn-bg: #0d7d56;
+  --ok-btn-hover: #0f9264;
+  --ok-btn-text: #ffffff;
 
   --warn: #f0a228;
   --warn-text: #f7c062;
@@ -854,11 +860,11 @@ input::placeholder, textarea::placeholder {
 }
 
 .btn-success {
-  color: #fff;
-  background: var(--ok);
+  color: var(--ok-btn-text);
+  background: var(--ok-btn-bg);
 }
 .btn-success:hover:not(:disabled) {
-  filter: brightness(0.95);
+  background: var(--ok-btn-hover);
 }
 
 .btn-glass {
@@ -1904,6 +1910,10 @@ code {
   color: var(--err-text);
 }
 
+.vs-mobile-switcher {
+  display: none;
+}
+
 .vs-workspace {
   flex: 1 1 auto;
   min-height: 0;
@@ -2368,16 +2378,39 @@ code {
   }
 
   .topbar-inner {
-    padding: 9px 12px;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .brand {
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .brand-orb {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+  }
+  .brand-text h1 {
+    font-size: 15px;
   }
   .top-actions {
-    gap: 6px;
+    gap: 5px;
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+  #health-pill {
+    max-width: 128px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 4px 8px;
+    font-size: 11px;
   }
   .top-actions .btn-label-text {
     display: none;
   }
   .top-actions .btn-sm {
-    padding: 7px 9px;
+    padding: 7px 8px;
   }
   #https-pill {
     display: none !important;
@@ -2484,7 +2517,7 @@ code {
   .vs-topbar {
     flex-wrap: wrap;
     padding: 8px 10px;
-    gap: 8px;
+    gap: 6px;
   }
   .vs-url-bar {
     order: 3;
@@ -2492,19 +2525,89 @@ code {
     max-width: none;
   }
   .vs-fieldbar {
-    padding: 7px 10px;
+    padding: 6px 10px;
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .vs-fieldbar::-webkit-scrollbar {
+    display: none;
+  }
+  .vs-field-group,
+  .vs-scope-group {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+  }
+  .vs-field-label {
+    display: none;
+  }
+  .vs-mobile-switcher {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    padding: 6px 10px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .vs-mobile-switcher .seg-btn {
+    justify-content: center;
+    padding: 7px 8px;
+    font-size: 12.5px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .vs-mobile-switcher .seg-btn.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
   }
   .vs-workspace {
-    grid-template-columns: 1fr;
-    grid-template-rows: minmax(260px, 52%) minmax(220px, 48%);
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
   }
   .vs-canvas-pane {
     border-right: none;
-    border-bottom: 1px solid var(--border);
+    border-bottom: none;
+  }
+  .vs-workspace.vs-mobile-canvas .vs-canvas-pane {
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  .vs-workspace.vs-mobile-canvas .vs-sidebar {
+    display: none;
+  }
+  .vs-workspace.vs-mobile-preview .vs-canvas-pane {
+    display: none;
+  }
+  .vs-workspace.vs-mobile-preview .vs-sidebar {
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  .vs-footer {
+    padding: 10px 12px max(10px, env(safe-area-inset-bottom));
   }
 }
 
-@media (max-width: 400px) {
+@media (max-width: 420px) {
+  #health-pill {
+    max-width: 102px;
+  }
+  .top-actions .btn-sm {
+    padding: 6px 8px;
+  }
+  .top-actions .btn-icon {
+    width: 32px;
+    height: 32px;
+  }
   .health-widget {
     flex-direction: column;
     text-align: center;

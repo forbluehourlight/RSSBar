@@ -9,29 +9,52 @@ from typing import Any, Optional
 import httpx
 
 from app.config import Settings
-from app.fetchers.http_tls import FetchedPage, fetch_l1_tls
+from app.fetchers.http_tls import FetchedPage, detect_block_or_spa, fetch_l1_tls
+from app.netutil import is_blocked_host_fast, validate_public_http_url
 
 logger = logging.getLogger("rssbar.fetcher.browser")
 
 LEVEL_ORDER = {"L0": 0, "L1": 1, "L2": 2, "L3a": 3, "L3b": 4}
 BLOCKED_RESOURCE_TYPES = {"image", "media", "font", "stylesheet"}
+MAX_XHR_PAYLOADS = 20
+MAX_XHR_TOTAL_BYTES = 2 * 1024 * 1024
 
 
 class BrowserPool:
     """
     Bounded, anti-OOM L2 (Lightpanda CDP) and L3 (Patchright / Camoufox) browser controller.
     - Enforces MAX_BROWSER_CONCURRENCY semaphore to protect small VPS RAM.
-    - Recycles browser tasks cleanly and strips images/fonts/media.
-    - Intercepts JSON XHR/Fetch/GraphQL responses so extraction prefers structured APIs over fragile DOM.
+    - Reuses persistent L3 Chromium across isolated BrowserContexts and recycles after `browser_recycle_after` tasks.
+    - Blocks SSRF private/internal requests and caps intercepted XHR payloads & wait timeouts.
     """
 
     def __init__(self, settings: Settings):
         self.settings = settings
         self._sem = asyncio.Semaphore(settings.max_browser_concurrency)
         self._tasks_run = 0
+        self._pw: Any = None
+        self._browser: Any = None
+        self._browser_proxy: str = ""
+        self._browser_uses: int = 0
+
+    async def _recycle_patchright(self) -> None:
+        if self._browser is not None:
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+        if self._pw is not None:
+            try:
+                await self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+        self._browser_uses = 0
+        self._browser_proxy = ""
 
     async def close(self) -> None:
-        return None
+        await self._recycle_patchright()
 
     async def fetch_l2_lightpanda(
         self,
@@ -48,6 +71,7 @@ class BrowserPool:
         cdp_base = self.settings.lightpanda_cdp_url
         if not cdp_base:
             raise RuntimeError("LIGHTPANDA_CDP_URL is not configured")
+        await validate_public_http_url(url)
 
         import websockets
 
@@ -60,6 +84,7 @@ class BrowserPool:
 
         xhr_regex = re.compile(xhr_pattern) if xhr_pattern else None
         xhr_payloads: list[dict[str, Any]] = []
+        xhr_bytes = 0
         pending_cmd_urls: dict[int, str] = {}
         msg_id = 0
 
@@ -126,10 +151,16 @@ class BrowserPool:
                     elif "id" in data and isinstance(data.get("result"), dict) and "body" in data["result"]:
                         body_txt = data["result"].get("body", "")
                         actual_xhr_url = pending_cmd_urls.pop(data["id"], url)
-                        if body_txt and body_txt.lstrip().startswith(("{", "[")):
+                        if (
+                            body_txt
+                            and len(xhr_payloads) < MAX_XHR_PAYLOADS
+                            and xhr_bytes + len(body_txt) <= MAX_XHR_TOTAL_BYTES
+                            and body_txt.lstrip().startswith(("{", "["))
+                        ):
                             try:
                                 parsed = json.loads(body_txt)
                                 xhr_payloads.append({"url": actual_xhr_url, "data": parsed})
+                                xhr_bytes += len(body_txt)
                             except Exception:
                                 pass
 
@@ -146,14 +177,18 @@ class BrowserPool:
                         html = (data.get("result", {}).get("result", {}) or {}).get("value", "") or ""
                         break
 
+        status_code = 200 if html else 502
+        blocked, needs_js = detect_block_or_spa(status_code, {}, html)
         return FetchedPage(
             url=url,
             final_url=url,
-            status_code=200 if html else 502,
+            status_code=status_code,
             level_used="L2",
             content_type="text/html",
             html=html,
             xhr_payloads=xhr_payloads,
+            blocked_reason=blocked,
+            needs_js=needs_js,
         )
 
     async def fetch_l3_stealth(
@@ -173,6 +208,7 @@ class BrowserPool:
         """
         if not self.settings.browser_enabled:
             raise RuntimeError("L3 stealth browser is disabled in lite profile (enable BROWSER_ENABLED=true)")
+        await validate_public_http_url(url)
 
         xhr_regex = re.compile(xhr_pattern) if xhr_pattern else None
         xhr_payloads: list[dict[str, Any]] = []
@@ -194,10 +230,19 @@ class BrowserPool:
                         page, url, level_label, headers, cookies, wait_selector, xhr_regex, xhr_payloads, timeout
                     )
             else:
-                # Default L3a: Patchright (patched Chromium without CDP automation tells).
+                # Default L3a: Persistent Patchright Chromium with isolated BrowserContext per fetch
+                # and periodic recycling (`browser_recycle_after`) to avoid cold-start spikes & memory drift.
                 from patchright.async_api import async_playwright  # type: ignore
 
-                async with async_playwright() as p:
+                recycle_limit = max(1, int(self.settings.browser_recycle_after or 30))
+                if (
+                    self._browser is None
+                    or self._browser_proxy != proxy_url
+                    or self._browser_uses >= recycle_limit
+                    or (hasattr(self._browser, "is_connected") and not self._browser.is_connected())
+                ):
+                    await self._recycle_patchright()
+                    self._pw = await async_playwright().start()
                     launch_kwargs = {
                         "headless": True,
                         "args": [
@@ -209,18 +254,25 @@ class BrowserPool:
                     }
                     if proxy_url:
                         launch_kwargs["proxy"] = {"server": proxy_url}
-                    browser = await p.chromium.launch(**launch_kwargs)
+                    self._browser = await self._pw.chromium.launch(**launch_kwargs)
+                    self._browser_proxy = proxy_url
+                    self._browser_uses = 0
+
+                self._browser_uses += 1
+                context = await self._browser.new_context(
+                    extra_http_headers=headers or {},
+                    viewport={"width": 1280, "height": 800},
+                )
+                try:
+                    page = await context.new_page()
+                    return await self._drive_playwright_page(
+                        page, url, level_label, headers, cookies, wait_selector, xhr_regex, xhr_payloads, timeout
+                    )
+                finally:
                     try:
-                        context = await browser.new_context(
-                            extra_http_headers=headers or {},
-                            viewport={"width": 1280, "height": 800},
-                        )
-                        page = await context.new_page()
-                        return await self._drive_playwright_page(
-                            page, url, level_label, headers, cookies, wait_selector, xhr_regex, xhr_payloads, timeout
-                        )
-                    finally:
-                        await browser.close()
+                        await context.close()
+                    except Exception:
+                        pass
 
     async def _drive_playwright_page(
         self,
@@ -234,9 +286,9 @@ class BrowserPool:
         xhr_payloads: list[dict[str, Any]],
         timeout: float,
     ) -> FetchedPage:
-        # Block heavy visual assets to cut VPS memory and bandwidth by 60%+.
+        # Block heavy visual assets AND private/internal SSRF requests inside Chromium!
         async def route_filter(route: Any) -> None:
-            if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
+            if route.request.resource_type in BLOCKED_RESOURCE_TYPES or is_blocked_host_fast(route.request.url):
                 await route.abort()
             else:
                 await route.continue_()
@@ -255,8 +307,13 @@ class BrowserPool:
             if cookie_objs:
                 await page.context.add_cookies(cookie_objs)
 
+        xhr_total_bytes = 0
+
         async def on_response(resp: Any) -> None:
+            nonlocal xhr_total_bytes
             try:
+                if len(xhr_payloads) >= MAX_XHR_PAYLOADS or xhr_total_bytes >= MAX_XHR_TOTAL_BYTES:
+                    return
                 ct = (resp.headers.get("content-type") or "").lower()
                 if "json" not in ct:
                     return
@@ -264,32 +321,42 @@ class BrowserPool:
                     return
                 if resp.status >= 400:
                     return
-                body = await resp.text()
-                if len(body) > 4 * 1024 * 1024:
+                body = await asyncio.wait_for(resp.text(), timeout=2.5)
+                if len(body) > 512 * 1024 or xhr_total_bytes + len(body) > MAX_XHR_TOTAL_BYTES:
                     return
                 data = json.loads(body)
                 xhr_payloads.append({"url": resp.url, "data": data})
+                xhr_total_bytes += len(body)
             except Exception:
                 pass
 
         xhr_tasks: list[asyncio.Task[Any]] = []
-        page.on("response", lambda r: xhr_tasks.append(asyncio.create_task(on_response(r))))
+        page.on("response", lambda r: xhr_tasks.append(asyncio.create_task(on_response(r))) if len(xhr_tasks) < 40 else None)
 
-        resp = await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout * 1000))
-        if wait_selector:
-            try:
-                await page.wait_for_selector(wait_selector, timeout=8000)
-            except Exception:
-                pass
-        else:
-            await asyncio.sleep(1.5)
+        try:
+            resp = await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout * 1000))
+            if wait_selector:
+                try:
+                    await page.wait_for_selector(wait_selector, timeout=8000)
+                except Exception:
+                    pass
+            else:
+                await asyncio.sleep(1.5)
 
-        if xhr_tasks:
-            await asyncio.gather(*xhr_tasks, return_exceptions=True)
+            if xhr_tasks:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*xhr_tasks, return_exceptions=True), timeout=2.5)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            for t in xhr_tasks:
+                if not t.done():
+                    t.cancel()
 
         html = await page.content()
         status_code = resp.status if resp else 200
         final_url = page.url or url
+        blocked, needs_js = detect_block_or_spa(status_code, {}, html)
         return FetchedPage(
             url=url,
             final_url=final_url,
@@ -298,6 +365,8 @@ class BrowserPool:
             content_type="text/html",
             html=html,
             xhr_payloads=xhr_payloads,
+            blocked_reason=blocked,
+            needs_js=needs_js,
         )
 
 

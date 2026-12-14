@@ -52,12 +52,17 @@ type Scheduler struct {
 	alerter     *notify.Alerter
 	l0Sem       chan struct{}
 	sem         chan struct{}
+	trSem       chan struct{}
 	drainCh     chan struct{}
 	hasBacklog  atomic.Bool
 	domainMu    sync.Mutex
 	domainHit   map[string]time.Time
 	inflight    sync.Map // sourceID -> bool
 	recipeCache sync.Map // sourceID -> cachedRecipe
+	l0ProbeAt   sync.Map // sourceID -> time.Time (periodic L1 -> L0 decay probe)
+	bgCtx       context.Context
+	bgCancel    context.CancelFunc
+	bgWG        sync.WaitGroup
 }
 
 func New(cfg config.Config, store *db.Store, vault *crypto.Vault, l0 *ingest.L0Fetcher, worker *workerclient.Client) *Scheduler {
@@ -69,19 +74,65 @@ func New(cfg config.Config, store *db.Store, vault *crypto.Vault, l0 *ingest.L0F
 	if l0Conc <= 0 {
 		l0Conc = 16
 	}
+	trSvc := translate.New(store, vault)
+	trSvc.SetAllowPrivateNet(cfg.AllowPrivateNetwork)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Scheduler{
-		cfg:       cfg,
-		store:     store,
-		vault:     vault,
+		cfg:        cfg,
+		store:      store,
+		vault:      vault,
 		l0:         l0,
 		worker:     worker,
-		translator: translate.New(store, vault),
+		translator: trSvc,
 		alerter:    notify.NewAlerter(cfg.AlertWebhookURL),
-		l0Sem:     make(chan struct{}, l0Conc),
-		sem:       make(chan struct{}, conc),
-		drainCh:   make(chan struct{}, 1),
-		domainHit: make(map[string]time.Time),
+		l0Sem:      make(chan struct{}, l0Conc),
+		sem:        make(chan struct{}, conc),
+		trSem:      make(chan struct{}, 3),
+		drainCh:    make(chan struct{}, 1),
+		domainHit:  make(map[string]time.Time),
+		bgCtx:      bgCtx,
+		bgCancel:   bgCancel,
 	}
+}
+
+// Wait stops background translation/alert goroutines and waits for all in-flight scheduler workers to exit cleanly.
+func (s *Scheduler) Wait() {
+	if s == nil {
+		return
+	}
+	s.bgCancel()
+	s.bgWG.Wait()
+}
+
+// InvalidateRecipe clears cached YAML recipes & L0 probe timestamps when a source is edited or deleted.
+func (s *Scheduler) InvalidateRecipe(sourceID string) {
+	if s == nil || sourceID == "" {
+		return
+	}
+	s.recipeCache.Delete(sourceID)
+	s.l0ProbeAt.Delete(sourceID)
+}
+
+// EnqueueTranslate schedules asynchronous item translation on a dedicated bounded concurrency pool
+// so fetch slots are never stalled for 25s while waiting on external LLM/MT APIs.
+func (s *Scheduler) EnqueueTranslate(sourceID string, maxItems int) {
+	if s == nil || s.translator == nil || sourceID == "" {
+		return
+	}
+	if maxItems <= 0 {
+		maxItems = 8
+	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		select {
+		case s.trSem <- struct{}{}:
+			defer func() { <-s.trSem }()
+		case <-s.bgCtx.Done():
+			return
+		}
+		s.translator.TranslateNewItemsForSource(s.bgCtx, sourceID, maxItems)
+	}()
 }
 
 // SetAlerter injects a custom HITL webhook alerter (useful for testing or runtime reconfiguration).
@@ -203,7 +254,9 @@ func (s *Scheduler) runDueOnce(ctx context.Context) {
 		}
 		select {
 		case targetSem <- struct{}{}:
+			s.bgWG.Add(1)
 			go func(sem chan struct{}) {
+				defer s.bgWG.Done()
 				defer func() {
 					<-sem
 					s.signalDrainIfBacklog()
@@ -271,11 +324,26 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 	creds := s.ResolveCredentials(ctx, src.URL)
 	proxyURL := s.ResolveProxyURL(src, creds)
 
-	// Step 1: Try ultra-lightweight L0 in pure Go if strategy is native_feed or sitemap,
-	// source hasn't already permanently escalated past L0, and no proxy forces worker.
-	if rec != nil && (rec.Extract.Strategy == "native_feed" || rec.Extract.Strategy == "sitemap") &&
-		(rec.Fetch.MinLevel == "" || rec.Fetch.MinLevel == "L0") &&
-		(src.CurrentLevel == "" || src.CurrentLevel == "L0") && proxyURL == "" {
+	// Step 1: Try ultra-lightweight L0 in pure Go if strategy is native_feed or sitemap
+	// and no proxy forces worker. Also periodically probe L0 every 3h for sources previously escalated to L1
+	// so transient glitches never permanently lock a fast L0 feed onto Python Worker!
+	l0Eligible := rec != nil && (rec.Extract.Strategy == "native_feed" || rec.Extract.Strategy == "sitemap") &&
+		(rec.Fetch.MinLevel == "" || rec.Fetch.MinLevel == "L0") && proxyURL == ""
+	tryL0 := false
+	if l0Eligible {
+		if src.CurrentLevel == "" || src.CurrentLevel == "L0" {
+			tryL0 = true
+		} else if src.CurrentLevel == "L1" {
+			if lastProbe, ok := s.l0ProbeAt.Load(src.ID); !ok || time.Since(lastProbe.(time.Time)) >= 3*time.Hour {
+				tryL0 = true
+				s.l0ProbeAt.Store(src.ID, time.Now())
+			}
+		}
+	}
+
+	l0TransientErr := false
+	l0RetryAfterSec := 0
+	if tryL0 {
 		headers := buildAuthHeaders(rec.Fetch.Headers, creds)
 		var l0Res *ingest.L0Result
 		var l0Err error
@@ -299,7 +367,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			inserted, err := s.store.UpsertItems(ctx, src.ID, items)
 			if err == nil {
 				if inserted > 0 && s.translator != nil {
-					s.translator.TranslateNewItemsForSource(ctx, src.ID, min(inserted, 10))
+					s.EnqueueTranslate(src.ID, min(inserted, 10))
 				}
 				nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, false)
 				_ = s.store.RecordFetchResult(ctx, src.ID, "L0", "ok", "", l0Res.ETag, l0Res.LastModified, len(items), inserted, lat, nextSec, nextAt)
@@ -308,12 +376,16 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 				}
 			}
 		}
-		log.Printf("[scheduler] L0 failed for %s (%v), escalating to Python worker L1+", src.Slug, l0Err)
+		if l0Res != nil && l0Res.RetryAfterSec > 0 {
+			l0RetryAfterSec = l0Res.RetryAfterSec
+		}
+		l0TransientErr = isTransientL0Failure(l0Res, l0Err)
+		log.Printf("[scheduler] L0 failed for %s (%v, transient=%v), escalating to Python worker L1+", src.Slug, l0Err, l0TransientErr)
 	}
 
 	// Step 2: Escalate to Python Worker (L1 TLS impersonation -> L2 Lightpanda -> L3 Stealth).
 	if s.worker == nil {
-		return s.recordErrorOutcome(ctx, src, "L0", "worker unavailable and L0 failed", start)
+		return s.recordErrorOutcomeWithRetryAfter(ctx, src, "L0", "worker unavailable and L0 failed", start, l0RetryAfterSec)
 	}
 
 	// Pass full_text=false to worker /v1/fetch so we filter NEW items against SQLite first
@@ -335,7 +407,13 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			nextAt := time.Now().UTC().Add(24 * time.Hour)
 			_ = s.store.RecordFetchResult(ctx, src.ID, fetchResp.LevelUsed, "auth_expired", fetchResp.Error, "", "", 0, 0, lat, src.PollIntervalSec, nextAt)
 			if s.alerter != nil {
-				go s.alerter.NotifyAuthExpired(context.Background(), src.ID, src.Name, extractDomainForAuth(src.URL), fetchResp.Error)
+				s.bgWG.Add(1)
+				go func(sid, sname, sdom, serr string) {
+					defer s.bgWG.Done()
+					aCtx, aCancel := context.WithTimeout(s.bgCtx, 10*time.Second)
+					defer aCancel()
+					s.alerter.NotifyAuthExpired(aCtx, sid, sname, sdom, serr)
+				}(src.ID, src.Name, extractDomainForAuth(src.URL), fetchResp.Error)
 			}
 			return FetchOutcome{
 				SourceID: src.ID, Level: fetchResp.LevelUsed, Status: "auth_expired", LatencyMs: lat, Error: fetchResp.Error,
@@ -343,8 +421,12 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 		}
 
 		if fetchResp.Status == "not_modified" {
+			persistedLevel := fetchResp.LevelUsed
+			if l0TransientErr && (src.CurrentLevel == "" || src.CurrentLevel == "L0") {
+				persistedLevel = "L0"
+			}
 			nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, false)
-			_ = s.store.RecordFetchResult(ctx, src.ID, fetchResp.LevelUsed, "not_modified", "", fetchResp.ETag, fetchResp.LastModified, 0, 0, lat, nextSec, nextAt)
+			_ = s.store.RecordFetchResult(ctx, src.ID, persistedLevel, "not_modified", "", fetchResp.ETag, fetchResp.LastModified, 0, 0, lat, nextSec, nextAt)
 			return FetchOutcome{
 				SourceID: src.ID, Level: fetchResp.LevelUsed, Status: "not_modified", LatencyMs: lat, NextPollSec: nextSec,
 			}
@@ -372,10 +454,15 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			inserted, upErr := s.store.UpsertItems(ctx, src.ID, dbItems)
 			if upErr == nil {
 				if inserted > 0 && s.translator != nil {
-					s.translator.TranslateNewItemsForSource(ctx, src.ID, min(inserted, 10))
+					s.EnqueueTranslate(src.ID, min(inserted, 10))
+				}
+				// If L0 only failed transiently (5xx/429/timeout), keep current_level='L0' so next poll returns to fast Go L0!
+				persistedLevel := fetchResp.LevelUsed
+				if l0TransientErr && (src.CurrentLevel == "" || src.CurrentLevel == "L0") {
+					persistedLevel = "L0"
 				}
 				nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, false)
-				_ = s.store.RecordFetchResult(ctx, src.ID, fetchResp.LevelUsed, "ok", "", fetchResp.ETag, fetchResp.LastModified, len(dbItems), inserted, lat, nextSec, nextAt)
+				_ = s.store.RecordFetchResult(ctx, src.ID, persistedLevel, "ok", "", fetchResp.ETag, fetchResp.LastModified, len(dbItems), inserted, lat, nextSec, nextAt)
 				return FetchOutcome{
 					SourceID: src.ID, Level: fetchResp.LevelUsed, Status: "ok", ItemsFound: len(dbItems), ItemsNew: inserted, LatencyMs: lat, NextPollSec: nextSec,
 				}
@@ -422,7 +509,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 			dbItems = s.hydrateOnlyNewItems(ctx, src, dbItems, creds, proxyURL)
 			inserted, _ := s.store.UpsertItems(ctx, src.ID, dbItems)
 			if inserted > 0 && s.translator != nil {
-				s.translator.TranslateNewItemsForSource(ctx, src.ID, min(inserted, 10))
+				s.EnqueueTranslate(src.ID, min(inserted, 10))
 			}
 			totalLat := time.Since(start).Milliseconds()
 			nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, false)
@@ -437,15 +524,42 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 	}
 
 	level := src.CurrentLevel
-	if fetchResp != nil && fetchResp.LevelUsed != "" {
+	if fetchResp != nil && fetchResp.LevelUsed != "" && !l0TransientErr {
 		level = fetchResp.LevelUsed
 	}
-	return s.recordErrorOutcome(ctx, src, level, failReason, start)
+	return s.recordErrorOutcomeWithRetryAfter(ctx, src, level, failReason, start, l0RetryAfterSec)
 }
 
-func (s *Scheduler) recordErrorOutcome(ctx context.Context, src *db.Source, level, errMsg string, start time.Time) FetchOutcome {
+func isTransientL0Failure(res *ingest.L0Result, err error) bool {
+	if res != nil {
+		if res.StatusCode == 429 || res.StatusCode == 500 || res.StatusCode == 502 || res.StatusCode == 503 || res.StatusCode == 504 {
+			return true
+		}
+	}
+	if err != nil {
+		low := strings.ToLower(err.Error())
+		for _, tok := range []string{"timeout", "deadline exceeded", "connection reset", "eof", "temporary", "http 429", "http 502", "http 503", "http 504"} {
+			if strings.Contains(low, tok) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Scheduler) recordErrorOutcomeWithRetryAfter(ctx context.Context, src *db.Source, level, errMsg string, start time.Time, retryAfterSec int) FetchOutcome {
 	lat := time.Since(start).Milliseconds()
 	nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, true)
+	if retryAfterSec > 0 {
+		if retryAfterSec > 4*3600 {
+			retryAfterSec = 4 * 3600
+		}
+		raAt := time.Now().UTC().Add(time.Duration(retryAfterSec) * time.Second)
+		if raAt.After(nextAt) {
+			nextAt = raAt
+			nextSec = retryAfterSec
+		}
+	}
 	_ = s.store.RecordFetchResult(ctx, src.ID, level, "error", errMsg, "", "", 0, 0, lat, nextSec, nextAt)
 	return FetchOutcome{
 		SourceID: src.ID, Level: level, Status: "error", LatencyMs: lat, Error: errMsg, NextPollSec: nextSec,
@@ -459,7 +573,7 @@ func (s *Scheduler) recordErrorOutcome(ctx context.Context, src *db.Source, leve
 func (s *Scheduler) scheduleNextFetch(ctx context.Context, src *db.Source, fetchStart time.Time, hadError bool) (int, time.Time) {
 	userSec := src.PollIntervalSec
 	consecErrs := src.ConsecutiveErrors
-	if latest, err := s.store.GetSource(ctx, src.ID); err == nil && latest != nil {
+	if latest, err := s.store.GetSourceLight(ctx, src.ID); err == nil && latest != nil {
 		if latest.PollIntervalSec > 0 {
 			userSec = latest.PollIntervalSec
 		}

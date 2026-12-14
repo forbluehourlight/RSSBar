@@ -200,9 +200,26 @@ health:
 		t.Fatalf("JSON Feed 1.1 render failed (%d)", jsonRR.Code)
 	}
 
-	opmlRR := doReq("GET", "/opml.xml", nil, "")
+	// Unauthenticated /opml.xml must be rejected (401) to protect private newsletters & BYOC slugs!
+	opmlUnauth := doReq("GET", "/opml.xml", nil, "")
+	if opmlUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /opml.xml, got %d", opmlUnauth.Code)
+	}
+	opmlRR := doReq("GET", "/opml.xml", nil, cfg.AdminToken)
 	if opmlRR.Code != http.StatusOK || !strings.Contains(opmlRR.Body.String(), created.Source.Slug+".xml") {
 		t.Fatalf("OPML 2.0 render failed (%d)", opmlRR.Code)
+	}
+	// Verify Push Ingest rejects non-push web source even with admin token!
+	badPushTarget := doReq("POST", "/api/v1/ingest/"+created.Source.ID, map[string]any{
+		"items": []map[string]any{{"title": "Injected"}},
+	}, cfg.AdminToken)
+	if badPushTarget.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when pushing to non-push source, got %d", badPushTarget.Code)
+	}
+	// Verify Push Ingest returns uniform 401 for bad token on nonexistent ID (no pre-auth enumeration)
+	badPushEnum := doReq("POST", "/api/v1/ingest/nonexistent-id", map[string]any{}, "wrong-token")
+	if badPushEnum.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad push token on nonexistent source, got %d", badPushEnum.Code)
 	}
 
 	// Verify HMAC Media Proxy serves upstream image and rejects forged signature
@@ -300,6 +317,7 @@ func TestPanelHTTPSOnlyAndProxySecretEnforcement(t *testing.T) {
 	cfg.SecretKey = "vault-secret-https"
 	cfg.MediaCacheDir = tmpDir
 	cfg.SchedulerEnabled = false
+	cfg.AllowPrivateNetwork = true
 
 	store, err := db.Open(":memory:")
 	if err != nil {
@@ -310,6 +328,7 @@ func TestPanelHTTPSOnlyAndProxySecretEnforcement(t *testing.T) {
 	vault := crypto.NewVault(cfg.SecretKey)
 	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
 	l0 := ingest.NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
 	smtpSrv := ingest.NewNewsletterServer(store, ":0", "in.rss.secure-example.org")
 	sched := scheduler.New(cfg, store, vault, l0, nil)
 	pm := plugin.NewManager(tmpDir)
@@ -534,6 +553,7 @@ func TestVisualCustomSubscriptionFlow(t *testing.T) {
 	cfg.SecretKey = "visual-vault-secret"
 	cfg.MediaCacheDir = tmpDir
 	cfg.SchedulerEnabled = false
+	cfg.AllowPrivateNetwork = true
 
 	store, err := db.Open(":memory:")
 	if err != nil {
@@ -544,6 +564,7 @@ func TestVisualCustomSubscriptionFlow(t *testing.T) {
 	vault := crypto.NewVault(cfg.SecretKey)
 	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
 	l0 := ingest.NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
 	smtpSrv := ingest.NewNewsletterServer(store, ":0", "in.visual-test.org")
 	wc := workerclient.New(mockWorker.URL, "", 5*time.Second)
 	sched := scheduler.New(cfg, store, vault, l0, wc)
@@ -575,15 +596,27 @@ func TestVisualCustomSubscriptionFlow(t *testing.T) {
 		t.Fatalf("expected valid suggested RSS 2.0 XML, got: %s", snapOut.SuggestedRSSXML)
 	}
 
-	// 2. GET /api/v1/visual/frame/{id} must enforce script-src 'none' & X-Frame-Options: SAMEORIGIN
+	// 2a. Unsigned visual frame URL MUST be rejected (403) + Referrer-Policy: no-referrer!
+	unsignedReq := httptest.NewRequest("GET", "/api/v1/visual/frame/"+snapOut.SessionID, nil)
+	unsignedRR := httptest.NewRecorder()
+	handler.ServeHTTP(unsignedRR, unsignedReq)
+	if unsignedRR.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unsigned visual frame URL, got %d", unsignedRR.Code)
+	}
+
+	// 2b. Signed GET /api/v1/visual/frame/{id}?exp=...&sig=... must enforce script-src 'none', SAMEORIGIN & no-referrer
 	frameReq := httptest.NewRequest("GET", snapOut.FrameURL, nil)
 	frameRR := httptest.NewRecorder()
 	handler.ServeHTTP(frameRR, frameReq)
 	if frameRR.Code != http.StatusOK {
 		t.Fatalf("visual frame failed: %d", frameRR.Code)
 	}
-	if frameRR.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
-		t.Fatalf("expected X-Frame-Options: SAMEORIGIN on visual frame, got %q", frameRR.Header().Get("X-Frame-Options"))
+	if frameRR.Header().Get("X-Frame-Options") != "SAMEORIGIN" || frameRR.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("expected SAMEORIGIN + no-referrer on visual frame, got XFO=%q RP=%q", frameRR.Header().Get("X-Frame-Options"), frameRR.Header().Get("Referrer-Policy"))
+	}
+	// Verify Admin API NEVER returns Access-Control-Allow-Origin: *
+	if snapRR.Header().Get("Access-Control-Allow-Origin") == "*" {
+		t.Fatalf("Admin API must NEVER emit Access-Control-Allow-Origin: *")
 	}
 	csp := frameRR.Header().Get("Content-Security-Policy")
 	if !strings.Contains(csp, "script-src 'none'") || !strings.Contains(csp, "frame-ancestors 'self'") {
@@ -659,6 +692,7 @@ func TestTranslationEngineAPIBilingualAndTranslatedOnlyFeeds(t *testing.T) {
 	cfg.SecretKey = "tr-vault-secret"
 	cfg.MediaCacheDir = tmpDir
 	cfg.SchedulerEnabled = false
+	cfg.AllowPrivateNetwork = true
 
 	store, err := db.Open(":memory:")
 	if err != nil {
@@ -669,6 +703,7 @@ func TestTranslationEngineAPIBilingualAndTranslatedOnlyFeeds(t *testing.T) {
 	vault := crypto.NewVault(cfg.SecretKey)
 	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
 	l0 := ingest.NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
 	smtpSrv := ingest.NewNewsletterServer(store, ":0", "in.tr-test.org")
 	sched := scheduler.New(cfg, store, vault, l0, nil)
 	pm := plugin.NewManager(tmpDir)
@@ -725,6 +760,38 @@ func TestTranslationEngineAPIBilingualAndTranslatedOnlyFeeds(t *testing.T) {
 	})
 	if testTr.Code != http.StatusOK || !strings.Contains(testTr.Body.String(), "中文译文：Hello world") {
 		t.Fatalf("translator connectivity test failed: %d %s", testTr.Code, testTr.Body.String())
+	}
+
+	// 2b. SSRF / secret exfiltration check: overriding base_url while reusing saved translator_id key MUST fail (400)!
+	evilTest := doAuth("POST", "/api/v1/translators/test", map[string]any{
+		"translator_id": trResp.Translator.ID,
+		"base_url":      "https://attacker.example/v1",
+	})
+	if evilTest.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when overriding base_url on saved translator without new api_key, got %d %s", evilTest.Code, evilTest.Body.String())
+	}
+
+	// 2c. Partial Azure secret edit (changing only region) MUST preserve saved api_key!
+	azCreate := doAuth("POST", "/api/v1/translators", map[string]any{
+		"name":     "Azure Test",
+		"provider": "azure",
+		"api_key":  "az-secret-key-999",
+		"region":   "eastasia",
+	})
+	var azResp struct {
+		Translator db.Translator `json:"translator"`
+	}
+	_ = json.Unmarshal(azCreate.Body.Bytes(), &azResp)
+	_ = doAuth("POST", "/api/v1/translators", map[string]any{
+		"id":       azResp.Translator.ID,
+		"name":     "Azure Test Renamed",
+		"provider": "azure",
+		"region":   "westus",
+	})
+	azSaved, _ := store.GetTranslator(context.Background(), azResp.Translator.ID)
+	azDec, _ := srv.translator.DecryptSecret(azSaved.EncryptedSecret)
+	if azDec.APIKey != "az-secret-key-999" || azDec.Region != "westus" {
+		t.Fatalf("partial Azure edit wiped secret! got key=%q region=%q", azDec.APIKey, azDec.Region)
 	}
 
 	// 3. Create 2 RSS sources: enable translation ONLY on Source A, leave Source B untouched
@@ -930,10 +997,12 @@ func TestExternalRSSProbeImportTranslateAndOPMLBatch(t *testing.T) {
 	cfg.MediaCacheDir = tmpDir
 	cfg.PanelHTTPSOnly = false
 	cfg.SchedulerEnabled = false
+	cfg.AllowPrivateNetwork = true
 
 	vault := crypto.NewVault(cfg.SecretKey)
 	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
 	l0 := ingest.NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
 	wc := workerclient.New(mockWorker.URL, "", 10*time.Second)
 	sched := scheduler.New(cfg, store, vault, l0, wc)
 	srv := NewServer(cfg, store, vault, mp, l0, nil, wc, sched, plugin.NewManager(tmpDir), nil)
@@ -1098,12 +1167,16 @@ func TestUpdatePollIntervalRecalculatesNextFetchAndWakesScheduler(t *testing.T) 
 	cfg.SchedulerTick = 10 * time.Second // long enough to prove TriggerNow wakes immediately!
 	cfg.DomainMinInterval = 0
 	cfg.MediaCacheDir = tmpDir
+	cfg.AllowPrivateNetwork = true
 
 	vault := crypto.NewVault(cfg.SecretKey)
 	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
 	l0 := ingest.NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
 	sched := scheduler.New(cfg, store, vault, l0, nil)
+	defer sched.Wait()
 	srv := NewServer(cfg, store, vault, mp, l0, nil, nil, sched, plugin.NewManager(tmpDir), nil)
+	defer srv.Wait()
 	handler := srv.Handler()
 
 	// Create a source initially set to 60 minutes (3600s), last fetched now, next_fetch_at = +60m.
@@ -1176,5 +1249,109 @@ func TestUpdatePollIntervalRecalculatesNextFetchAndWakesScheduler(t *testing.T) 
 	rem2 := time.Until(after2.NextFetchAt).Seconds()
 	if after2.PollIntervalSec != 1200 || rem2 < 1185 || rem2 > 1205 {
 		t.Fatalf("expected PollIntervalSec=1200 and next_fetch_at ~ 1200s, got sec=%d rem=%.1fs", after2.PollIntervalSec, rem2)
+	}
+}
+
+func TestCredentialMergeAndPlatformHostMatching(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	tmpDir := t.TempDir()
+	cfg := config.Load()
+	cfg.AdminToken = "cred-tok"
+	cfg.SecretKey = "test-cred-merge-secret-key-32bytes!"
+	cfg.PanelHTTPSOnly = false
+	cfg.SchedulerEnabled = false
+	cfg.MediaCacheDir = tmpDir
+
+	vault := crypto.NewVault(cfg.SecretKey)
+	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
+	l0 := ingest.NewL0Fetcher()
+	sched := scheduler.New(cfg, store, vault, l0, nil)
+	defer sched.Wait()
+	srv := NewServer(cfg, store, vault, mp, l0, nil, nil, sched, plugin.NewManager(tmpDir), nil)
+	defer srv.Wait()
+	handler := srv.Handler()
+
+	doAuth := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Authorization", "Bearer cred-tok")
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. Save full X vault configuration with Bearer Token, Bridge URL & Proxy
+	rr1 := doAuth("POST", "/api/v1/credentials", map[string]any{
+		"domain":    "x.com",
+		"label":     "Panel X Config",
+		"cookies":   "auth_token=old; ct0=oldct0",
+		"headers":   map[string]string{"X-Bearer-Token": "AAAA-real", "X-Bridge-URL": "https://nitter.myvps.example"},
+		"proxy_url": "socks5://100.64.0.2:1080",
+	})
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("initial credential save failed: %d %s", rr1.Code, rr1.Body.String())
+	}
+
+	// 2. Companion extension syncs fresh cookies with merge_existing=true -> MUST preserve X headers & proxy!
+	rr2 := doAuth("POST", "/api/v1/credentials", map[string]any{
+		"domain":         "x.com",
+		"label":          "Edge Relay · X",
+		"cookies":        "auth_token=fresh; ct0=freshct0",
+		"headers":        map[string]string{},
+		"merge_existing": true,
+	})
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("merge credential save failed: %d %s", rr2.Code, rr2.Body.String())
+	}
+	resolved := sched.ResolveCredentials(context.Background(), "https://x.com/op7418")
+	if resolved == nil {
+		t.Fatalf("expected merged x.com credential")
+	}
+	if resolved.Cookies != "auth_token=fresh; ct0=freshct0" {
+		t.Fatalf("expected fresh cookies, got %q", resolved.Cookies)
+	}
+	if resolved.Headers["X-Bearer-Token"] != "AAAA-real" || resolved.Headers["X-Bridge-URL"] != "https://nitter.myvps.example" {
+		t.Fatalf("expected existing X headers preserved, got %#v", resolved.Headers)
+	}
+	if resolved.ProxyURL != "socks5://100.64.0.2:1080" {
+		t.Fatalf("expected existing proxy_url preserved, got %q", resolved.ProxyURL)
+	}
+
+	// 3. Exact host matching in /api/v1/social/status: linux.com & box.com MUST NOT be counted as x.com!
+	_ = store.CreateSource(context.Background(), &db.Source{
+		Name: "Linux News", URL: "https://linux.com/rss", Enabled: true,
+	}, "initial")
+	_ = store.CreateSource(context.Background(), &db.Source{
+		Name: "Box Engineering", URL: "https://blog.box.com/feed", Enabled: true,
+	}, "initial")
+	_ = store.CreateSource(context.Background(), &db.Source{
+		Name: "Real X User", URL: "https://x.com/openai", Enabled: true,
+	}, "initial")
+
+	stRR := doAuth("GET", "/api/v1/social/status", nil)
+	if stRR.Code != http.StatusOK {
+		t.Fatalf("social status failed: %d", stRR.Code)
+	}
+	var stBody struct {
+		Platforms []struct {
+			ID          string `json:"id"`
+			SourceCount int    `json:"source_count"`
+		} `json:"platforms"`
+	}
+	_ = json.Unmarshal(stRR.Body.Bytes(), &stBody)
+	for _, p := range stBody.Platforms {
+		if p.ID == "x" && p.SourceCount != 1 {
+			t.Fatalf("expected x source_count=1 (linux.com/box.com must not match x.com), got %d", p.SourceCount)
+		}
 	}
 }

@@ -24,6 +24,9 @@ import (
 
 func main() {
 	cfg := config.Load()
+	if err := config.EnsureSecretKey(&cfg); err != nil {
+		log.Fatalf("[core] security configuration error: %v", err)
+	}
 
 	store, err := db.Open(cfg.DBPath)
 	if err != nil {
@@ -33,10 +36,15 @@ func main() {
 
 	vault := crypto.NewVault(cfg.SecretKey)
 	mediaProxy := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, cfg.MediaCacheMaxMB)
+	mediaProxy.SetAllowPrivateNet(cfg.AllowPrivateNetwork)
 	l0 := ingest.NewL0Fetcher()
+	l0.SetAllowPrivateNet(cfg.AllowPrivateNetwork)
 	smtpSrv := ingest.NewNewsletterServer(store, cfg.SMTPAddr, cfg.SMTPDomain)
 	worker := workerclient.New(cfg.WorkerURL, cfg.WorkerToken, cfg.WorkerTimeout)
 	sched := scheduler.New(cfg, store, vault, l0, worker)
+	smtpSrv.SetOnItemIngested(func(sourceID string, inserted int) {
+		sched.EnqueueTranslate(sourceID, min(inserted, 5))
+	})
 	plugins := plugin.NewManager(cfg.PluginsDir)
 
 	srv := api.NewServer(cfg, store, vault, mediaProxy, l0, smtpSrv, worker, sched, plugins, ui.FS())
@@ -61,6 +69,10 @@ func main() {
 		Addr:              addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -82,6 +94,17 @@ func main() {
 	_ = httpServer.Shutdown(shutCtx)
 	if cfg.SMTPEnabled {
 		_ = smtpSrv.Close()
+	}
+	// Drain tracked background tasks cleanly before closing SQLite.
+	drainDone := make(chan struct{})
+	go func() {
+		srv.Wait()
+		sched.Wait()
+		close(drainDone)
+	}()
+	select {
+	case <-drainDone:
+	case <-shutCtx.Done():
 	}
 	log.Printf("[core] goodbye")
 }

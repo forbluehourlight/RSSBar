@@ -22,6 +22,7 @@ from app.extractors.visual import (
 )
 from app.fetchers.browser import BrowserPool, fetch_with_escalation
 from app.fetchers.http_tls import HAS_CURL_CFFI, build_prefetched_page, close_http_pools, fetch_l1_tls
+from app.netutil import safe_yaml_load, same_site_domain, strip_sensitive_headers, validate_public_http_url
 from app.models.schemas import (
     BatchFullTextRequest,
     BatchFullTextResponse,
@@ -96,7 +97,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         rec_dict: dict[str, Any] = {}
         if req.recipe_yaml.strip():
             try:
-                rec_dict = yaml.safe_load(req.recipe_yaml) or {}
+                rec_dict = safe_yaml_load(req.recipe_yaml) or {}
             except Exception as exc:
                 return FetchResponse(status="error", error=f"invalid recipe YAML: {exc}")
 
@@ -117,15 +118,22 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         if extract_cfg.get("strategy") == "social_adapter" or (not rec_dict and parse_social_url(req.url) is not None):
             social_target = _build_social_target(req.url, extract_cfg)
             if social_target is not None:
-                sres = await dispatch_social_fetch(
-                    social_target,
-                    settings,
-                    pool,
-                    cookies=cookies,
-                    headers=headers,
-                    proxy_url=proxy_url,
-                    max_items=int(enrich_cfg.get("max_items") or 25),
-                )
+                try:
+                    sres = await dispatch_social_fetch(
+                        social_target,
+                        settings,
+                        pool,
+                        cookies=cookies,
+                        headers=headers,
+                        proxy_url=proxy_url,
+                        max_items=int(enrich_cfg.get("max_items") or 25),
+                    )
+                except Exception as exc:
+                    return FetchResponse(
+                        status="error",
+                        error=f"social adapter error: {exc}",
+                        latency_ms=int((time.monotonic() - t0) * 1000),
+                    )
                 lat = int((time.monotonic() - t0) * 1000)
                 if sres.auth_expired:
                     return FetchResponse(
@@ -142,14 +150,24 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                         error=sres.error,
                         latency_ms=lat,
                     )
+                want_social_ft = req.full_text or bool(enrich_cfg.get("full_text"))
+                if want_social_ft and sres.items and social_target.platform in {"wechat_mp", "zhihu"}:
+                    await _enrich_items_fulltext(
+                        sres.items[:5],
+                        source_url=sres.site_url or req.url,
+                        headers=headers,
+                        cookies=cookies,
+                        proxy_url=proxy_url or settings.default_proxy,
+                    )
                 return FetchResponse(
                     status="ok",
                     level_used=sres.level_used,
                     items=sres.items,
-                    latency_ms=lat,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
                 )
 
         try:
+            await validate_public_http_url(req.url)
             page = await fetch_with_escalation(
                 req.url,
                 settings,
@@ -196,7 +214,13 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
         want_fulltext = req.full_text or bool(enrich_cfg.get("full_text"))
         if want_fulltext and items:
-            await _enrich_items_fulltext(items[:5], headers=headers, cookies=cookies, proxy_url=proxy_url or settings.default_proxy)
+            await _enrich_items_fulltext(
+                items[:5],
+                source_url=page.final_url or req.url,
+                headers=headers,
+                cookies=cookies,
+                proxy_url=proxy_url or settings.default_proxy,
+            )
 
         updated_yaml = ""
         if relocated:
@@ -223,14 +247,17 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         # Recognize walled-garden & federated social URLs (X, Xiaohongshu, Zhihu, WeChat MP, Bluesky)
         social_target = parse_social_url(req.url)
         if social_target is not None:
-            sres = await dispatch_social_fetch(
-                social_target,
-                settings,
-                pool,
-                cookies=cookies,
-                headers=headers,
-                proxy_url=proxy_url,
-            )
+            try:
+                sres = await dispatch_social_fetch(
+                    social_target,
+                    settings,
+                    pool,
+                    cookies=cookies,
+                    headers=headers,
+                    proxy_url=proxy_url,
+                )
+            except Exception as exc:
+                return DiscoverResponse(error=f"social adapter error: {exc}")
             social_recipe = _build_social_recipe_yaml(
                 social_target,
                 name=sres.title or f"{social_target.platform}:{social_target.target_id}",
@@ -268,6 +295,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
         if page is None:
             try:
+                await validate_public_http_url(req.url)
                 page = await fetch_with_escalation(
                     req.url,
                     settings,
@@ -317,12 +345,13 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
         old_rec: dict[str, Any] = {}
         try:
-            old_rec = yaml.safe_load(req.old_recipe_yaml) or {}
+            old_rec = safe_yaml_load(req.old_recipe_yaml) or {}
         except Exception:
             pass
         enrich_cfg = old_rec.get("enrich") or {}
 
         try:
+            await validate_public_http_url(req.url)
             page = await fetch_with_escalation(
                 req.url,
                 settings,
@@ -335,6 +364,14 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             )
         except Exception as exc:
             return HealResponse(healed=False, error=f"heal fetch failed: {exc}")
+
+        # Never synthesize/overwrite a working recipe against 4xx/5xx/WAF challenge pages!
+        if page.status_code >= 400 or page.blocked_reason:
+            return HealResponse(
+                healed=False,
+                level_used=page.level_used,
+                error=f"heal aborted: upstream returned HTTP {page.status_code} ({page.blocked_reason or 'error'})",
+            )
 
         res = await synthesizer.discover_and_verify(
             page,
@@ -638,6 +675,7 @@ async def _fetch_and_extract_fulltext(
 async def _enrich_items_fulltext(
     items: list[WorkerItem],
     *,
+    source_url: str = "",
     headers: Optional[dict[str, str]] = None,
     cookies: str = "",
     proxy_url: str = "",
@@ -647,10 +685,14 @@ async def _enrich_items_fulltext(
     async def enrich_one(item: WorkerItem) -> None:
         if not item.canonical_url or len(item.content_text) > 600:
             return
+        # Strictly isolate BYOC cookies & auth headers to same-site article domains only!
+        allow_auth = bool(source_url) and same_site_domain(source_url, item.canonical_url)
+        item_headers = headers if allow_auth else strip_sensitive_headers(headers)
+        item_cookies = cookies if allow_auth else ""
         async with sem:
             try:
                 res = await _fetch_and_extract_fulltext(
-                    item.canonical_url, headers=headers, cookies=cookies, proxy_url=proxy_url, timeout=12.0
+                    item.canonical_url, headers=item_headers, cookies=item_cookies, proxy_url=proxy_url, timeout=12.0
                 )
                 if res.content_html:
                     item.content_html = res.content_html

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 
 const (
 	visualSessionMaxEntries = 12
+	visualSessionMaxBytes   = 24 * 1024 * 1024 // 24MB RAM budget on 1C1G VPS
 	visualSessionTTL        = 20 * time.Minute
 )
 
@@ -33,15 +35,17 @@ type visualSession struct {
 	LevelUsed    string
 	SnapshotHTML string
 	RawHTML      string
+	SizeBytes    int64
 	CreatedAt    time.Time
 }
 
 // visualCache keeps short-lived sanitized visual snapshots & raw HTML in bounded memory
 // so the sandboxed visual selector iframe and live RSS preview stay instantaneous on 1C1G VPSes.
 type visualCache struct {
-	mu      sync.Mutex
-	entries map[string]*visualSession
-	order   []string
+	mu         sync.Mutex
+	entries    map[string]*visualSession
+	order      []string
+	totalBytes int64
 }
 
 func newVisualCache() *visualCache {
@@ -56,17 +60,22 @@ func (c *visualCache) put(sess *visualSession) string {
 	id := hex.EncodeToString(raw[:])
 	sess.ID = id
 	sess.CreatedAt = time.Now().UTC()
+	sess.SizeBytes = int64(len(sess.SnapshotHTML) + len(sess.RawHTML))
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pruneLocked()
-	for len(c.order) >= visualSessionMaxEntries {
+	for len(c.order) >= visualSessionMaxEntries || (c.totalBytes+sess.SizeBytes > visualSessionMaxBytes && len(c.order) > 0) {
 		oldest := c.order[0]
 		c.order = c.order[1:]
+		if old := c.entries[oldest]; old != nil {
+			c.totalBytes -= old.SizeBytes
+		}
 		delete(c.entries, oldest)
 	}
 	c.entries[id] = sess
 	c.order = append(c.order, id)
+	c.totalBytes += sess.SizeBytes
 	return id
 }
 
@@ -83,10 +92,16 @@ func (c *visualCache) pruneLocked() {
 	for _, id := range c.order {
 		s := c.entries[id]
 		if s == nil || s.CreatedAt.Before(cutoff) {
+			if s != nil {
+				c.totalBytes -= s.SizeBytes
+			}
 			delete(c.entries, id)
 			continue
 		}
 		kept = append(kept, id)
+	}
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
 	}
 	c.order = kept
 }
@@ -233,10 +248,14 @@ func (s *Server) handleVisualSnapshot(w http.ResponseWriter, r *http.Request) {
 		suggestedRSS = s.renderVisualRSSPreview(wResp.Title, wResp.Description, finalURL, wResp.SuggestedItems, true)
 	}
 
+	exp := time.Now().UTC().Add(visualSessionTTL).Unix()
+	expStr := strconv.FormatInt(exp, 10)
+	frameSig := s.vault.SignToken("visual-frame|" + sessionID + "|" + expStr)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                      true,
 		"session_id":              sessionID,
-		"frame_url":               "/api/v1/visual/frame/" + sessionID,
+		"frame_url":               fmt.Sprintf("/api/v1/visual/frame/%s?exp=%s&sig=%s", sessionID, expStr, frameSig),
 		"url":                     firstNonEmpty(wResp.URL, in.URL),
 		"final_url":               finalURL,
 		"title":                   wResp.Title,
@@ -254,10 +273,23 @@ func (s *Server) handleVisualSnapshot(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleVisualFrame(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
+	expStr := strings.TrimSpace(r.URL.Query().Get("exp"))
+	sig := strings.TrimSpace(r.URL.Query().Get("sig"))
+	expUnix, expErr := strconv.ParseInt(expStr, 10, 64)
+	if id == "" || expErr != nil || time.Now().UTC().Unix() > expUnix || !s.vault.VerifyToken("visual-frame|"+id+"|"+expStr, sig) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:-apple-system,sans-serif;padding:32px;color:#475569;text-align:center}</style></head><body><h3>画布访问票据无效或已过期</h3><p>请点击顶部「重新加载」重新签发可视化快照。</p></body></html>`))
+		return
+	}
+
 	sess := s.visuals.get(id)
 	if sess == nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:-apple-system,sans-serif;padding:32px;color:#475569;text-align:center}</style></head><body><h3>可视化快照已过期</h3><p>请点击顶部「重新加载」刷新网页画布。</p></body></html>`))
 		return
@@ -267,6 +299,7 @@ func (s *Server) handleVisualFrame(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	// Strict script-free CSP: target-site JavaScript is strictly forbidden at browser level,
 	// while CSS stylesheets, fonts, and images render faithfully inside the visual canvas.
 	w.Header().Set(

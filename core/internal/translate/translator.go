@@ -8,16 +8,19 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/forbluehourlight/RSSBar/core/internal/crypto"
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
+	"github.com/forbluehourlight/RSSBar/core/internal/netutil"
 	xnethtml "golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 )
@@ -52,23 +55,35 @@ type TestResult struct {
 // Service orchestrates encrypted translator credential decryption, multi-provider API calls,
 // HTML-preserving paragraph translation, and per-source caching in SQLite.
 type Service struct {
-	store      *db.Store
-	vault      *crypto.Vault
-	httpClient *http.Client
+	store        *db.Store
+	vault        *crypto.Vault
+	httpClient   *http.Client
+	allowPrivate atomic.Bool
 }
 
 func New(store *db.Store, vault *crypto.Vault) *Service {
-	return &Service{
+	svc := &Service{
 		store: store,
 		vault: vault,
-		httpClient: &http.Client{
-			Timeout: 45 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        32,
-				MaxIdleConnsPerHost: 16,
-				IdleConnTimeout:     90 * time.Second,
-			},
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	svc.httpClient = &http.Client{
+		Timeout: 45 * time.Second,
+		Transport: &http.Transport{
+			DialContext:         netutil.SafeDialContext(svc.allowPrivate.Load, dialer),
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     90 * time.Second,
 		},
+		CheckRedirect: netutil.SafeCheckRedirect(3, svc.allowPrivate.Load),
+	}
+	return svc
+}
+
+// SetAllowPrivateNet permits local/LAN endpoints (e.g. local Ollama or unit tests).
+func (s *Service) SetAllowPrivateNet(allow bool) {
+	if s != nil {
+		s.allowPrivate.Store(allow)
 	}
 }
 
@@ -196,7 +211,7 @@ func (s *Service) TranslateSourceItems(ctx context.Context, sourceID string, lim
 	if force {
 		items, err = s.store.ListItemsBySource(ctx, sourceID, limit)
 	} else {
-		items, err = s.store.ListUntranslatedItems(ctx, sourceID, targetLang, limit)
+		items, err = s.store.ListUntranslatedItemsForBody(ctx, sourceID, targetLang, cfg.TranslateBody, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -455,7 +470,44 @@ func (s *Service) translateViaLLM(
 	texts []string,
 	targetLang string,
 ) ([]string, error) {
+	parsed, err := s.callLLMOnce(ctx, tr, sec, texts, targetLang, false)
+	if err == nil && len(parsed) == len(texts) {
+		return parsed, nil
+	}
+	if len(texts) == 1 {
+		return parsed, err
+	}
+	// Retry once with explicit strict element-count enforcement to prevent paragraph misalignment.
+	if parsed2, err2 := s.callLLMOnce(ctx, tr, sec, texts, targetLang, true); err2 == nil && len(parsed2) == len(texts) {
+		return parsed2, nil
+	}
+	// Safe fallback: translate each segment individually so bilingual pairs NEVER misalign!
+	out := make([]string, len(texts))
+	for i, seg := range texts {
+		one, oneErr := s.callLLMOnce(ctx, tr, sec, []string{seg}, targetLang, false)
+		if oneErr != nil || len(one) == 0 || strings.TrimSpace(one[0]) == "" {
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("LLM returned misaligned batch and single-item fallback failed: %v", oneErr)
+		}
+		out[i] = one[0]
+	}
+	return out, nil
+}
+
+func (s *Service) callLLMOnce(
+	ctx context.Context,
+	tr *db.Translator,
+	sec db.TranslatorSecret,
+	texts []string,
+	targetLang string,
+	strictRetry bool,
+) ([]string, error) {
 	endpoint := normalizeOpenAIEndpoint(tr.BaseURL)
+	if _, err := netutil.ValidateOutboundURL(endpoint, s.allowPrivate.Load()); err != nil {
+		return nil, fmt.Errorf("invalid LLM endpoint: %w", err)
+	}
 	model := strings.TrimSpace(tr.Model)
 	if model == "" {
 		model = "gpt-4o-mini"
@@ -465,9 +517,12 @@ func (s *Service) translateViaLLM(
 		"You are a professional RSS news and technical article translator. "+
 			"Translate every item in the user's JSON string array accurately and naturally into %s (%s). "+
 			"Preserve technical terms, brand names, code identifiers, and URLs cleanly. "+
-			"Return ONLY a valid JSON array of translated strings with the EXACT SAME length and order as the input array. No markdown fences, no commentary.",
-		langName, targetLang,
+			"Return ONLY a valid JSON array of translated strings with the EXACT SAME length (%d) and order as the input array. No markdown fences, no commentary.",
+		langName, targetLang, len(texts),
 	)
+	if strictRetry {
+		sysPrompt += fmt.Sprintf("\nCRITICAL: Do NOT merge or split items. Your JSON array MUST contain EXACTLY %d strings.", len(texts))
+	}
 	if extra := strings.TrimSpace(tr.SystemPrompt); extra != "" {
 		sysPrompt += "\nAdditional user style instruction: " + extra
 	}
@@ -527,23 +582,10 @@ func (s *Service) translateViaLLM(
 		return parsed, nil
 	}
 	if len(texts) == 1 && content != "" {
-		// Single string fallback if model answered with plain text instead of JSON array
 		cleaned := strings.Trim(content, "`\" \n\r\t")
 		return []string{cleaned}, nil
 	}
-	if len(parsed) > 0 {
-		// Pad or trim gracefully so partial batch translations still succeed
-		out := make([]string, len(texts))
-		for i := range texts {
-			if i < len(parsed) && strings.TrimSpace(parsed[i]) != "" {
-				out[i] = parsed[i]
-			} else {
-				out[i] = texts[i]
-			}
-		}
-		return out, nil
-	}
-	return nil, fmt.Errorf("LLM response was not a valid JSON translation array: %s", truncateErr(content))
+	return nil, fmt.Errorf("LLM returned %d segments, expected %d", len(parsed), len(texts))
 }
 
 func (s *Service) translateViaDeepL(
@@ -664,13 +706,10 @@ func (s *Service) translateViaGoogle(
 		if endpoint == "" {
 			endpoint = "https://translation.googleapis.com/language/translate/v2"
 		}
-		u, err := url.Parse(endpoint)
+		u, err := netutil.ValidateOutboundURL(endpoint, s.allowPrivate.Load())
 		if err != nil {
 			return nil, fmt.Errorf("invalid Google Translate URL: %w", err)
 		}
-		q := u.Query()
-		q.Set("key", sec.APIKey)
-		u.RawQuery = q.Encode()
 
 		payload, _ := json.Marshal(map[string]any{
 			"q":      texts,
@@ -682,6 +721,8 @@ func (s *Service) translateViaGoogle(
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		// Pass API key via header instead of ?key= query string so network errors never leak the secret!
+		req.Header.Set("X-Goog-Api-Key", sec.APIKey)
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("Google Cloud Translate request failed: %w", err)
@@ -936,6 +977,33 @@ func parseHTMLForTranslation(rawHTML string) *htmlDocPlan {
 		}
 	}
 	walk(container)
+
+	// Fallback for legacy RSS descriptions that use bare text / <br> separators without block tags (<p>/<div>).
+	if len(plan.blocks) == 0 {
+		brNormRe := regexp.MustCompile(`(?i)<br\s*/?>`)
+		if brNormRe.MatchString(rawHTML) || isTranslatableText(extractNodePlainText(container)) {
+			parts := brNormRe.Split(rawHTML, -1)
+			rebuilt := &xnethtml.Node{Type: xnethtml.ElementNode, DataAtom: atom.Body, Data: "body"}
+			for _, part := range parts {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				pNode := &xnethtml.Node{Type: xnethtml.ElementNode, DataAtom: atom.P, Data: "p"}
+				if sub, pErr := xnethtml.ParseFragment(strings.NewReader(part), pNode); pErr == nil {
+					for _, sn := range sub {
+						pNode.AppendChild(sn)
+					}
+				}
+				rebuilt.AppendChild(pNode)
+			}
+			if rebuilt.FirstChild != nil {
+				plan.root = rebuilt
+				totalRunes = 0
+				walk(rebuilt)
+			}
+		}
+	}
 	return plan
 }
 
@@ -1006,14 +1074,24 @@ func renderTranslatedHTML(plan *htmlDocPlan, blockMap map[int]string) (translate
 			if trTxt, hasTr := blockMap[id]; hasTr && trTxt != "" {
 				tag := strings.ToLower(n.Data)
 				if !bilingual {
-					// Translated-only: preserve any inline <img> inside the block, replace text cleanly!
+					// Translated-only: preserve inline media AND primary safe links cleanly!
 					var imgs bytes.Buffer
 					collectInlineMedia(n, &imgs)
 					if imgs.Len() > 0 {
 						buf.Write(imgs.Bytes())
 					}
+					links := collectInlineLinks(n)
 					buf.WriteString("<" + tag + ">")
-					buf.WriteString(html.EscapeString(trTxt))
+					if len(links) == 1 && strings.EqualFold(strings.TrimSpace(links[0].text), strings.TrimSpace(extractNodePlainText(n))) {
+						buf.WriteString(`<a href="` + html.EscapeString(links[0].href) + `">` + html.EscapeString(trTxt) + `</a>`)
+					} else {
+						buf.WriteString(html.EscapeString(trTxt))
+						for _, lk := range links {
+							if lk.href != "" {
+								buf.WriteString(` <a href="` + html.EscapeString(lk.href) + `">[↗]</a>`)
+							}
+						}
+					}
 					buf.WriteString("</" + tag + ">")
 					return
 				}
@@ -1065,6 +1143,40 @@ func containsAnyTarget(n *xnethtml.Node, targets map[*xnethtml.Node]int) bool {
 		}
 	}
 	return false
+}
+
+type inlineLinkRef struct {
+	href string
+	text string
+}
+
+func collectInlineLinks(n *xnethtml.Node) []inlineLinkRef {
+	var out []inlineLinkRef
+	seen := map[string]bool{}
+	var walk func(*xnethtml.Node)
+	walk = func(cur *xnethtml.Node) {
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == xnethtml.ElementNode && strings.EqualFold(c.Data, "a") {
+				for _, a := range c.Attr {
+					if strings.EqualFold(a.Key, "href") {
+						href := strings.TrimSpace(a.Val)
+						low := strings.ToLower(href)
+						if (strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")) && !seen[href] {
+							seen[href] = true
+							out = append(out, inlineLinkRef{href: href, text: extractNodePlainText(c)})
+						}
+						break
+					}
+				}
+			}
+			walk(c)
+		}
+	}
+	walk(n)
+	if len(out) > 4 {
+		out = out[:4]
+	}
+	return out
 }
 
 func collectInlineMedia(n *xnethtml.Node, buf *bytes.Buffer) {
@@ -1250,10 +1362,25 @@ func splitBySentinel(s string) []string {
 	return out
 }
 
+var (
+	englishStopwords = map[string]bool{
+		"the": true, "and": true, "for": true, "that": true, "with": true, "from": true,
+		"this": true, "are": true, "was": true, "were": true, "have": true, "has": true,
+		"will": true, "into": true, "about": true, "after": true, "your": true, "their": true,
+		"what": true, "when": true, "where": true, "which": true, "been": true, "more": true,
+	}
+	// Simplified-Chinese-only characters, particles, and punctuation absent from Japanese Kanji.
+	chineseDistinctChars = "这那们让为个从对给您咱哪什吗呢吧啊嘛么，。“”《》"
+)
+
 func isAlreadyTargetLanguage(text, targetLang string) bool {
 	lowLang := strings.ToLower(strings.TrimSpace(targetLang))
-	var letters, han, kana, hangul, latin int
+	var letters, han, kana, hangul, latin, nonASCIILatin int
+	hasChineseMarker := false
 	for _, r := range text {
+		if strings.ContainsRune(chineseDistinctChars, r) {
+			hasChineseMarker = true
+		}
 		if !unicode.IsLetter(r) {
 			continue
 		}
@@ -1267,6 +1394,9 @@ func isAlreadyTargetLanguage(text, targetLang string) bool {
 			hangul++
 		case unicode.In(r, unicode.Latin):
 			latin++
+			if r > 127 {
+				nonASCIILatin++
+			}
 		}
 	}
 	if letters < 6 {
@@ -1274,14 +1404,33 @@ func isAlreadyTargetLanguage(text, targetLang string) bool {
 	}
 	switch {
 	case strings.HasPrefix(lowLang, "zh"):
-		// Predominantly Han characters without Japanese kana -> already Chinese
-		return kana == 0 && float64(han)/float64(letters) >= 0.45
+		// Require no Japanese kana / Korean hangul AND either distinct Chinese function chars/punctuation
+		// or substantial Han text so short Kanji-only Japanese headlines are never falsely skipped.
+		return kana == 0 && hangul == 0 && float64(han)/float64(letters) >= 0.45 && (hasChineseMarker || han >= 18)
 	case lowLang == "ja" || lowLang == "jp":
 		return kana >= 3 && float64(han+kana)/float64(letters) >= 0.55
 	case lowLang == "ko" || lowLang == "kr":
 		return float64(hangul)/float64(letters) >= 0.5
 	case strings.HasPrefix(lowLang, "en"):
-		return float64(latin)/float64(letters) >= 0.85 && han == 0 && kana == 0 && hangul == 0
+		// Never skip French/German/Spanish/Italian solely by Latin ratio!
+		// Require pure ASCII Latin + multiple unambiguous English stopwords.
+		if han > 0 || kana > 0 || hangul > 0 || nonASCIILatin > 0 || float64(latin)/float64(letters) < 0.85 {
+			return false
+		}
+		words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !unicode.IsLetter(r) })
+		if len(words) < 5 {
+			return false
+		}
+		hits := 0
+		for _, w := range words {
+			if englishStopwords[w] {
+				hits++
+				if hits >= 2 {
+					return true
+				}
+			}
+		}
+		return false
 	default:
 		return false
 	}

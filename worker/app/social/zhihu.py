@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from html import escape
 import json
 import logging
+import re
 from typing import Any, Optional
 
 from bs4 import BeautifulSoup
@@ -136,6 +138,19 @@ async def _fetch_zhihu_hot(
                 items=items,
                 notes=[f"Fetched {len(items)} items from Zhihu Hot List API"],
             )
+    # SSR `#js-initialData` fallback when API v3 returns 401/403
+    ssr_page = await fetch_l1_tls("https://www.zhihu.com/hot", cookies=cookies, headers={"Referer": "https://www.zhihu.com/"}, proxy_url=proxy_url)
+    if ssr_page.status_code < 400 and ssr_page.html:
+        ssr_items = parse_zhihu_ssr_hot_list(ssr_page.html, max_items)
+        if ssr_items:
+            return SocialFetchResult(
+                platform="zhihu",
+                level_used="L1",
+                title="知乎热榜",
+                site_url="https://www.zhihu.com/hot",
+                items=ssr_items,
+                notes=[f"Extracted {len(ssr_items)} items from Zhihu Hot SSR #js-initialData"],
+            )
     return _zhihu_auth_expired_result("https://www.zhihu.com/hot", has_byoc)
 
 
@@ -163,6 +178,20 @@ def _zhihu_auth_expired_result(site_url: str, has_byoc: bool) -> SocialFetchResu
     )
 
 
+def _rewrite_zhihu_lazy_images(html_str: str) -> str:
+    if not html_str or ("data-actualsrc" not in html_str and "data-original" not in html_str):
+        return html_str
+    soup = BeautifulSoup(html_str, "lxml")
+    for img in soup.find_all("img"):
+        real_src = str(img.get("data-original") or img.get("data-actualsrc") or "").strip()
+        if real_src.startswith(("http://", "https://")):
+            img["src"] = real_src
+        for attr in ("data-actualsrc", "data-original"):
+            if attr in img.attrs:
+                del img.attrs[attr]
+    return soup.body.decode_contents() if soup.body else str(soup)
+
+
 def parse_zhihu_v4_items(rows: list[Any], max_items: int = 25) -> list[WorkerItem]:
     items: list[WorkerItem] = []
     for raw in rows:
@@ -172,7 +201,7 @@ def parse_zhihu_v4_items(rows: list[Any], max_items: int = 25) -> list[WorkerIte
         item_id = str(raw.get("id") or "")
         author = str((raw.get("author") or {}).get("name") or "").strip()
         excerpt = str(raw.get("excerpt") or "").strip()
-        content_html = str(raw.get("content") or excerpt)
+        content_html = _rewrite_zhihu_lazy_images(str(raw.get("content") or f"<p>{escape(excerpt)}</p>"))
         image_url = str(raw.get("image_url") or raw.get("thumbnail") or "").strip()
 
         if item_type == "answer" or "question" in raw:
@@ -234,7 +263,7 @@ def parse_zhihu_hot_list(rows: list[Any], max_items: int = 30) -> list[WorkerIte
                 canonical_url=link,
                 title=title,
                 summary=summary,
-                content_html=f"<p>{summary}</p>" + (f'<p><img src="{img}" /></p>' if img else ""),
+                content_html=f"<p>{escape(summary)}</p>" + (f'<p><img src="{escape(img, quote=True)}" /></p>' if img else ""),
                 content_text=summary,
                 image_url=img,
                 published_at=_normalize_date(str(tgt.get("created") or "")),
@@ -261,3 +290,18 @@ def parse_zhihu_ssr_initial_data(html: str, max_items: int = 25) -> list[WorkerI
         if isinstance(b, dict):
             rows.extend(b.values())
     return parse_zhihu_v4_items(rows, max_items)
+
+
+def parse_zhihu_ssr_hot_list(html: str, max_items: int = 30) -> list[WorkerItem]:
+    soup = BeautifulSoup(html, "lxml")
+    script = soup.find("script", attrs={"id": "js-initialData"})
+    if not script or not script.string:
+        return []
+    try:
+        data = json.loads(script.string)
+    except Exception:
+        return []
+    hot_list = ((data.get("initialState") or {}).get("topstory") or {}).get("hotList") or []
+    if not isinstance(hot_list, list):
+        return []
+    return parse_zhihu_hot_list(hot_list, max_items)

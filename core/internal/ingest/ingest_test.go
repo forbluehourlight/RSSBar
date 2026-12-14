@@ -46,6 +46,11 @@ func TestL0NativeFeedAndConditional304(t *testing.T) {
 	defer ts.Close()
 
 	l0 := NewL0Fetcher()
+	// Default L0Fetcher must block loopback SSRF!
+	if _, ssrfErr := l0.FetchNativeFeed(context.Background(), ts.URL, "", "", nil); ssrfErr == nil {
+		t.Fatalf("expected default L0Fetcher to block loopback SSRF %s", ts.URL)
+	}
+	l0.SetAllowPrivateNet(true)
 	res, err := l0.FetchNativeFeed(context.Background(), ts.URL, "", "", nil)
 	if err != nil {
 		t.Fatalf("FetchNativeFeed failed: %v", err)
@@ -102,6 +107,7 @@ func TestL0NewsSitemapAndWebsiteProbe(t *testing.T) {
 	baseURL = ts.URL
 
 	l0 := NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
 	probe, err := l0.ProbeWebsite(context.Background(), baseURL)
 	if err != nil {
 		t.Fatalf("ProbeWebsite failed: %v", err)
@@ -253,6 +259,7 @@ func TestL0GzippedNewsSitemap(t *testing.T) {
 	defer ts.Close()
 
 	l0 := NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
 	res, err := l0.FetchSitemap(context.Background(), ts.URL+"/news.xml.gz", "", "", nil, 10)
 	if err != nil {
 		t.Fatalf("FetchSitemap gzip failed: %v", err)
@@ -282,6 +289,7 @@ func TestL0Transient503RetryAndMediaAbsolutization(t *testing.T) {
 	base = ts.URL
 
 	l0 := NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
 	res, err := l0.FetchNativeFeed(context.Background(), base+"/feed.xml", "", "", nil)
 	if err != nil {
 		t.Fatalf("expected automatic retry recovery from transient 503, got error: %v", err)
@@ -322,6 +330,7 @@ func TestL0GBKAndDirtyAmpersandFeedAndOPMLParser(t *testing.T) {
 	defer ts.Close()
 
 	l0 := NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
 	res, err := l0.FetchNativeFeed(context.Background(), ts.URL+"/gbk.xml", "", "", nil)
 	if err != nil {
 		t.Fatalf("FetchNativeFeed GBK + bare & failed: %v", err)
@@ -358,5 +367,51 @@ func TestL0GBKAndDirtyAmpersandFeedAndOPMLParser(t *testing.T) {
 	urlFeeds, uFmt, err := ParseFeedImportText(urlList)
 	if err != nil || uFmt != "urls" || len(urlFeeds) != 2 || urlFeeds[0].Name != "Cloudflare" {
 		t.Fatalf("ParseFeedImportText URL list failed: fmt=%q err=%v feeds=%+v", uFmt, err, urlFeeds)
+	}
+}
+
+func TestL0CrossOriginRedirectStripsCookieAndSitemapDepthCap(t *testing.T) {
+	var seenCookieOnTarget string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenCookieOnTarget = r.Header.Get("Cookie")
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Target</title><item><title>OK</title><link>https://example.org/1</link></item></channel></rss>`))
+	}))
+	defer targetSrv.Close()
+
+	// Redirector on a different local port (different origin)
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/feed.xml", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	l0 := NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
+	_, err := l0.FetchNativeFeed(context.Background(), redirSrv.URL+"/start", "", "", map[string]string{
+		"Cookie": "session=super-secret-cookie",
+	})
+	if err != nil {
+		t.Fatalf("redirect fetch failed: %v", err)
+	}
+	if seenCookieOnTarget != "" {
+		t.Fatalf("Cookie header leaked across cross-origin redirect: %q", seenCookieOnTarget)
+	}
+
+	// Infinite sitemapindex loop must be capped at depth 2 instead of recursing forever
+	var smBase string
+	smSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next := "/sm2.xml"
+		if r.URL.Path == "/sm2.xml" {
+			next = "/sm3.xml"
+		} else if r.URL.Path == "/sm3.xml" {
+			next = "/sm4.xml"
+		}
+		_, _ = fmt.Fprintf(w, `<?xml version="1.0"?><sitemapindex><sitemap><loc>%s%s</loc></sitemap></sitemapindex>`, smBase, next)
+	}))
+	defer smSrv.Close()
+	smBase = smSrv.URL
+
+	if _, smErr := l0.FetchSitemap(context.Background(), smBase+"/sm1.xml", "", "", nil, 10); smErr == nil || !strings.Contains(smErr.Error(), "depth exceeded") {
+		t.Fatalf("expected sitemapindex recursion depth cap error, got %v", smErr)
 	}
 }

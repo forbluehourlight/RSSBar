@@ -346,8 +346,12 @@ def _detect_dom_article_cluster(html: str) -> dict[str, Any] | None:
     if not html:
         return None
     soup = BeautifulSoup(html, "lxml")
-    for bad in soup(["script", "style", "nav", "footer", "header", "aside"]):
+    for bad in soup(["script", "style", "nav", "aside"]):
         bad.decompose()
+    # Only strip top-level site chrome <header>/<footer>, preserving <article><header> titles/dates!
+    for chrome in soup.find_all(["header", "footer"]):
+        if chrome.find_parent(["article", "main", "section", "li"]) is None:
+            chrome.decompose()
 
     groups: dict[tuple[int, str, str], list[Tag]] = defaultdict(list)
     for el in soup.find_all(["article", "li", "div", "tr", "section", "a"]):

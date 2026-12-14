@@ -16,12 +16,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     libxml2 \
     libxslt1.1 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 rssbar \
+    && useradd -u 1000 -g rssbar -m -s /usr/sbin/nologin rssbar
 
 COPY requirements-lite.txt ./
 RUN pip install --no-cache-dir -r requirements-lite.txt
 
-COPY app ./app
+COPY --chown=rssbar:rssbar app ./app
+USER rssbar
 
 EXPOSE 8001
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1"]
@@ -31,12 +34,17 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8001", "--worker
 # Adds Patchright stealth Chromium + Camoufox
 # ============================================================
 FROM lite AS stealth
+USER root
 ENV RSSBAR_PROFILE=stealth \
-    BROWSER_ENABLED=true
+    BROWSER_ENABLED=true \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers
 
 COPY requirements-stealth.txt ./
 RUN pip install --no-cache-dir -r requirements-stealth.txt \
+    && mkdir -p /opt/pw-browsers \
     && patchright install chromium --with-deps \
+    && chmod -R a+rX /opt/pw-browsers \
     && rm -rf /var/lib/apt/lists/*
 
+USER rssbar
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1"]

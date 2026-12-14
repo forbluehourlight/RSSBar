@@ -46,6 +46,9 @@ type Server struct {
 	visuals    *visualCache
 	translator *translate.Service
 	startedAt  time.Time
+	bgCtx      context.Context
+	bgCancel   context.CancelFunc
+	bgWG       sync.WaitGroup
 }
 
 func NewServer(
@@ -60,6 +63,9 @@ func NewServer(
 	plugins *plugin.Manager,
 	uiFS fs.FS,
 ) *Server {
+	trSvc := translate.New(store, vault)
+	trSvc.SetAllowPrivateNet(cfg.AllowPrivateNetwork)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Server{
 		cfg:        cfg,
 		store:      store,
@@ -72,9 +78,31 @@ func NewServer(
 		plugins:    plugins,
 		uiFS:       uiFS,
 		visuals:    newVisualCache(),
-		translator: translate.New(store, vault),
+		translator: trSvc,
 		startedAt:  time.Now().UTC(),
+		bgCtx:      bgCtx,
+		bgCancel:   bgCancel,
 	}
+}
+
+// Wait cancels and drains server-owned background goroutines before DB shutdown.
+func (s *Server) Wait() {
+	if s == nil {
+		return
+	}
+	s.bgCancel()
+	s.bgWG.Wait()
+}
+
+func (s *Server) spawnBG(fn func(ctx context.Context)) {
+	if s == nil {
+		return
+	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		fn(s.bgCtx)
+	}()
 }
 
 // Handler builds the HTTP router using Go 1.22+ ServeMux pattern matching.
@@ -85,8 +113,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /feeds/{slug}", s.handleFeedDelivery)
 	mux.HandleFunc("GET /vfeeds/{slug}", s.handleVirtualFeedDelivery)
-	mux.HandleFunc("GET /opml.xml", s.handleOPML)
 	mux.Handle("/media/", s.mediaProxy)
+
+	// --- Authenticated OPML Export (contains private newsletter & BYOC slugs) ---
+	mux.HandleFunc("GET /opml.xml", s.panelHTTPSFunc(s.requireAdmin(s.handleOPML)))
 
 	// --- Push Ingest Endpoint (HTTPS-only when enabled; authenticated by per-source push_token OR admin token) ---
 	mux.HandleFunc("POST /api/v1/ingest/{id}", s.panelHTTPSFunc(s.handlePushIngest))
@@ -170,6 +200,10 @@ func (s *Server) isHTTPSRequest(r *http.Request) bool {
 	if s.cfg.ProxySecret != "" {
 		got := r.Header.Get("X-RSSBar-Proxy-Secret")
 		return isFwdHTTPS && subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.ProxySecret)) == 1
+	}
+	// When PanelHTTPSOnly is enforced without a ProxySecret, refuse spoofable X-Forwarded-Proto headers.
+	if s.cfg.PanelHTTPSOnly {
+		return false
 	}
 	return s.cfg.TrustProxy && isFwdHTTPS
 }
@@ -332,17 +366,26 @@ func (s *Server) withSecurityAndCORS(next http.Handler) http.Handler {
 		isPublicRead := strings.HasPrefix(r.URL.Path, "/feeds/") ||
 			strings.HasPrefix(r.URL.Path, "/vfeeds/") ||
 			strings.HasPrefix(r.URL.Path, "/media/") ||
-			r.URL.Path == "/opml.xml" ||
 			r.URL.Path == "/health"
 
-		if isPublicRead || !s.cfg.PanelHTTPSOnly || s.cfg.Domain == "" {
+		if isPublicRead {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		} else if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			allowedSelf := "https://" + s.cfg.Domain
-			if strings.EqualFold(origin, allowedSelf) ||
-				strings.HasPrefix(origin, "chrome-extension://") ||
+			allowed := strings.HasPrefix(origin, "chrome-extension://") ||
 				strings.HasPrefix(origin, "moz-extension://") ||
-				strings.HasPrefix(origin, "safari-web-extension://") {
+				strings.HasPrefix(origin, "safari-web-extension://")
+			if !allowed && s.cfg.Domain != "" && strings.EqualFold(origin, "https://"+s.cfg.Domain) {
+				allowed = true
+			}
+			if !allowed && !s.cfg.PanelHTTPSOnly {
+				if ou, err := url.Parse(origin); err == nil {
+					oh := strings.ToLower(ou.Hostname())
+					if oh == "localhost" || oh == "127.0.0.1" || oh == "::1" {
+						allowed = true
+					}
+				}
+			}
+			if allowed {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 			}
@@ -424,7 +467,7 @@ func (s *Server) handleFeedDelivery(w http.ResponseWriter, r *http.Request) {
 	slugParam := r.PathValue("slug")
 	slug, format := splitSlugFormat(slugParam)
 
-	src, err := s.store.GetSource(r.Context(), slug)
+	src, err := s.store.GetSourceLight(r.Context(), slug)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -441,15 +484,19 @@ func (s *Server) handleFeedDelivery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	trSig := ""
-	if src.Translation != nil && src.Translation.Enabled {
+	rawBypass := r.URL.Query().Get("raw") == "1"
+	if !rawBypass && src.Translation != nil && src.Translation.Enabled {
 		items, trSig = s.store.ApplyTranslations(r.Context(), items, map[string]*db.SourceTranslation{src.ID: src.Translation})
+	} else if rawBypass {
+		trSig = "raw=1"
 	}
 
+	ext := formatToExt(format)
 	meta := feed.Meta{
 		Title:       src.Name,
 		Description: src.Description,
 		SiteURL:     src.SiteURL,
-		FeedURL:     fmt.Sprintf("%s/feeds/%s.%s", s.cfg.PublicURL, src.Slug, format),
+		FeedURL:     fmt.Sprintf("%s/feeds/%s.%s", s.cfg.PublicURL, src.Slug, ext),
 		IconURL:     src.IconURL,
 		ProxyMedia:  src.ProxyMedia,
 	}
@@ -475,21 +522,53 @@ func (s *Server) handleVirtualFeedDelivery(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	trSig := ""
-	if trMap, trErr := s.store.ListSourceTranslationsMap(r.Context()); trErr == nil && len(trMap) > 0 {
-		items, trSig = s.store.ApplyTranslations(r.Context(), items, trMap)
+	rawBypass := r.URL.Query().Get("raw") == "1"
+	if !rawBypass {
+		if trMap, trErr := s.store.ListSourceTranslationsMap(r.Context()); trErr == nil && len(trMap) > 0 {
+			items, trSig = s.store.ApplyTranslations(r.Context(), items, trMap)
+		}
+	} else {
+		trSig = "raw=1"
 	}
 
+	ext := formatToExt(format)
 	meta := feed.Meta{
 		Title:       vf.Name,
 		Description: vf.Description,
 		SiteURL:     s.cfg.PublicURL,
-		FeedURL:     fmt.Sprintf("%s/vfeeds/%s.%s", s.cfg.PublicURL, vf.Slug, format),
+		FeedURL:     fmt.Sprintf("%s/vfeeds/%s.%s", s.cfg.PublicURL, vf.Slug, ext),
 		ProxyMedia:  true,
 	}
 	s.writeFormattedFeed(w, r, meta, items, format, trSig)
 }
 
+func formatToExt(format string) string {
+	switch format {
+	case "atom":
+		return "atom"
+	case "json":
+		return "json"
+	default:
+		return "xml"
+	}
+}
+
 func (s *Server) writeFormattedFeed(w http.ResponseWriter, r *http.Request, meta feed.Meta, items []db.Item, format, extraETagSig string) {
+	// Pre-compute stable ETag BEFORE rendering XML/JSON or running media-proxy HMAC/regex rewrites
+	// so 304 Not Modified responses cost near-zero CPU on 1C1G VPSes.
+	h := sha256.New()
+	h.Write([]byte(fmt.Sprintf("%s|%s|%s|%v|%s|%s", meta.Title, meta.Description, meta.SiteURL, meta.ProxyMedia, format, extraETagSig)))
+	for _, it := range items {
+		h.Write([]byte(fmt.Sprintf("|%s:%s:%s:%d", it.GUID, it.ContentHash, it.Title, it.PublishedAt.UTC().Unix())))
+	}
+	etag := `W/"` + hex.EncodeToString(h.Sum(nil)[:12]) + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "public, max-age=15, must-revalidate")
+	if r != nil && r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
 	var out []byte
 	var contentType string
 	var err error
@@ -506,19 +585,6 @@ func (s *Server) writeFormattedFeed(w http.ResponseWriter, r *http.Request, meta
 	}
 	if err != nil {
 		http.Error(w, "render feed error", http.StatusInternalServerError)
-		return
-	}
-	// Compute stable ETag from item hashes + title + translation state so readers save bandwidth via 304 Not Modified.
-	h := sha256.New()
-	h.Write([]byte(meta.Title + "|" + format + "|" + extraETagSig))
-	for _, it := range items {
-		h.Write([]byte("|" + it.GUID + ":" + it.ContentHash))
-	}
-	etag := `W/"` + hex.EncodeToString(h.Sum(nil)[:12]) + `"`
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "public, max-age=15, must-revalidate")
-	if r != nil && r.Header.Get("If-None-Match") == etag {
-		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	w.Header().Set("Content-Type", contentType)
@@ -822,6 +888,11 @@ func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 	}
 	pollSec := s.clampPollSec(in.PollMinutes * 60)
 
+	nextFetchAt := time.Now().UTC()
+	if len(in.InitialItems) > 0 {
+		// Prevent scheduler from racing with initial seed items before UpsertItems completes.
+		nextFetchAt = nextFetchAt.Add(time.Duration(pollSec) * time.Second)
+	}
 	src := &db.Source{
 		Slug:            in.Slug,
 		Name:            strings.TrimSpace(in.Name),
@@ -838,6 +909,7 @@ func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 		ProxyMedia:      proxyMedia,
 		EgressProfile:   firstNonEmpty(in.EgressProfile, "direct"),
 		PollIntervalSec: pollSec,
+		NextFetchAt:     nextFetchAt,
 	}
 	if err := s.store.CreateSource(r.Context(), src, "initial"); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -852,17 +924,20 @@ func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 		}
 		inserted, _ := s.store.UpsertItems(r.Context(), src.ID, dbItems)
 		_ = s.store.RecordFetchResult(r.Context(), src.ID, src.CurrentLevel, "ok", "", "", "", len(dbItems), inserted, 0, pollSec, time.Now().UTC().Add(time.Duration(pollSec)*time.Second))
-	} else if s.cfg.SchedulerEnabled {
-		// Trigger immediate background fetch.
+	} else if s.cfg.SchedulerEnabled && s.sched != nil {
+		// Trigger immediate tracked background fetch.
 		srcCopy := *src
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), s.cfg.WorkerTimeout+10*time.Second)
+		s.spawnBG(func(bgCtx context.Context) {
+			ctx, cancel := context.WithTimeout(bgCtx, s.cfg.WorkerTimeout+10*time.Second)
 			defer cancel()
 			s.sched.FetchSource(ctx, &srcCopy)
-		}()
+		})
 	}
 
 	fresh, _ := s.store.GetSource(r.Context(), src.ID)
+	if fresh == nil {
+		fresh = src
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"source":    fresh,
 		"feed_urls": s.feedURLsFor(fresh.Slug),
@@ -954,19 +1029,30 @@ func (s *Server) handleCreatePushSource(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handlePushIngest(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	src, err := s.store.GetSource(r.Context(), id)
-	if err != nil || src == nil {
+	token := extractBearer(r)
+	src, err := s.store.GetSourceLight(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	okAdmin := s.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminToken)) == 1
+	okPush := src != nil && src.Type == db.SourceTypePush && src.PushToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(src.PushToken)) == 1
+	// Authenticate BEFORE disclosing source existence or type to prevent pre-auth ID enumeration.
+	if s.cfg.AdminToken != "" || (src != nil && src.PushToken != "") || token == "" {
+		if !okAdmin && !okPush {
+			if s.cfg.AdminToken != "" || src == nil || src.PushToken != "" {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid push token"})
+				return
+			}
+		}
+	}
+	if src == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
 		return
 	}
-	token := extractBearer(r)
-	okAdmin := s.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminToken)) == 1
-	okPush := src.PushToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(src.PushToken)) == 1
-	if s.cfg.AdminToken != "" || src.PushToken != "" {
-		if !okAdmin && !okPush {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid push token"})
-			return
-		}
+	if src.Type != db.SourceTypePush {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "target source does not accept push ingest"})
+		return
 	}
 
 	var payload struct {
@@ -986,8 +1072,14 @@ func (s *Server) handlePushIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.RecordFetchResult(r.Context(), src.ID, "PUSH", "ok", "", "", "", len(dbItems), inserted, 0, src.PollIntervalSec, time.Now().UTC().Add(24*time.Hour))
-	if inserted > 0 && s.translator != nil && src.Translation != nil && src.Translation.Enabled {
-		go s.translator.TranslateNewItemsForSource(context.Background(), src.ID, min(inserted, 10))
+	if inserted > 0 && src.Translation != nil && src.Translation.Enabled {
+		if s.sched != nil {
+			s.sched.EnqueueTranslate(src.ID, min(inserted, 10))
+		} else if s.translator != nil {
+			s.spawnBG(func(bgCtx context.Context) {
+				s.translator.TranslateNewItemsForSource(bgCtx, src.ID, min(inserted, 10))
+			})
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":         "ok",
@@ -1031,7 +1123,13 @@ func (s *Server) handleTestNewsletterEmail(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if s.translator != nil && src.Translation != nil && src.Translation.Enabled {
-		go s.translator.TranslateNewItemsForSource(context.Background(), src.ID, 5)
+		if s.sched != nil {
+			s.sched.EnqueueTranslate(src.ID, 5)
+		} else {
+			s.spawnBG(func(bgCtx context.Context) {
+				s.translator.TranslateNewItemsForSource(bgCtx, src.ID, 5)
+			})
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "item": item})
 }
@@ -1077,16 +1175,29 @@ func (s *Server) handleUpdateSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	oldInterval := src.PollIntervalSec
+	oldURL := src.URL
 	wasEnabled := src.Enabled
 
 	if in.Name != nil {
-		src.Name = strings.TrimSpace(*in.Name)
+		trimmed := strings.TrimSpace(*in.Name)
+		if trimmed == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "订阅源名称不能为空"})
+			return
+		}
+		src.Name = trimmed
 	}
 	if in.Description != nil {
 		src.Description = strings.TrimSpace(*in.Description)
 	}
+	urlChanged := false
 	if in.URL != nil {
-		src.URL = strings.TrimSpace(*in.URL)
+		newURL := strings.TrimSpace(*in.URL)
+		if newURL != "" && newURL != oldURL {
+			src.URL = newURL
+			src.ETag = ""
+			src.LastModified = ""
+			urlChanged = true
+		}
 	}
 	if in.SiteURL != nil {
 		src.SiteURL = strings.TrimSpace(*in.SiteURL)
@@ -1143,6 +1254,20 @@ func (s *Server) handleUpdateSource(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	// If URL changed, also sync match.url inside stored RecipeYAML and invalidate cached parsed recipe!
+	if urlChanged && strings.TrimSpace(src.RecipeYAML) != "" {
+		if parsedRec, pErr := recipe.ParseYAML(src.RecipeYAML); pErr == nil && parsedRec != nil {
+			parsedRec.Match.URL = src.URL
+			if updatedYML, yErr := parsedRec.ToYAML(); yErr == nil && updatedYML != "" {
+				_, _ = s.store.UpdateSourceRecipe(r.Context(), src.ID, updatedYML, "", "url_updated")
+				src.RecipeYAML = updatedYML
+			}
+		}
+		if s.sched != nil {
+			s.sched.InvalidateRecipe(src.ID)
+			shouldWakeScheduler = true
+		}
+	}
 	if shouldWakeScheduler && s.sched != nil {
 		s.sched.TriggerNow()
 	}
@@ -1150,9 +1275,14 @@ func (s *Server) handleUpdateSource(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteSource(r.Context(), r.PathValue("id")); err != nil {
+	idOrSlug := r.PathValue("id")
+	src, _ := s.store.GetSourceLight(r.Context(), idOrSlug)
+	if err := s.store.DeleteSource(r.Context(), idOrSlug); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
 		return
+	}
+	if src != nil && s.sched != nil {
+		s.sched.InvalidateRecipe(src.ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
@@ -1355,25 +1485,62 @@ func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpsertCredential(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Domain   string            `json:"domain"`
-		Label    string            `json:"label"`
-		Cookies  string            `json:"cookies"`
-		Headers  map[string]string `json:"headers"`
-		ProxyURL string            `json:"proxy_url"`
+		Domain        string            `json:"domain"`
+		Label         string            `json:"label"`
+		Cookies       string            `json:"cookies"`
+		Headers       map[string]string `json:"headers"`
+		ProxyURL      string            `json:"proxy_url"`
+		MergeExisting bool              `json:"merge_existing"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	if strings.TrimSpace(in.Domain) == "" {
+	in.Domain = strings.ToLower(strings.TrimSpace(in.Domain))
+	if in.Domain == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain is required"})
 		return
 	}
-	payloadBytes, _ := json.Marshal(db.CredentialPayload{
+	payload := db.CredentialPayload{
 		Cookies:  in.Cookies,
 		Headers:  in.Headers,
 		ProxyURL: in.ProxyURL,
-	})
+	}
+	if in.MergeExisting {
+		if existing, err := s.store.GetCredentialByDomain(r.Context(), in.Domain); err == nil && existing != nil {
+			if raw, decErr := s.vault.Decrypt(existing.EncryptedBlob); decErr == nil {
+				var prev db.CredentialPayload
+				if json.Unmarshal(raw, &prev) == nil {
+					if strings.TrimSpace(payload.Cookies) == "" {
+						payload.Cookies = prev.Cookies
+					}
+					if strings.TrimSpace(payload.ProxyURL) == "" {
+						payload.ProxyURL = prev.ProxyURL
+					}
+					mergedHeaders := make(map[string]string, len(prev.Headers)+len(in.Headers))
+					for k, v := range prev.Headers {
+						if strings.TrimSpace(v) != "" {
+							mergedHeaders[k] = v
+						}
+					}
+					for k, v := range in.Headers {
+						if strings.TrimSpace(v) != "" {
+							mergedHeaders[k] = v
+						}
+					}
+					if len(mergedHeaders) > 0 {
+						payload.Headers = mergedHeaders
+					} else {
+						payload.Headers = nil
+					}
+				}
+			}
+			if strings.TrimSpace(in.Label) == "" {
+				in.Label = existing.Label
+			}
+		}
+	}
+	payloadBytes, _ := json.Marshal(payload)
 	enc, err := s.vault.Encrypt(payloadBytes)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "encrypt credential failed"})
@@ -1386,14 +1553,14 @@ func (s *Server) handleUpsertCredential(w http.ResponseWriter, r *http.Request) 
 	}
 	// Auto-revive any `auth_expired` sources on this domain and trigger immediate refresh!
 	revived, _ := s.store.ResetAuthExpiredByDomain(r.Context(), in.Domain)
-	if s.cfg.SchedulerEnabled {
+	if s.cfg.SchedulerEnabled && s.sched != nil {
 		for _, src := range revived {
 			srcCopy := src
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), s.cfg.WorkerTimeout+10*time.Second)
+			s.spawnBG(func(bgCtx context.Context) {
+				ctx, cancel := context.WithTimeout(bgCtx, s.cfg.WorkerTimeout+10*time.Second)
 				defer cancel()
 				s.sched.FetchSource(ctx, &srcCopy)
-			}()
+			})
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1420,6 +1587,48 @@ func isSocialAdapterURL(rawURL string) bool {
 		h == "zhihu.com" || h == "www.zhihu.com" || h == "zhuanlan.zhihu.com" ||
 		h == "mp.weixin.qq.com" ||
 		h == "bsky.app" || h == "www.bsky.app"
+}
+
+func sourceMatchesPlatform(src db.Source, platID, dom string) bool {
+	checkURL := func(raw string) bool {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if low == "" {
+			return false
+		}
+		if platID == "wechat_mp" && strings.HasPrefix(low, "wechat://") {
+			return true
+		}
+		if platID == "x" && strings.HasPrefix(low, "x://") {
+			return true
+		}
+		if !strings.Contains(low, "://") {
+			low = "https://" + low
+		}
+		u, err := url.Parse(low)
+		if err != nil {
+			return false
+		}
+		h := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if h == "" {
+			return false
+		}
+		if h == dom || strings.HasSuffix(h, "."+dom) {
+			return true
+		}
+		if platID == "x" && (h == "twitter.com" || strings.HasSuffix(h, ".twitter.com") ||
+			h == "fxtwitter.com" || strings.HasSuffix(h, ".fxtwitter.com") ||
+			h == "vxtwitter.com" || h == "fixupx.com") {
+			return true
+		}
+		return false
+	}
+	if checkURL(src.URL) || checkURL(src.SiteURL) {
+		return true
+	}
+	if platID == "wechat_mp" && strings.Contains(strings.ToLower(src.RecipeYAML), "wechat://") {
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
@@ -1462,8 +1671,7 @@ func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
 			ps.CredentialNote = "开放协议无需登录"
 		}
 		for _, src := range sources {
-			hay := strings.ToLower(src.URL + " " + src.RecipeYAML)
-			if strings.Contains(hay, d.dom) || (d.id == "wechat_mp" && strings.Contains(hay, "wechat://")) || (d.id == "x" && strings.Contains(hay, "twitter.com")) {
+			if sourceMatchesPlatform(src, d.id, d.dom) {
 				ps.SourceCount++
 				if src.LastStatus == "auth_expired" {
 					ps.AuthExpiredCnt++

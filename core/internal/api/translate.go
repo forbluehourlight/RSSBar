@@ -51,12 +51,27 @@ func (s *Server) handleUpsertTranslator(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var encSecret, keyHint string
-	if strings.TrimSpace(in.APIKey) != "" || strings.TrimSpace(in.Region) != "" {
+	trimmedID := strings.TrimSpace(in.ID)
+	inKey := strings.TrimSpace(in.APIKey)
+	inRegion := strings.TrimSpace(in.Region)
+	if inKey != "" || inRegion != "" {
+		// When updating an existing translator (e.g. Azure key or region only), merge over existing decrypted secret
+		// so editing one field never silently wipes the other!
+		mergedSec := db.TranslatorSecret{APIKey: inKey, Region: inRegion}
+		if trimmedID != "" {
+			if existing, gErr := s.store.GetTranslator(r.Context(), trimmedID); gErr == nil && existing != nil && existing.EncryptedSecret != "" {
+				if oldSec, dErr := s.translator.DecryptSecret(existing.EncryptedSecret); dErr == nil {
+					if mergedSec.APIKey == "" {
+						mergedSec.APIKey = oldSec.APIKey
+					}
+					if mergedSec.Region == "" {
+						mergedSec.Region = oldSec.Region
+					}
+				}
+			}
+		}
 		var err error
-		encSecret, keyHint, err = s.translator.EncryptSecret(db.TranslatorSecret{
-			APIKey: in.APIKey,
-			Region: in.Region,
-		})
+		encSecret, keyHint, err = s.translator.EncryptSecret(mergedSec)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "加密 API 密钥失败: " + err.Error()})
 			return
@@ -64,7 +79,7 @@ func (s *Server) handleUpsertTranslator(w http.ResponseWriter, r *http.Request) 
 	}
 
 	tr := &db.Translator{
-		ID:                strings.TrimSpace(in.ID),
+		ID:                trimmedID,
 		Name:              in.Name,
 		Provider:          in.Provider,
 		BaseURL:           strings.TrimSpace(in.BaseURL),
@@ -132,15 +147,21 @@ func (s *Server) handleTestTranslator(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "解密凭据失败"})
 			return
 		}
-		// Allow inline overrides when editing an existing translator
+		// Prevent SSRF/credential exfiltration: never send a saved API key to a different overridden BaseURL.
+		overrideURL := strings.TrimSpace(in.BaseURL)
+		if overrideURL != "" && !strings.EqualFold(overrideURL, strings.TrimSpace(saved.BaseURL)) && strings.TrimSpace(in.APIKey) == "" && sec.APIKey != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "修改已有翻译引擎的接口地址时，请重新提供 API Key 以防止凭据发送到未验证地址"})
+			return
+		}
+		// Allow safe inline overrides when editing an existing translator
 		if strings.TrimSpace(in.APIKey) != "" {
 			sec.APIKey = strings.TrimSpace(in.APIKey)
 		}
 		if strings.TrimSpace(in.Region) != "" {
 			sec.Region = strings.TrimSpace(in.Region)
 		}
-		if strings.TrimSpace(in.BaseURL) != "" {
-			tr.BaseURL = strings.TrimSpace(in.BaseURL)
+		if overrideURL != "" {
+			tr.BaseURL = overrideURL
 		}
 		if strings.TrimSpace(in.Model) != "" {
 			tr.Model = strings.TrimSpace(in.Model)

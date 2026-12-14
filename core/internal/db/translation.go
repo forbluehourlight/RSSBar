@@ -325,18 +325,45 @@ func (s *Store) GetItemTranslationsMap(ctx context.Context, itemIDs []string, ta
 
 // ListUntranslatedItems returns recent items for a source that do not yet have a cached translation for targetLang.
 func (s *Store) ListUntranslatedItems(ctx context.Context, sourceID, targetLang string, limit int) ([]Item, error) {
+	return s.ListUntranslatedItemsForBody(ctx, sourceID, targetLang, false, limit)
+}
+
+// ListUntranslatedItemsForBody returns recent items missing translations, and when needBody is true
+// also includes items that were previously translated in title-only mode (empty translated_html) despite having body/summary text.
+func (s *Store) ListUntranslatedItemsForBody(ctx context.Context, sourceID, targetLang string, needBody bool, limit int) ([]Item, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 15
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	var query string
+	if needBody {
+		query = `
+		SELECT i.id, i.source_id, i.guid, i.canonical_url, i.title, i.author, i.summary,
+		       i.content_html, i.content_text, i.image_url, i.enclosure_url, i.enclosure_type,
+		       i.categories_json, i.content_hash, i.published_at, i.fetched_at
+		FROM items i
+		LEFT JOIN item_translations t ON t.item_id = i.id AND t.target_lang = ?
+		WHERE i.source_id = ? AND (
+			t.item_id IS NULL
+			OR (
+				TRIM(COALESCE(t.translated_html, '')) = ''
+				AND TRIM(COALESCE(t.translated_summary, '')) = ''
+				AND (TRIM(i.content_html) != '' OR TRIM(i.summary) != '')
+			)
+		)
+		ORDER BY i.published_at DESC, i.fetched_at DESC
+		LIMIT ?`
+	} else {
+		query = `
 		SELECT i.id, i.source_id, i.guid, i.canonical_url, i.title, i.author, i.summary,
 		       i.content_html, i.content_text, i.image_url, i.enclosure_url, i.enclosure_type,
 		       i.categories_json, i.content_hash, i.published_at, i.fetched_at
 		FROM items i
 		LEFT JOIN item_translations t ON t.item_id = i.id AND t.target_lang = ?
 		WHERE i.source_id = ? AND t.item_id IS NULL
-		ORDER BY i.published_at DESC
-		LIMIT ?`, targetLang, sourceID, limit)
+		ORDER BY i.published_at DESC, i.fetched_at DESC
+		LIMIT ?`
+	}
+	rows, err := s.rdb.QueryContext(ctx, query, targetLang, sourceID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -401,6 +428,11 @@ func (s *Store) ApplyTranslations(ctx context.Context, items []Item, cfgBySource
 		sigBuilder.WriteString(":")
 		sigBuilder.WriteString(lang)
 		sigBuilder.WriteString(":")
+		if cfg.TranslateBody {
+			sigBuilder.WriteString("1:")
+		} else {
+			sigBuilder.WriteString("0:")
+		}
 		sigBuilder.WriteString(fmt.Sprintf("%d", tr.UpdatedAt.Unix()))
 
 		// Apply title according to mode

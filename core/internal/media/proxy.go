@@ -18,23 +18,42 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/forbluehourlight/RSSBar/core/internal/crypto"
+	"github.com/forbluehourlight/RSSBar/core/internal/netutil"
+)
+
+const (
+	maxSingleMediaBytes   = 10 * 1024 * 1024 // 10MB cap per media asset
+	maxConcurrentMediaFet = 8                // cap simultaneous upstream downloads on 1C1G VPS
 )
 
 var imgSrcRe = regexp.MustCompile(`(?i)(<img\b[^>]*?\bsrc\s*=\s*["'])(https?://[^"']+)(["'])`)
 
+type inflightFetch struct {
+	done        chan struct{}
+	contentType string
+	statusCode  int
+	errMsg      string
+}
+
 // Proxy provides HMAC-signed anti-hotlink media proxying with SSRF protection,
+// singleflight deduplication, zero-copy streaming cache hits, atomic cache writes,
 // strict XSS/MIME sandboxing, and a bounded disk LRU cache.
 type Proxy struct {
 	vault           *crypto.Vault
 	publicURL       string
 	cacheDir        string
 	maxBytes        int64
-	allowPrivateNet bool
+	allowPrivateNet atomic.Bool
 	httpClient      *http.Client
-	mu              sync.Mutex
+	fetchSem        chan struct{}
+	inflightMu      sync.Mutex
+	inflight        map[string]*inflightFetch
+	writeCount      atomic.Uint64
+	evictRunning    atomic.Bool
 }
 
 type cacheMeta struct {
@@ -53,83 +72,26 @@ func NewProxy(vault *crypto.Vault, publicURL, cacheDir string, maxMB int64) *Pro
 		publicURL: strings.TrimRight(publicURL, "/"),
 		cacheDir:  cacheDir,
 		maxBytes:  maxMB * 1024 * 1024,
+		fetchSem:  make(chan struct{}, maxConcurrentMediaFet),
+		inflight:  make(map[string]*inflightFetch),
 	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	p.httpClient = &http.Client{
 		Timeout: 20 * time.Second,
 		Transport: &http.Transport{
-			DialContext:           p.safeDialContext,
+			DialContext:           netutil.SafeDialContext(p.allowPrivateNet.Load, dialer),
 			MaxIdleConns:          16,
 			IdleConnTimeout:       30 * time.Second,
 			ResponseHeaderTimeout: 15 * time.Second,
 		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many media redirects")
-			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return errors.New("unsupported redirect scheme")
-			}
-			return nil
-		},
+		CheckRedirect: netutil.SafeCheckRedirect(5, p.allowPrivateNet.Load),
 	}
 	return p
 }
 
-// SetAllowPrivateNet permits loopback/private upstream fetches (intended ONLY for local tests).
+// SetAllowPrivateNet permits loopback/private upstream fetches (intended ONLY for local tests or explicit LAN opt-in).
 func (p *Proxy) SetAllowPrivateNet(allow bool) {
-	p.allowPrivateNet = allow
-}
-
-func (p *Proxy) safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	if p.allowPrivateNet {
-		return dialer.DialContext(ctx, network, addr)
-	}
-
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	for _, ipAddr := range ips {
-		if isBlockedIP(ipAddr.IP) {
-			return nil, fmt.Errorf("blocked SSRF target IP %s for host %s", ipAddr.IP.String(), host)
-		}
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no IP resolved for host %s", host)
-	}
-	var lastErr error
-	for _, ipAddr := range ips {
-		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-		if dialErr == nil {
-			return conn, nil
-		}
-		lastErr = dialErr
-	}
-	return nil, lastErr
-}
-
-func isBlockedIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return true
-	}
-	// Explicit cloud metadata & CGNAT (100.64.0.0/10) check.
-	if ip4 := ip.To4(); ip4 != nil {
-		if ip4[0] == 169 && ip4[1] == 254 {
-			return true
-		}
-		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-			return true
-		}
-	}
-	return false
+	p.allowPrivateNet.Store(allow)
 }
 
 // resolveSmartReferer picks platform-required anti-hotlink Referer headers for walled-garden CDNs
@@ -237,24 +199,69 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	dataPath := filepath.Join(p.cacheDir, key+".bin")
 	metaPath := filepath.Join(p.cacheDir, key+".json")
 
-	// Try disk cache first.
-	if metaRaw, err := os.ReadFile(metaPath); err == nil {
-		var meta cacheMeta
-		if json.Unmarshal(metaRaw, &meta) == nil && isAllowedMediaMIME(meta.ContentType) {
-			if body, err := os.ReadFile(dataPath); err == nil {
-				now := time.Now()
-				_ = os.Chtimes(dataPath, now, now)
-				setSafeMediaHeaders(w, meta.ContentType)
-				w.Header().Set("X-RSSBar-Cache", "HIT")
-				_, _ = w.Write(body)
-				return
-			}
-		}
+	// Try zero-copy disk cache first (no 10MB heap allocation per request).
+	if p.serveCachedFile(w, r, dataPath, metaPath, "HIT") {
+		return
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, mediaURL, nil)
+	// Singleflight deduplication per cache key so thundering herds fetch upstream only once.
+	p.inflightMu.Lock()
+	call, exists := p.inflight[key]
+	if !exists {
+		call = &inflightFetch{done: make(chan struct{})}
+		p.inflight[key] = call
+	}
+	p.inflightMu.Unlock()
+
+	if exists {
+		select {
+		case <-call.done:
+		case <-r.Context().Done():
+			http.Error(w, "request cancelled", http.StatusGatewayTimeout)
+			return
+		}
+		if call.statusCode != http.StatusOK {
+			http.Error(w, call.errMsg, call.statusCode)
+			return
+		}
+		if p.serveCachedFile(w, r, dataPath, metaPath, "HIT") {
+			return
+		}
+		http.Error(w, "cached media unavailable", http.StatusBadGateway)
+		return
+	}
+
+	defer func() {
+		close(call.done)
+		p.inflightMu.Lock()
+		delete(p.inflight, key)
+		p.inflightMu.Unlock()
+	}()
+
+	// Re-check cache after acquiring singleflight leadership.
+	if p.serveCachedFile(w, r, dataPath, metaPath, "HIT") {
+		call.statusCode = http.StatusOK
+		return
+	}
+
+	// Bound concurrent upstream downloads to prevent memory spikes on 1C1G VPS.
+	select {
+	case p.fetchSem <- struct{}{}:
+		defer func() { <-p.fetchSem }()
+	case <-r.Context().Done():
+		call.statusCode = http.StatusGatewayTimeout
+		call.errMsg = "media fetch queue timeout"
+		http.Error(w, call.errMsg, call.statusCode)
+		return
+	}
+
+	fetchCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, mediaURL, nil)
 	if err != nil {
-		http.Error(w, "failed to create request", http.StatusBadGateway)
+		call.statusCode = http.StatusBadGateway
+		call.errMsg = "failed to create request"
+		http.Error(w, call.errMsg, call.statusCode)
 		return
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
@@ -267,23 +274,42 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		if strings.Contains(err.Error(), "blocked SSRF") {
-			http.Error(w, "blocked unsafe media target", http.StatusForbidden)
-			return
+		if errors.Is(err, netutil.ErrBlockedSSRF) || strings.Contains(err.Error(), "blocked SSRF") {
+			call.statusCode = http.StatusForbidden
+			call.errMsg = "blocked unsafe media target"
+		} else {
+			call.statusCode = http.StatusBadGateway
+			call.errMsg = "upstream media fetch failed"
 		}
-		http.Error(w, "upstream media fetch failed", http.StatusBadGateway)
+		http.Error(w, call.errMsg, call.statusCode)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		http.Error(w, fmt.Sprintf("upstream returned %d", resp.StatusCode), http.StatusBadGateway)
+		call.statusCode = http.StatusBadGateway
+		call.errMsg = fmt.Sprintf("upstream returned %d", resp.StatusCode)
+		http.Error(w, call.errMsg, call.statusCode)
+		return
+	}
+	if resp.ContentLength > maxSingleMediaBytes {
+		call.statusCode = http.StatusRequestEntityTooLarge
+		call.errMsg = "upstream media exceeds 10MB size limit"
+		http.Error(w, call.errMsg, call.statusCode)
 		return
 	}
 
-	// Cap single cached object at 10MB to protect small VPS disks.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+	// Read up to maxSingleMediaBytes+1 so oversized streams are rejected cleanly instead of truncated.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSingleMediaBytes+1))
 	if err != nil {
-		http.Error(w, "read upstream media failed", http.StatusBadGateway)
+		call.statusCode = http.StatusBadGateway
+		call.errMsg = "read upstream media failed"
+		http.Error(w, call.errMsg, call.statusCode)
+		return
+	}
+	if int64(len(body)) > maxSingleMediaBytes {
+		call.statusCode = http.StatusRequestEntityTooLarge
+		call.errMsg = "upstream media exceeds 10MB size limit"
+		http.Error(w, call.errMsg, call.statusCode)
 		return
 	}
 	ct := resp.Header.Get("Content-Type")
@@ -291,29 +317,94 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ct = http.DetectContentType(body)
 	}
 	if !isAllowedMediaMIME(ct) {
-		http.Error(w, "disallowed upstream media content-type", http.StatusUnsupportedMediaType)
+		call.statusCode = http.StatusUnsupportedMediaType
+		call.errMsg = "disallowed upstream media content-type"
+		http.Error(w, call.errMsg, call.statusCode)
 		return
 	}
 
-	p.writeCache(dataPath, metaPath, body, cacheMeta{
+	p.writeCacheAtomic(dataPath, metaPath, body, cacheMeta{
 		ContentType: ct,
 		OriginalURL: mediaURL,
 		CachedAt:    time.Now().Unix(),
 	})
+	call.statusCode = http.StatusOK
+	call.contentType = ct
 
 	setSafeMediaHeaders(w, ct)
 	w.Header().Set("X-RSSBar-Cache", "MISS")
 	_, _ = w.Write(body)
 }
 
-func (p *Proxy) writeCache(dataPath, metaPath string, body []byte, meta cacheMeta) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	_ = os.WriteFile(dataPath, body, 0o644)
-	if m, err := json.Marshal(meta); err == nil {
-		_ = os.WriteFile(metaPath, m, 0o644)
+func (p *Proxy) serveCachedFile(w http.ResponseWriter, r *http.Request, dataPath, metaPath, cacheHeader string) bool {
+	metaRaw, err := os.ReadFile(metaPath)
+	if err != nil {
+		return false
 	}
-	p.evictIfNeeded()
+	var meta cacheMeta
+	if json.Unmarshal(metaRaw, &meta) != nil || !isAllowedMediaMIME(meta.ContentType) {
+		return false
+	}
+	f, err := os.Open(dataPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return false
+	}
+	now := time.Now()
+	if now.Sub(info.ModTime()) > 5*time.Minute {
+		_ = os.Chtimes(dataPath, now, now)
+	}
+	setSafeMediaHeaders(w, meta.ContentType)
+	w.Header().Set("X-RSSBar-Cache", cacheHeader)
+	http.ServeContent(w, r, "", info.ModTime(), f)
+	return true
+}
+
+func writeFileAtomic(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".rssbar-media-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = os.Chmod(tmpPath, 0o644)
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func (p *Proxy) writeCacheAtomic(dataPath, metaPath string, body []byte, meta cacheMeta) {
+	// Always commit .bin before .json so concurrent readers never observe partial cache files.
+	if err := writeFileAtomic(dataPath, body); err != nil {
+		return
+	}
+	if m, err := json.Marshal(meta); err == nil {
+		_ = writeFileAtomic(metaPath, m)
+	}
+	// Run cache eviction asynchronously every 16 writes (or when low cache cap is configured).
+	if p.writeCount.Add(1)%16 == 0 || p.maxBytes <= 16*1024*1024 {
+		if p.evictRunning.CompareAndSwap(false, true) {
+			go func() {
+				defer p.evictRunning.Store(false)
+				p.evictIfNeeded()
+			}()
+		}
+	}
 }
 
 func (p *Proxy) evictIfNeeded() {

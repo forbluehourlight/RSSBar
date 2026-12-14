@@ -655,12 +655,15 @@ def _apply_transforms(raw: str, rule: dict[str, Any]) -> str:
     val = raw.strip()
     regex = rule.get("regex")
     if regex and val:
-        m = re.search(regex, val)
-        if m:
-            val = m.group(1) if m.groups() else m.group(0)
+        try:
+            m = re.search(str(regex), val)
+            if m:
+                val = m.group(1) if m.groups() else m.group(0)
+        except re.error:
+            pass
     tmpl = rule.get("template")
     if tmpl and val:
-        val = tmpl.replace("{{value}}", val)
+        val = str(tmpl).replace("{{value}}", val)
     return val
 
 
@@ -682,16 +685,24 @@ def _child_text(el: Any, *names: str) -> str:
     return ""
 
 
+_CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", re.S)
+_BARE_AMP_RE = re.compile(r"&(?!#?\w+;)")
+_CST_TZ = timezone(timedelta(hours=8))
+
+
 def _parse_xml_tolerant(raw_xml: str) -> Any:
     """
     Fault-tolerant, XXE-safe XML parser via lxml (recover=True, resolve_entities=False, no_network=True).
-    Gracefully recovers dirty real-world RSS/Atom/Sitemap XML (leading BOM/whitespace, bare '&', HTML entities).
+    Gracefully recovers dirty real-world RSS/Atom/Sitemap XML (leading BOM/whitespace, bare '&' outside CDATA).
     """
     cleaned = raw_xml.lstrip("\ufeff \t\r\n")
     if not cleaned.startswith("<"):
         return None
-    # Replace bare unescaped '&' that are not valid XML entities.
-    cleaned = re.sub(r"&(?!#?\w+;)", "&amp;", cleaned)
+    # Replace bare unescaped '&' ONLY outside <![CDATA[...]]> sections so CDATA URLs/HTML are never corrupted!
+    parts = _CDATA_SPLIT_RE.split(cleaned)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = _BARE_AMP_RE.sub("&amp;", parts[idx])
+    cleaned = "".join(parts)
     parser = LET.XMLParser(recover=True, resolve_entities=False, no_network=True, huge_tree=False)
     try:
         return LET.fromstring(cleaned.encode("utf-8"), parser=parser)
@@ -923,7 +934,7 @@ def _normalize_date(raw: str) -> str:
     if re.match(r"^\d{13}$", raw):
         return datetime.fromtimestamp(int(raw) / 1000.0, tz=timezone.utc).isoformat()
 
-    # Chinese absolute dates (also works when embedded in noisy text like "2026年12月10日 14:30 · 科技")
+    # Chinese absolute dates (timezone-naive CN strings default to CST UTC+8, then converted to UTC ISO)
     cn_abs = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?", raw)
     if cn_abs:
         y, mo, d = int(cn_abs.group(1)), int(cn_abs.group(2)), int(cn_abs.group(3))
@@ -931,7 +942,8 @@ def _normalize_date(raw: str) -> str:
         mm = int(cn_abs.group(5) or 0)
         ss = int(cn_abs.group(6) or 0)
         try:
-            return datetime(y, mo, d, hh, mm, ss, tzinfo=timezone.utc).isoformat()
+            tz_use = _CST_TZ if cn_abs.group(4) is not None else timezone.utc
+            return datetime(y, mo, d, hh, mm, ss, tzinfo=tz_use).isoformat()
         except ValueError:
             pass
 
@@ -941,8 +953,9 @@ def _normalize_date(raw: str) -> str:
         mo, d = int(cn_md.group(1)), int(cn_md.group(2))
         hh, mm = int(cn_md.group(3) or 0), int(cn_md.group(4) or 0)
         try:
-            dt = datetime(now.year, mo, d, hh, mm, tzinfo=timezone.utc)
-            if dt > now + timedelta(days=7):
+            tz_use = _CST_TZ if cn_md.group(3) is not None else timezone.utc
+            dt = datetime(now.year, mo, d, hh, mm, tzinfo=tz_use)
+            if dt.astimezone(timezone.utc) > now + timedelta(days=7):
                 dt = dt.replace(year=now.year - 1)
             return dt.isoformat()
         except ValueError:
@@ -951,49 +964,62 @@ def _normalize_date(raw: str) -> str:
     # Chinese relative dates: "2小时前", "30分钟前", "3天前", "2周前", "1个月前"
     rel_cn = re.search(r"(\d+)\s*(秒|分钟|小时|天|周|个月|月)前", raw)
     if rel_cn:
-        n = int(rel_cn.group(1))
+        n = min(int(rel_cn.group(1)), 36500)
         unit = rel_cn.group(2)
-        delta = {
-            "秒": timedelta(seconds=n),
-            "分钟": timedelta(minutes=n),
-            "小时": timedelta(hours=n),
-            "天": timedelta(days=n),
-            "周": timedelta(weeks=n),
-            "个月": timedelta(days=n * 30),
-            "月": timedelta(days=n * 30),
-        }[unit]
-        return (now - delta).isoformat()
+        try:
+            delta = {
+                "秒": timedelta(seconds=n),
+                "分钟": timedelta(minutes=n),
+                "小时": timedelta(hours=n),
+                "天": timedelta(days=n),
+                "周": timedelta(weeks=n),
+                "个月": timedelta(days=n * 30),
+                "月": timedelta(days=n * 30),
+            }[unit]
+            return (now - delta).isoformat()
+        except OverflowError:
+            pass
 
     if raw in ("刚刚", "just now") or "刚刚" in raw:
         return now.isoformat()
 
-    for kw, offset_days in (("今天", 0), ("昨天", 1), ("前天", 2), ("today", 0), ("yesterday", 1)):
-        if kw in raw.lower():
-            base_day = now - timedelta(days=offset_days)
-            tm = re.search(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", raw)
-            if tm:
-                try:
-                    return base_day.replace(
-                        hour=int(tm.group(1)), minute=int(tm.group(2)), second=int(tm.group(3) or 0), microsecond=0
-                    ).isoformat()
-                except ValueError:
-                    pass
-            return base_day.isoformat()
+    # Only match today/yesterday keywords when the string does NOT already contain an explicit 4-digit year
+    # (prevents strings like "USA Today 2023-05-01" from being misparsed as today!).
+    has_explicit_year = bool(re.search(r"\b(?:19|20)\d{2}\b", raw))
+    if not has_explicit_year:
+        low_raw = raw.lower()
+        for kw, offset_days, is_cn in (("今天", 0, True), ("昨天", 1, True), ("前天", 2, True), ("today", 0, False), ("yesterday", 1, False)):
+            matched = (kw in raw) if is_cn else bool(re.search(rf"\b{kw}\b", low_raw))
+            if matched:
+                ref_now = now.astimezone(_CST_TZ) if is_cn else now
+                base_day = ref_now - timedelta(days=offset_days)
+                tm = re.search(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", raw)
+                if tm:
+                    try:
+                        return base_day.replace(
+                            hour=int(tm.group(1)), minute=int(tm.group(2)), second=int(tm.group(3) or 0), microsecond=0
+                        ).astimezone(timezone.utc).isoformat()
+                    except ValueError:
+                        pass
+                return base_day.astimezone(timezone.utc).isoformat()
 
     # English relative dates: "3 hours ago", "2d ago", "15m ago", "2 weeks ago"
     rel_en = re.search(r"\b(\d+)\s*(second|sec|s|minute|min|m|hour|hr|h|day|d|week|wk|w|month|mo)s?\s*ago\b", raw, re.I)
     if rel_en:
-        n = int(rel_en.group(1))
+        n = min(int(rel_en.group(1)), 36500)
         u = rel_en.group(2).lower()
-        unit_map = {
-            "second": timedelta(seconds=n), "sec": timedelta(seconds=n), "s": timedelta(seconds=n),
-            "minute": timedelta(minutes=n), "min": timedelta(minutes=n), "m": timedelta(minutes=n),
-            "hour": timedelta(hours=n), "hr": timedelta(hours=n), "h": timedelta(hours=n),
-            "day": timedelta(days=n), "d": timedelta(days=n),
-            "week": timedelta(weeks=n), "wk": timedelta(weeks=n), "w": timedelta(weeks=n),
-            "month": timedelta(days=n * 30), "mo": timedelta(days=n * 30),
-        }
-        return (now - unit_map[u]).isoformat()
+        try:
+            unit_map = {
+                "second": timedelta(seconds=n), "sec": timedelta(seconds=n), "s": timedelta(seconds=n),
+                "minute": timedelta(minutes=n), "min": timedelta(minutes=n), "m": timedelta(minutes=n),
+                "hour": timedelta(hours=n), "hr": timedelta(hours=n), "h": timedelta(hours=n),
+                "day": timedelta(days=n), "d": timedelta(days=n),
+                "week": timedelta(weeks=n), "wk": timedelta(weeks=n), "w": timedelta(weeks=n),
+                "month": timedelta(days=n * 30), "mo": timedelta(days=n * 30),
+            }
+            return (now - unit_map[u]).isoformat()
+        except OverflowError:
+            pass
 
     # Numeric YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD (also when embedded in noisy text)
     num_ymd = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:?\d{2})?)?", raw)

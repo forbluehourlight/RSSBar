@@ -76,7 +76,7 @@ class RecipeSynthesizer:
         failure_reason: str = "",
     ) -> dict[str, Any]:
         notes: list[str] = []
-        title, desc = extract_page_metadata(page.html, page.final_url or page.url)
+        title, desc = await asyncio.to_thread(extract_page_metadata, page.html, page.final_url or page.url)
 
         # Path A: Use Cloud LLM with closed-loop sandbox verification when configured.
         if self.settings.llm_configured:
@@ -152,8 +152,9 @@ class RecipeSynthesizer:
         failure_reason: str,
         notes: list[str],
     ) -> Optional[dict[str, Any]]:
-        skeleton = prune_html_for_llm(page.html, max_chars=8000)
-        json_candidates = self._summarize_json_candidates(page)
+        skeleton, json_candidates = await asyncio.to_thread(
+            lambda: (prune_html_for_llm(page.html, max_chars=8000), self._summarize_json_candidates(page))
+        )
 
         user_prompt_parts = [
             f"Target URL: {page.final_url or page.url}",
@@ -197,10 +198,10 @@ class RecipeSynthesizer:
                 full_text=full_text,
                 proxy_media=proxy_media,
             )
-            items, _, rec_dict = execute_recipe(page, rec_dict)
+            items, _, rec_dict = await asyncio.to_thread(execute_recipe, page, rec_dict)
             ok, err_diag = _validate_items(items, min_items=1)
             if ok:
-                rec_dict = compute_recipe_fingerprints(page.html, rec_dict)
+                rec_dict = await asyncio.to_thread(compute_recipe_fingerprints, page.html, rec_dict)
                 notes.append(
                     f"AI round {attempt} verified {len(items)} items via strategy={rec_dict['extract']['strategy']} (model={self.settings.llm_model})"
                 )

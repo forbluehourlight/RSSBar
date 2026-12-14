@@ -6,6 +6,7 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from app.config import Settings
+from app.extractors.adaptive import _normalize_date
 from app.fetchers.browser import BrowserPool
 from app.fetchers.http_tls import fetch_l1_tls
 from app.models.schemas import WorkerItem
@@ -53,25 +54,27 @@ async def fetch_xiaohongshu(
         page = await fetch_l1_tls(page_url, cookies=cookies, headers=req_headers, proxy_url=eff_proxy)
         if page.status_code < 400 and page.html:
             if _looks_like_xhs_login_wall(page.html, page.final_url):
-                return SocialFetchResult(
-                    platform="xiaohongshu",
-                    level_used="L1",
-                    site_url=page_url,
-                    auth_expired=True,
-                    error="SESSION_EXPIRED: 小红书要求登录态或触发安全校验，请通过浏览器伴侣扩展同步 web_session/a1 Cookie 或使用模式 B 边缘采集。",
-                )
-            state = extract_initial_state_from_html(page.html)
-            if isinstance(state, dict):
-                nick, items = parse_xhs_initial_state(state, target.target_id, max_items)
-                if items:
+                if has_byoc or not settings.browser_enabled:
                     return SocialFetchResult(
                         platform="xiaohongshu",
                         level_used="L1",
-                        title=f"{nick} - 小红书" if nick else f"小红书用户 {target.target_id}",
                         site_url=page_url,
-                        items=items,
-                        notes=[f"Extracted {len(items)} Xiaohongshu notes from SSR __INITIAL_STATE__ (with xsec_token)"],
+                        auth_expired=has_byoc,
+                        error="SESSION_EXPIRED: 小红书要求登录态或触发安全校验，请通过浏览器伴侣扩展同步 web_session/a1 Cookie 或使用模式 B 边缘采集。",
                     )
+            else:
+                state = extract_initial_state_from_html(page.html)
+                if isinstance(state, dict):
+                    nick, items = parse_xhs_initial_state(state, target.target_id, max_items)
+                    if items:
+                        return SocialFetchResult(
+                            platform="xiaohongshu",
+                            level_used="L1",
+                            title=f"{nick} - 小红书" if nick else f"小红书用户 {target.target_id}",
+                            site_url=page_url,
+                            items=items,
+                            notes=[f"Extracted {len(items)} Xiaohongshu notes from SSR __INITIAL_STATE__ (with xsec_token)"],
+                        )
 
     # Layer 2: L3 Stealth Browser XHR Interception (standard/stealth profile)
     if settings.browser_enabled:
@@ -209,6 +212,15 @@ def _convert_xhs_note_list(
         if img_url:
             html_parts.append(f'<p><img src="{escape(img_url)}" /></p>')
 
+        pub_raw = str(
+            card.get("time")
+            or card.get("lastUpdateTime")
+            or card.get("last_update_time")
+            or card.get("createTime")
+            or entry.get("time")
+            or ""
+        )
+
         items.append(
             WorkerItem(
                 guid=f"xhs:{note_id}",
@@ -219,6 +231,7 @@ def _convert_xhs_note_list(
                 content_html="\n".join(html_parts),
                 content_text=f"{title} {meta_line}".strip(),
                 image_url=img_url,
+                published_at=_normalize_date(pub_raw),
             )
         )
         if len(items) >= max_items:

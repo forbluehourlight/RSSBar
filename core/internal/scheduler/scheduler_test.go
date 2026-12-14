@@ -93,10 +93,13 @@ func TestNoHealOnTransient502AndNonBlockingFullText(t *testing.T) {
 
 	cfg := config.Load()
 	cfg.DomainMinInterval = 0
+	cfg.AllowPrivateNetwork = true
 	vault := crypto.NewVault("sched-test")
 	l0 := ingest.NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
 	wc := workerclient.New(mockWorker.URL, "", 20*time.Second)
 	sched := New(cfg, store, vault, l0, wc)
+	defer sched.Wait()
 
 	// 1. Verify transient 502 does NOT trigger AI heal even with fail_threshold_to_heal: 1
 	src502 := &db.Source{
@@ -264,7 +267,11 @@ func TestDomainInterleaveAndContinuousBacklogDrain(t *testing.T) {
 	cfg.L0Concurrency = 8
 	cfg.MaxConcurrentFetch = 4
 	cfg.DomainMinInterval = 0
-	sched := New(cfg, store, crypto.NewVault("drain-sec"), ingest.NewL0Fetcher(), nil)
+	cfg.AllowPrivateNetwork = true
+	l0 := ingest.NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
+	sched := New(cfg, store, crypto.NewVault("drain-sec"), l0, nil)
+	defer sched.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -313,7 +320,11 @@ func TestStrictUserPollIntervalPreservationAndErrorRecovery(t *testing.T) {
 
 	cfg := config.Load()
 	cfg.DomainMinInterval = 0
-	sched := New(cfg, store, crypto.NewVault("interval-sec"), ingest.NewL0Fetcher(), nil)
+	cfg.AllowPrivateNetwork = true
+	l0 := ingest.NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
+	sched := New(cfg, store, crypto.NewVault("interval-sec"), l0, nil)
+	defer sched.Wait()
 
 	// 1. User configures 2 minutes (120s) — must NEVER be clamped to 5 min or drifted by 1.25x/jitter!
 	src2m := &db.Source{
@@ -387,5 +398,67 @@ func TestStrictUserPollIntervalPreservationAndErrorRecovery(t *testing.T) {
 	fresh12h, _ := store.GetSource(context.Background(), src12h.ID)
 	if out12h.NextPollSec != 43200 || fresh12h.PollIntervalSec != 43200 {
 		t.Fatalf("12h user interval must be honored exactly (43200s), got out=%d stored=%d", out12h.NextPollSec, fresh12h.PollIntervalSec)
+	}
+}
+
+func TestTransientL0ErrorDoesNotPermanentlyLockToL1(t *testing.T) {
+	var failL0 atomic.Bool
+	failL0.Store(true)
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failL0.Load() {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Fast</title><item><title>Back on L0</title><link>https://l0.test/2</link><guid>g-2</guid></item></channel></rss>`))
+	}))
+	defer feedSrv.Close()
+
+	mockWorker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","level_used":"L1","items":[{"guid":"g-1","title":"Fallback item","canonical_url":"https://l0.test/1"}]}`))
+	}))
+	defer mockWorker.Close()
+
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	cfg := config.Load()
+	cfg.DomainMinInterval = 0
+	cfg.AllowPrivateNetwork = true
+	l0 := ingest.NewL0Fetcher()
+	l0.SetAllowPrivateNet(true)
+	sched := New(cfg, store, crypto.NewVault("l0-sticky-sec"), l0, workerclient.New(mockWorker.URL, "", 10*time.Second))
+	defer sched.Wait()
+
+	src := &db.Source{
+		Name:         "L0 Transient Feed",
+		Type:         db.SourceTypeWeb,
+		URL:          feedSrv.URL + "/rss.xml",
+		Enabled:      true,
+		CurrentLevel: "L0",
+		RecipeYAML:   fmt.Sprintf("id: l0t\nversion: 1\nmatch:\n  url: %s/rss.xml\nfetch:\n  min_level: L0\nextract:\n  strategy: native_feed\n", feedSrv.URL),
+	}
+	_ = store.CreateSource(context.Background(), src, "initial")
+
+	// 1st poll: L0 hits transient 503, Worker L1 succeeds, but persisted CurrentLevel MUST stay "L0"!
+	out1 := sched.FetchSource(context.Background(), src)
+	if out1.Status != "ok" {
+		t.Fatalf("expected fallback ok, got %+v", out1)
+	}
+	after1, _ := store.GetSource(context.Background(), src.ID)
+	if after1.CurrentLevel != "L0" {
+		t.Fatalf("transient L0 503 must NOT permanently lock source to L1, got %q", after1.CurrentLevel)
+	}
+
+	// 2nd poll: L0 recovers and runs directly in pure Go L0!
+	failL0.Store(false)
+	out2 := sched.FetchSource(context.Background(), after1)
+	if out2.Status != "ok" || out2.Level != "L0" {
+		t.Fatalf("expected recovery directly on L0, got %+v", out2)
 	}
 }

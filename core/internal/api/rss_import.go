@@ -13,6 +13,7 @@ import (
 
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
 	"github.com/forbluehourlight/RSSBar/core/internal/ingest"
+	"github.com/forbluehourlight/RSSBar/core/internal/netutil"
 	"github.com/forbluehourlight/RSSBar/core/internal/recipe"
 	"github.com/forbluehourlight/RSSBar/core/internal/translate"
 	"github.com/forbluehourlight/RSSBar/core/internal/workerclient"
@@ -135,6 +136,9 @@ func (s *Server) normalizeExternalFeedURL(raw string) (string, error) {
 	if s.isSelfLoopFeedURL(u) {
 		return "", fmt.Errorf("不能导入 RSSBar 自身生成的订阅链接，以避免循环抓取")
 	}
+	if _, err := netutil.ValidateOutboundURL(u.String(), s.cfg.AllowPrivateNetwork); err != nil {
+		return "", fmt.Errorf("不允许导入内网或受限地址: %w", err)
+	}
 	return u.String(), nil
 }
 
@@ -240,12 +244,23 @@ func buildImportedRSSRecipe(feedURL, name, description, minLevel string, fullTex
 	return yml
 }
 
-func (s *Server) validateNativeFeedsFastWithHeaders(ctx context.Context, candidates []string, headers map[string]string) (string, *ingest.L0Result) {
+func (s *Server) validateNativeFeedsFastWithHeaders(ctx context.Context, basePageURL string, candidates []string, headers map[string]string) (string, *ingest.L0Result) {
 	if len(candidates) == 0 {
 		return "", nil
 	}
+	baseU, _ := url.Parse(basePageURL)
+	headersFor := func(candURL string) map[string]string {
+		if len(headers) == 0 {
+			return nil
+		}
+		candU, err := url.Parse(candURL)
+		if err != nil || baseU == nil || !netutil.SameOrigin(baseU, candU) {
+			return netutil.StripSensitiveHeadersMap(headers)
+		}
+		return headers
+	}
 	if len(candidates) == 1 {
-		if res, err := s.l0.FetchNativeFeed(ctx, candidates[0], "", "", headers); err == nil && res != nil {
+		if res, err := s.l0.FetchNativeFeed(ctx, candidates[0], "", "", headersFor(candidates[0])); err == nil && res != nil {
 			return candidates[0], res
 		}
 		return "", nil
@@ -265,7 +280,7 @@ func (s *Server) validateNativeFeedsFastWithHeaders(ctx context.Context, candida
 		wg.Add(1)
 		go func(idx int, u string) {
 			defer wg.Done()
-			if r, err := s.l0.FetchNativeFeed(vCtx, u, "", "", headers); err == nil && r != nil {
+			if r, err := s.l0.FetchNativeFeed(vCtx, u, "", "", headersFor(u)); err == nil && r != nil {
 				ch <- feedRes{idx: idx, url: u, res: r}
 			}
 		}(i, candidates[i])
@@ -318,7 +333,7 @@ func (s *Server) probeExternalRSS(ctx context.Context, rawURL string, customHead
 					fmt.Sprintf("已通过 L0 极速通道直连解析原生 %s 订阅源", strings.ToUpper(firstNonEmpty(probe.DirectFeed.FeedType, "RSS"))))
 			}
 			if len(probe.NativeFeeds) > 0 {
-				if bestURL, bestRes := s.validateNativeFeedsFastWithHeaders(ctx, probe.NativeFeeds, headers); bestRes != nil {
+				if bestURL, bestRes := s.validateNativeFeedsFastWithHeaders(ctx, cleanURL, probe.NativeFeeds, headers); bestRes != nil {
 					note := fmt.Sprintf("检测到网页官方 %s 订阅链接（共发现 %d 个候选源）",
 						strings.ToUpper(firstNonEmpty(bestRes.FeedType, "RSS")), max(len(probe.DiscoveredFeeds), len(probe.NativeFeeds)))
 					return s.buildProbeSuccessFromL0(ctx, cleanURL, bestURL, probe, bestRes, start, note)
@@ -562,6 +577,7 @@ func (s *Server) createImportedRSSSource(
 		ETag:            etag,
 		LastModified:    lastMod,
 		PollIntervalSec: pollSec,
+		NextFetchAt:     time.Now().UTC().Add(time.Duration(pollSec) * time.Second),
 	}
 	if err := s.store.CreateSource(ctx, src, "rss_import"); err != nil {
 		return nil, 0, nil, "", err
@@ -628,11 +644,11 @@ func (s *Server) createImportedRSSSource(
 						rem := min(inserted-syncLimit, totalLimit-syncLimit)
 						if rem > 0 {
 							sid := src.ID
-							go func() {
-								bgCtx, bgCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-								defer bgCancel()
-								s.translator.TranslateNewItemsForSource(bgCtx, sid, rem)
-							}()
+							s.spawnBG(func(bgCtx context.Context) {
+								tCtx, cancel := context.WithTimeout(bgCtx, 2*time.Minute)
+								defer cancel()
+								s.translator.TranslateNewItemsForSource(tCtx, sid, rem)
+							})
 						}
 					}
 				}
@@ -894,16 +910,16 @@ func (s *Server) handleRSSBatchImport(w http.ResponseWriter, r *http.Request) {
 	// Kick off bounded asynchronous translation for batch-imported sources so batch response stays snappy.
 	if len(createdForBgTr) > 0 && s.translator != nil {
 		ids := append([]string{}, createdForBgTr...)
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		s.spawnBG(func(bgCtx context.Context) {
+			tCtx, cancel := context.WithTimeout(bgCtx, 3*time.Minute)
 			defer cancel()
 			for _, sid := range ids {
-				if bgCtx.Err() != nil {
+				if tCtx.Err() != nil {
 					return
 				}
-				s.translator.TranslateNewItemsForSource(bgCtx, sid, 8)
+				s.translator.TranslateNewItemsForSource(tCtx, sid, 8)
 			}
-		}()
+		})
 	}
 
 	importedCnt, skippedCnt, failedCnt := 0, 0, 0

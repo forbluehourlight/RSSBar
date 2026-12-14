@@ -8,10 +8,23 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from urllib.parse import urljoin
 
 import httpx
 
+from app.netutil import (
+    redact_url_secrets,
+    same_origin,
+    strip_sensitive_headers,
+    validate_public_http_url,
+)
+
 logger = logging.getLogger("rssbar.fetcher.tls")
+
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # 5MB hard streaming cap to prevent 1C1G VPS OOM
+MAX_REDIRECT_HOPS = 5
+_BLOCKED_BINARY_PREFIXES = ("video/", "audio/", "image/", "font/")
+_BLOCKED_BINARY_TYPES = {"application/octet-stream", "application/pdf", "application/zip", "application/x-tar"}
 
 try:
     from curl_cffi.requests import AsyncSession as CurlAsyncSession
@@ -27,14 +40,24 @@ except Exception:
 class _SessionPool:
     """
     Bounded LRU pool of persistent curl_cffi & httpx sessions keyed by (loop_id, profile, proxy).
-    Enables HTTP/2 multiplexing, TCP keep-alive, and TLS 1.3 session resumption across fetches
-    while staying tiny in RAM (max 8 pooled sessions) and isolating cookies via discard_cookies=True.
+    - Uses per-loop asyncio.Lock so concurrent requests never race or close active sessions.
+    - Enforces follow_redirects=False so every redirect hop is SSRF-checked and cross-origin cookies stripped.
+    - Clears httpx CookieJar after use and requires discard_cookies=True for pooled curl_cffi sessions.
     """
 
     def __init__(self, max_sessions: int = 8):
         self._max = max_sessions
         self._curl: OrderedDict[tuple[int, str, str], tuple[asyncio.AbstractEventLoop, Any]] = OrderedDict()
         self._httpx: OrderedDict[tuple[int, str], tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = OrderedDict()
+        self._locks: dict[int, asyncio.Lock] = {}
+
+    def _get_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+        lid = id(loop)
+        lock = self._locks.get(lid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[lid] = lock
+        return lock
 
     def _evict_dead_loops(self) -> None:
         for key in [k for k, (lp, _) in self._curl.items() if lp.is_closed()]:
@@ -42,50 +65,62 @@ class _SessionPool:
         for key in [k for k, (lp, _) in self._httpx.items() if lp.is_closed()]:
             self._httpx.pop(key, None)
 
-    async def get_curl(self, profile: str, proxy_url: str) -> Any:
-        self._evict_dead_loops()
-        loop = asyncio.get_running_loop()
-        key = (id(loop), profile, proxy_url)
-        hit = self._curl.get(key)
-        if hit is not None:
-            self._curl.move_to_end(key)
-            return hit[1]
-        while len(self._curl) >= self._max:
-            _, (_, old_sess) = self._curl.popitem(last=False)
+    def _schedule_deferred_close(self, loop: asyncio.AbstractEventLoop, obj: Any, method_name: str) -> None:
+        if loop.is_closed():
+            return
+
+        async def _close_later() -> None:
+            await asyncio.sleep(30.0)
             try:
-                await old_sess.close()
+                await getattr(obj, method_name)()
             except Exception:
                 pass
-        kwargs: dict[str, Any] = {"impersonate": profile, "max_clients": 32}
-        if proxy_url:
-            kwargs["proxies"] = {"http": proxy_url, "https": proxy_url}
-        sess = CurlAsyncSession(**kwargs)
-        self._curl[key] = (loop, sess)
-        return sess
+
+        try:
+            loop.create_task(_close_later())
+        except Exception:
+            pass
+
+    async def get_curl(self, profile: str, proxy_url: str) -> Any:
+        loop = asyncio.get_running_loop()
+        async with self._get_lock(loop):
+            self._evict_dead_loops()
+            key = (id(loop), profile, proxy_url)
+            hit = self._curl.get(key)
+            if hit is not None:
+                self._curl.move_to_end(key)
+                return hit[1]
+            while len(self._curl) >= self._max:
+                _, (old_lp, old_sess) = self._curl.popitem(last=False)
+                self._schedule_deferred_close(old_lp, old_sess, "close")
+            kwargs: dict[str, Any] = {"impersonate": profile, "max_clients": 32}
+            if proxy_url:
+                kwargs["proxies"] = {"http": proxy_url, "https": proxy_url}
+            sess = CurlAsyncSession(**kwargs)
+            self._curl[key] = (loop, sess)
+            return sess
 
     async def get_httpx(self, proxy_url: str) -> httpx.AsyncClient:
-        self._evict_dead_loops()
         loop = asyncio.get_running_loop()
-        key = (id(loop), proxy_url)
-        hit = self._httpx.get(key)
-        if hit is not None:
-            self._httpx.move_to_end(key)
-            return hit[1]
-        while len(self._httpx) >= self._max:
-            _, (_, old_cli) = self._httpx.popitem(last=False)
-            try:
-                await old_cli.aclose()
-            except Exception:
-                pass
-        kwargs: dict[str, Any] = {
-            "follow_redirects": True,
-            "limits": httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60.0),
-        }
-        if proxy_url:
-            kwargs["proxy"] = proxy_url
-        cli = httpx.AsyncClient(**kwargs)
-        self._httpx[key] = (loop, cli)
-        return cli
+        async with self._get_lock(loop):
+            self._evict_dead_loops()
+            key = (id(loop), proxy_url)
+            hit = self._httpx.get(key)
+            if hit is not None:
+                self._httpx.move_to_end(key)
+                return hit[1]
+            while len(self._httpx) >= self._max:
+                _, (old_lp, old_cli) = self._httpx.popitem(last=False)
+                self._schedule_deferred_close(old_lp, old_cli, "aclose")
+            kwargs: dict[str, Any] = {
+                "follow_redirects": False,
+                "limits": httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60.0),
+            }
+            if proxy_url:
+                kwargs["proxy"] = proxy_url
+            cli = httpx.AsyncClient(**kwargs)
+            self._httpx[key] = (loop, cli)
+            return cli
 
     async def close_all(self) -> None:
         for _, (lp, sess) in list(self._curl.items()):
@@ -278,6 +313,151 @@ def _retry_delay_from_headers(headers: dict[str, str], attempt: int) -> Optional
     return 0.6 * attempt
 
 
+def _check_response_headers_safe(resp_headers: dict[str, str], target_url: str) -> None:
+    lower = {k.lower(): v for k, v in resp_headers.items()}
+    cl_raw = (lower.get("content-length") or "").strip()
+    if cl_raw.isdigit() and int(cl_raw) > MAX_RESPONSE_BYTES:
+        raise ValueError(f"upstream response exceeds {MAX_RESPONSE_BYTES // (1024 * 1024)}MB limit")
+    ct = (lower.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ct:
+        if any(ct.startswith(p) for p in _BLOCKED_BINARY_PREFIXES) or ct in _BLOCKED_BINARY_TYPES:
+            if not target_url.lower().endswith(".xml.gz"):
+                raise ValueError(f"unsupported binary content-type: {ct}")
+
+
+async def _fetch_curl_with_safe_redirects(
+    url: str,
+    *,
+    prof: str,
+    req_headers: dict[str, str],
+    proxy_url: str,
+    timeout: float,
+) -> tuple[str, int, dict[str, str], bytes]:
+    cur_url = url
+    cur_headers = dict(req_headers)
+    for hop in range(MAX_REDIRECT_HOPS + 1):
+        await validate_public_http_url(cur_url)
+        if _CURL_SUPPORTS_DISCARD_COOKIES:
+            session = await _HTTP_POOL.get_curl(prof, proxy_url)
+            resp = await session.get(
+                cur_url,
+                headers=cur_headers,
+                timeout=timeout,
+                allow_redirects=False,
+                discard_cookies=True,
+                stream=True,
+            )
+            try:
+                status = int(resp.status_code)
+                resp_headers = dict(resp.headers)
+                if status in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location") or resp.headers.get("Location") or ""
+                    if loc and hop < MAX_REDIRECT_HOPS:
+                        next_url = urljoin(cur_url, loc.strip())
+                        if not same_origin(cur_url, next_url):
+                            cur_headers = strip_sensitive_headers(cur_headers)
+                        cur_url = next_url
+                        continue
+                _check_response_headers_safe(resp_headers, cur_url)
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_content():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_RESPONSE_BYTES:
+                        raise ValueError(f"upstream response exceeds {MAX_RESPONSE_BYTES // (1024 * 1024)}MB limit")
+                    chunks.append(chunk)
+                return str(resp.url or cur_url), status, resp_headers, b"".join(chunks)
+            finally:
+                try:
+                    await resp.aclose()
+                except Exception:
+                    pass
+        else:
+            proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+            async with CurlAsyncSession(impersonate=prof) as session:
+                resp = await session.get(
+                    cur_url,
+                    headers=cur_headers,
+                    proxies=proxies,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    stream=True,
+                )
+                try:
+                    status = int(resp.status_code)
+                    resp_headers = dict(resp.headers)
+                    if status in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location") or resp.headers.get("Location") or ""
+                        if loc and hop < MAX_REDIRECT_HOPS:
+                            next_url = urljoin(cur_url, loc.strip())
+                            if not same_origin(cur_url, next_url):
+                                cur_headers = strip_sensitive_headers(cur_headers)
+                            cur_url = next_url
+                            continue
+                    _check_response_headers_safe(resp_headers, cur_url)
+                    chunks = []
+                    total = 0
+                    async for chunk in resp.aiter_content():
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MAX_RESPONSE_BYTES:
+                            raise ValueError(f"upstream response exceeds {MAX_RESPONSE_BYTES // (1024 * 1024)}MB limit")
+                        chunks.append(chunk)
+                    return str(resp.url or cur_url), status, resp_headers, b"".join(chunks)
+                finally:
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass
+    raise ValueError(f"stopped after {MAX_REDIRECT_HOPS} redirects")
+
+
+async def _fetch_httpx_with_safe_redirects(
+    url: str,
+    *,
+    req_headers: dict[str, str],
+    proxy_url: str,
+    timeout: float,
+) -> tuple[str, int, dict[str, str], bytes]:
+    client = await _HTTP_POOL.get_httpx(proxy_url)
+    cur_url = url
+    cur_headers = dict(req_headers)
+    for hop in range(MAX_REDIRECT_HOPS + 1):
+        await validate_public_http_url(cur_url)
+        async with client.stream("GET", cur_url, headers=cur_headers, timeout=timeout) as resp:
+            status = int(resp.status_code)
+            resp_headers = dict(resp.headers)
+            if status in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location") or ""
+                if loc and hop < MAX_REDIRECT_HOPS:
+                    next_url = urljoin(cur_url, loc.strip())
+                    if not same_origin(cur_url, next_url):
+                        cur_headers = strip_sensitive_headers(cur_headers)
+                    cur_url = next_url
+                    continue
+            _check_response_headers_safe(resp_headers, cur_url)
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    raise ValueError(f"upstream response exceeds {MAX_RESPONSE_BYTES // (1024 * 1024)}MB limit")
+                chunks.append(chunk)
+            final_u = str(resp.url or cur_url)
+        # Ensure pooled httpx client NEVER retains cookies across unrelated requests.
+        try:
+            client.cookies.clear()
+        except Exception:
+            pass
+        return final_u, status, resp_headers, b"".join(chunks)
+    raise ValueError(f"stopped after {MAX_REDIRECT_HOPS} redirects")
+
+
 async def fetch_l1_tls(
     url: str,
     *,
@@ -291,11 +471,13 @@ async def fetch_l1_tls(
 ) -> FetchedPage:
     """
     L1 Browser TLS/HTTP2 fingerprint impersonation fetcher with:
-    - Up to 2 automatic retries on transient network resets & 429/502/503/504
-    - Retry-After respect
-    - Smart raw-bytes charset decoding (UTF-8 / GB18030 / Big5 / ISO-8859-1)
-    - Graceful fallback to httpx if curl_cffi fails
+    - SSRF validation on initial URL & every redirect hop + cross-origin Cookie/Auth stripping
+    - Streaming 5MB hard response cap + binary MIME rejection (1C1G OOM safety)
+    - Up to 2 automatic retries on transient network resets & 429/502/503/504 (zero 6x amplification)
+    - Smart raw-bytes charset decoding offloaded off the event loop for large responses
     """
+    await validate_public_http_url(url)
+
     req_headers = dict(DEFAULT_HEADERS)
     if headers:
         req_headers.update(headers)
@@ -307,6 +489,7 @@ async def fetch_l1_tls(
         req_headers["If-Modified-Since"] = last_modified
 
     max_attempts = 3
+    curl_failed_hard = False
 
     if HAS_CURL_CFFI and CurlAsyncSession is not None:
         profiles = [tls_profile or "chrome124", "safari17_0", "chrome124"]
@@ -315,34 +498,22 @@ async def fetch_l1_tls(
         for attempt in range(1, max_attempts + 1):
             prof = profiles[min(attempt - 1, len(profiles) - 1)]
             try:
-                use_pool = _CURL_SUPPORTS_DISCARD_COOKIES or not cookies
-                if use_pool:
-                    session = await _HTTP_POOL.get_curl(prof, proxy_url)
-                    req_kw: dict[str, Any] = {
-                        "headers": req_headers,
-                        "timeout": timeout,
-                        "allow_redirects": True,
-                    }
-                    if _CURL_SUPPORTS_DISCARD_COOKIES:
-                        req_kw["discard_cookies"] = True
-                    resp = await session.get(url, **req_kw)
-                else:
-                    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
-                    async with CurlAsyncSession(impersonate=prof) as session:
-                        resp = await session.get(
-                            url,
-                            headers=req_headers,
-                            proxies=proxies,
-                            timeout=timeout,
-                            allow_redirects=True,
-                        )
-                resp_headers = dict(resp.headers)
+                final_u, status_code, resp_headers, raw_bytes = await _fetch_curl_with_safe_redirects(
+                    url,
+                    prof=prof,
+                    req_headers=req_headers,
+                    proxy_url=proxy_url,
+                    timeout=timeout,
+                )
                 ct = {k.lower(): v for k, v in resp_headers.items()}.get("content-type", "")
-                text = decode_response_bytes(resp.content, ct)
+                if len(raw_bytes) > 65536:
+                    text = await asyncio.to_thread(decode_response_bytes, raw_bytes, ct)
+                else:
+                    text = decode_response_bytes(raw_bytes, ct)
                 page = _build_page(
                     req_url=url,
-                    final_url=str(resp.url),
-                    status_code=int(resp.status_code),
+                    final_url=final_u,
+                    status_code=status_code,
                     resp_headers=resp_headers,
                     text=text,
                     level_used="L1",
@@ -355,48 +526,62 @@ async def fetch_l1_tls(
                     if delay is None:
                         return page
                     await asyncio.sleep(delay)
+            except ValueError:
+                # SSRF block, size cap, or disallowed MIME: fail immediately without retrying!
+                raise
             except Exception as exc:
-                logger.warning("curl_cffi attempt %d/%d failed for %s (%s)", attempt, max_attempts, url, exc)
+                logger.warning("curl_cffi attempt %d/%d failed for %s (%s)", attempt, max_attempts, redact_url_secrets(url), exc)
                 if attempt < max_attempts:
                     await asyncio.sleep(0.6 * attempt)
                 elif last_page is not None:
                     return last_page
+                else:
+                    curl_failed_hard = True
 
         if last_page is not None:
             return last_page
 
-    # Fallback: pooled httpx AsyncClient with transient retry + smart bytes decoding.
+    # Fallback: pooled httpx AsyncClient (single attempt if curl_cffi already retried, else up to max_attempts).
     httpx_headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         **req_headers,
     }
-    client = await _HTTP_POOL.get_httpx(proxy_url)
-    for attempt in range(1, max_attempts + 1):
+    httpx_attempts = 1 if curl_failed_hard else max_attempts
+    for attempt in range(1, httpx_attempts + 1):
         try:
-            resp = await client.get(url, headers=httpx_headers, timeout=timeout)
-            resp_headers = dict(resp.headers)
-            ct = resp.headers.get("content-type", "")
-            text = decode_response_bytes(resp.content, ct)
+            final_u, status_code, resp_headers, raw_bytes = await _fetch_httpx_with_safe_redirects(
+                url,
+                req_headers=httpx_headers,
+                proxy_url=proxy_url,
+                timeout=timeout,
+            )
+            ct = {k.lower(): v for k, v in resp_headers.items()}.get("content-type", "")
+            if len(raw_bytes) > 65536:
+                text = await asyncio.to_thread(decode_response_bytes, raw_bytes, ct)
+            else:
+                text = decode_response_bytes(raw_bytes, ct)
             page = _build_page(
                 req_url=url,
-                final_url=str(resp.url),
-                status_code=resp.status_code,
+                final_url=final_u,
+                status_code=status_code,
                 resp_headers=resp_headers,
                 text=text,
                 level_used="L1",
             )
-            if page.status_code not in TRANSIENT_STATUSES or attempt == max_attempts:
+            if page.status_code not in TRANSIENT_STATUSES or attempt == httpx_attempts:
                 return page
             delay = _retry_delay_from_headers(resp_headers, attempt)
             if delay is None:
                 return page
             await asyncio.sleep(delay)
+        except ValueError:
+            raise
         except Exception:
-            if attempt == max_attempts:
+            if attempt == httpx_attempts:
                 raise
             await asyncio.sleep(0.6 * attempt)
 
-    raise RuntimeError(f"L1 fetch exhausted retries for {url}")
+    raise RuntimeError(f"L1 fetch exhausted retries for {redact_url_secrets(url)}")
 
 
 def _build_page(

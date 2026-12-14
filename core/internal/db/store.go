@@ -22,9 +22,10 @@ import (
 
 var slugCleanRe = regexp.MustCompile(`[^a-z0-9-]+`)
 
-// Store manages persistent SQLite WAL storage for RSSBar.
+// Store manages persistent SQLite WAL storage for RSSBar with split write/read pools.
 type Store struct {
 	db         *sql.DB
+	rdb        *sql.DB
 	logWriteCt atomic.Uint64
 }
 
@@ -51,14 +52,33 @@ func Open(dbPath string) (*Store, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
 	}
-	return &Store{db: conn}, nil
+
+	// Open a small concurrent read-only pool for WAL reads when backed by a real file.
+	rdb := conn
+	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		roDSN := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)&_pragma=mmap_size(33554432)", dbPath)
+		if roConn, roErr := sql.Open("sqlite", roDSN); roErr == nil {
+			roConn.SetMaxOpenConns(4)
+			roConn.SetMaxIdleConns(2)
+			rdb = roConn
+		}
+	}
+	return &Store{db: conn, rdb: rdb}, nil
 }
 
 func (s *Store) Close() error {
-	return s.db.Close()
+	var err error
+	if s.rdb != nil && s.rdb != s.db {
+		err = s.rdb.Close()
+	}
+	if err2 := s.db.Close(); err2 != nil && err == nil {
+		err = err2
+	}
+	return err
 }
 
 func migrate(conn *sql.DB) error {
+	_, _ = conn.Exec(`PRAGMA auto_vacuum = INCREMENTAL;`)
 	schema := `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -121,17 +141,10 @@ CREATE TABLE IF NOT EXISTS items (
 	UNIQUE(source_id, guid)
 );
 
-CREATE INDEX IF NOT EXISTS idx_items_source_pub ON items(source_id, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_items_source_pub ON items(source_id, published_at DESC, fetched_at DESC);
+CREATE INDEX IF NOT EXISTS idx_items_pub_fetched ON items(published_at DESC, fetched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_items_hash ON items(content_hash);
 CREATE INDEX IF NOT EXISTS idx_items_source_hash ON items(source_id, content_hash);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
-	item_id UNINDEXED,
-	title,
-	summary,
-	content_text,
-	tokenize = 'unicode61'
-);
 
 CREATE TABLE IF NOT EXISTS recipe_versions (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -223,8 +236,60 @@ CREATE TABLE IF NOT EXISTS item_translations (
 );
 CREATE INDEX IF NOT EXISTS idx_item_translations_item ON item_translations(item_id);
 `
-	_, err := conn.Exec(schema)
-	return err
+	if _, err := conn.Exec(schema); err != nil {
+		return err
+	}
+	return migrateFTSExternalContent(conn)
+}
+
+// migrateFTSExternalContent upgrades items_fts to an external-content FTS5 table backed by items.rowid
+// with automatic AFTER INSERT/DELETE/UPDATE triggers (O(log N) maintenance, zero orphan entries).
+func migrateFTSExternalContent(conn *sql.DB) error {
+	var ftsSQL string
+	_ = conn.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items_fts'`).Scan(&ftsSQL)
+	needsRebuild := !strings.Contains(strings.ToLower(ftsSQL), "content='items'")
+	if needsRebuild {
+		if _, err := conn.Exec(`DROP TABLE IF EXISTS items_fts;`); err != nil {
+			return err
+		}
+		if _, err := conn.Exec(`
+			CREATE VIRTUAL TABLE items_fts USING fts5(
+				title,
+				summary,
+				content_text,
+				content='items',
+				content_rowid='rowid',
+				tokenize = 'unicode61'
+			);
+		`); err != nil {
+			return err
+		}
+	}
+	triggers := `
+CREATE TRIGGER IF NOT EXISTS items_fts_ai AFTER INSERT ON items BEGIN
+	INSERT INTO items_fts(rowid, title, summary, content_text)
+	VALUES (new.rowid, new.title, new.summary, new.content_text);
+END;
+CREATE TRIGGER IF NOT EXISTS items_fts_ad AFTER DELETE ON items BEGIN
+	INSERT INTO items_fts(items_fts, rowid, title, summary, content_text)
+	VALUES ('delete', old.rowid, old.title, old.summary, old.content_text);
+END;
+CREATE TRIGGER IF NOT EXISTS items_fts_au AFTER UPDATE OF title, summary, content_text ON items BEGIN
+	INSERT INTO items_fts(items_fts, rowid, title, summary, content_text)
+	VALUES ('delete', old.rowid, old.title, old.summary, old.content_text);
+	INSERT INTO items_fts(rowid, title, summary, content_text)
+	VALUES (new.rowid, new.title, new.summary, new.content_text);
+END;
+`
+	if _, err := conn.Exec(triggers); err != nil {
+		return err
+	}
+	if needsRebuild {
+		if _, err := conn.Exec(`INSERT INTO items_fts(items_fts) VALUES('rebuild');`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // MakeSlug turns a human title into a clean URL slug.
@@ -401,17 +466,39 @@ func (s *Store) scanSource(scanner interface{ Scan(...any) error }) (*Source, er
 	return &src, nil
 }
 
-const sourceSelectColumns = `
+const sourceSelectColumnsBase = `
 	s.id, s.slug, s.name, s.description, s.type, s.url, s.site_url, s.icon_url, s.tags_json,
 	s.enabled, s.current_level, s.recipe_yaml, s.recipe_version, s.auto_heal, s.full_text,
 	s.proxy_media, s.egress_profile, s.inbound_address, s.push_token, s.etag, s.last_modified,
 	s.poll_interval_sec, s.next_fetch_at, s.last_fetch_at, s.last_success_at, s.last_status,
-	s.last_error, s.last_latency_ms, s.consecutive_errors, s.created_at, s.updated_at,
+	s.last_error, s.last_latency_ms, s.consecutive_errors, s.created_at, s.updated_at
+`
+
+const sourceSelectColumns = sourceSelectColumnsBase + `,
 	(SELECT COUNT(1) FROM items i WHERE i.source_id = s.id) AS item_count
 `
 
+const sourceSelectColumnsLight = sourceSelectColumnsBase + `,
+	0 AS item_count
+`
+
 func (s *Store) GetSource(ctx context.Context, idOrSlug string) (*Source, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources s WHERE s.id = ? OR s.slug = ? LIMIT 1`, idOrSlug, idOrSlug)
+	row := s.rdb.QueryRowContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources s WHERE s.id = ? OR s.slug = ? LIMIT 1`, idOrSlug, idOrSlug)
+	src, err := s.scanSource(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err == nil && src != nil {
+		if st, trErr := s.GetSourceTranslation(ctx, src.ID); trErr == nil && st != nil {
+			src.Translation = st
+		}
+	}
+	return src, err
+}
+
+// GetSourceLight fetches source metadata & translation config without running a COUNT(*) over items.
+func (s *Store) GetSourceLight(ctx context.Context, idOrSlug string) (*Source, error) {
+	row := s.rdb.QueryRowContext(ctx, `SELECT `+sourceSelectColumnsLight+` FROM sources s WHERE s.id = ? OR s.slug = ? LIMIT 1`, idOrSlug, idOrSlug)
 	src, err := s.scanSource(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -426,7 +513,7 @@ func (s *Store) GetSource(ctx context.Context, idOrSlug string) (*Source, error)
 
 func (s *Store) GetSourceByInboundAddress(ctx context.Context, addr string) (*Source, error) {
 	addr = strings.ToLower(strings.TrimSpace(addr))
-	row := s.db.QueryRowContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources s WHERE s.inbound_address = ? LIMIT 1`, addr)
+	row := s.rdb.QueryRowContext(ctx, `SELECT `+sourceSelectColumnsLight+` FROM sources s WHERE s.inbound_address = ? LIMIT 1`, addr)
 	src, err := s.scanSource(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -441,7 +528,7 @@ func (s *Store) FindSourceByURL(ctx context.Context, rawURL string) (*Source, er
 		return nil, nil
 	}
 	// Fast exact lookup first
-	row := s.db.QueryRowContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources s WHERE s.url = ? LIMIT 1`, strings.TrimSpace(rawURL))
+	row := s.rdb.QueryRowContext(ctx, `SELECT `+sourceSelectColumnsLight+` FROM sources s WHERE s.url = ? LIMIT 1`, strings.TrimSpace(rawURL))
 	if src, err := s.scanSource(row); err == nil && src != nil {
 		if st, trErr := s.GetSourceTranslation(ctx, src.ID); trErr == nil && st != nil {
 			src.Translation = st
@@ -478,7 +565,11 @@ func normalizeSourceURLKey(raw string) string {
 }
 
 func (s *Store) ListSources(ctx context.Context) ([]Source, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources s ORDER BY s.created_at DESC`)
+	rows, err := s.rdb.QueryContext(ctx, `
+		SELECT `+sourceSelectColumnsBase+`, COALESCE(ic.cnt, 0) AS item_count
+		FROM sources s
+		LEFT JOIN (SELECT source_id, COUNT(1) AS cnt FROM items GROUP BY source_id) ic ON ic.source_id = s.id
+		ORDER BY s.created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -508,8 +599,8 @@ func (s *Store) ListDueSources(ctx context.Context, now time.Time, limit int) ([
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT `+sourceSelectColumns+`
+	rows, err := s.rdb.QueryContext(ctx, `
+		SELECT `+sourceSelectColumnsLight+`
 		FROM sources s
 		WHERE s.enabled = 1 AND s.type = 'web' AND s.last_status != 'auth_expired' AND s.next_fetch_at <= ?
 		ORDER BY s.next_fetch_at ASC
@@ -541,11 +632,13 @@ func (s *Store) UpdateSourceMeta(ctx context.Context, src *Source) error {
 		UPDATE sources SET
 			name = ?, description = ?, url = ?, site_url = ?, tags_json = ?,
 			enabled = ?, auto_heal = ?, full_text = ?, proxy_media = ?,
-			egress_profile = ?, poll_interval_sec = ?, next_fetch_at = ?, updated_at = ?
+			egress_profile = ?, etag = ?, last_modified = ?,
+			poll_interval_sec = ?, next_fetch_at = ?, updated_at = ?
 		WHERE id = ?`,
 		src.Name, src.Description, src.URL, src.SiteURL, string(tagsJSON),
 		boolToInt(src.Enabled), boolToInt(src.AutoHeal), boolToInt(src.FullText), boolToInt(src.ProxyMedia),
-		src.EgressProfile, src.PollIntervalSec, src.NextFetchAt, src.UpdatedAt, src.ID,
+		src.EgressProfile, src.ETag, src.LastModified,
+		src.PollIntervalSec, src.NextFetchAt, src.UpdatedAt, src.ID,
 	)
 	return err
 }
@@ -582,6 +675,11 @@ func (s *Store) UpdateSourceRecipe(ctx context.Context, sourceID, recipeYAML, le
 	if err != nil {
 		return 0, err
 	}
+	// Retain newest 20 recipe versions per source to keep SQLite compact on 1C1G VPS.
+	_, _ = tx.ExecContext(ctx, `
+		DELETE FROM recipe_versions WHERE id IN (
+			SELECT id FROM recipe_versions WHERE source_id = ? ORDER BY version DESC LIMIT -1 OFFSET 20
+		)`, sourceID)
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -589,7 +687,7 @@ func (s *Store) UpdateSourceRecipe(ctx context.Context, sourceID, recipeYAML, le
 }
 
 func (s *Store) ListRecipeVersions(ctx context.Context, sourceID string) ([]RecipeVersion, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT id, source_id, version, recipe_yaml, reason, created_at
 		FROM recipe_versions WHERE source_id = ? ORDER BY version DESC LIMIT 20`, sourceID)
 	if err != nil {
@@ -620,14 +718,14 @@ func (s *Store) RollbackRecipeVersion(ctx context.Context, sourceID string, vers
 }
 
 func (s *Store) DeleteSource(ctx context.Context, idOrSlug string) error {
-	src, err := s.GetSource(ctx, idOrSlug)
+	src, err := s.GetSourceLight(ctx, idOrSlug)
 	if err != nil {
 		return err
 	}
 	if src == nil {
 		return sql.ErrNoRows
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM items_fts WHERE item_id IN (SELECT id FROM items WHERE source_id = ?)`, src.ID)
+	// ON DELETE CASCADE + items_fts_ad trigger automatically purge items, translations, and FTS5 entries in O(log N).
 	_, err = s.db.ExecContext(ctx, `DELETE FROM sources WHERE id = ?`, src.ID)
 	return err
 }
@@ -678,11 +776,29 @@ func (s *Store) RecordFetchResult(ctx context.Context, sourceID, level, status, 
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		sourceID, level, status, itemsFound, itemsNew, latencyMs, errMsg, now,
 	)
-	// Periodically prune old fetch logs (1 in every 64 writes) to avoid extra DELETE scans on every fetch.
+	// Periodically prune old fetch logs & reclaim free pages incrementally (1 in every 64 writes).
 	if s.logWriteCt.Add(1)%64 == 0 {
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM fetch_logs WHERE created_at < ?`, now.Add(-14*24*time.Hour))
+		_, _ = s.db.ExecContext(ctx, `PRAGMA incremental_vacuum(64)`)
 	}
 	return nil
+}
+
+// retentionCutoff returns the published_at timestamp of the 500th newest item for a source,
+// so older/pinned upstream entries never get infinitely re-inserted, re-hydrated, and pruned.
+func (s *Store) retentionCutoff(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, sourceID string) (time.Time, bool) {
+	var cutoff time.Time
+	err := q.QueryRowContext(ctx, `
+		SELECT published_at FROM items
+		WHERE source_id = ?
+		ORDER BY published_at DESC, fetched_at DESC
+		LIMIT 1 OFFSET 499`, sourceID).Scan(&cutoff)
+	if err != nil || cutoff.IsZero() {
+		return time.Time{}, false
+	}
+	return cutoff.UTC(), true
 }
 
 // FilterNewItems returns the subset of candidate items that do not yet exist in SQLite for sourceID
@@ -748,12 +864,16 @@ func (s *Store) FilterNewItems(ctx context.Context, sourceID string, items []Ite
 		}
 	}
 
+	cutoff, hasCutoff := s.retentionCutoff(ctx, s.rdb, sourceID)
 	out := make([]Item, 0, len(items))
 	for i, it := range items {
 		if _, ok := existingG[keys[i].guid]; ok {
 			continue
 		}
 		if _, ok := existingH[keys[i].hash]; ok {
+			continue
+		}
+		if hasCutoff && !it.PublishedAt.IsZero() && it.PublishedAt.UTC().Before(cutoff) {
 			continue
 		}
 		out = append(out, it)
@@ -850,6 +970,7 @@ func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) 
 		rows.Close()
 	}
 
+	cutoff, hasCutoff := s.retentionCutoff(ctx, tx, sourceID)
 	inserted := 0
 	for _, it := range normalized {
 		if _, ok := existingG[it.GUID]; ok {
@@ -860,6 +981,10 @@ func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) 
 		}
 		if it.PublishedAt.IsZero() {
 			it.PublishedAt = now
+		}
+		if hasCutoff && it.PublishedAt.UTC().Before(cutoff) {
+			// Skip old/pinned items older than the 500-item retention window to avoid insert->prune churn.
+			continue
 		}
 		if it.ID == "" {
 			it.ID = uuid.New().String()
@@ -882,18 +1007,10 @@ func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) 
 		n, _ := res.RowsAffected()
 		if n > 0 {
 			inserted++
-			_, _ = tx.ExecContext(ctx, `INSERT INTO items_fts (item_id, title, summary, content_text) VALUES (?, ?, ?, ?)`,
-				it.ID, it.Title, it.Summary, it.ContentText)
 		}
 	}
-	// Retain newest 500 items per source so SQLite never grows unbounded on a 1C1G VPS.
+	// Retain newest 500 items per source (items_fts_ad trigger automatically removes pruned FTS rows).
 	if inserted > 0 {
-		_, _ = tx.ExecContext(ctx, `
-			DELETE FROM items_fts WHERE item_id IN (
-				SELECT id FROM items WHERE source_id = ?
-				ORDER BY published_at DESC, fetched_at DESC
-				LIMIT -1 OFFSET 500
-			)`, sourceID)
 		_, _ = tx.ExecContext(ctx, `
 			DELETE FROM items WHERE id IN (
 				SELECT id FROM items WHERE source_id = ?
@@ -912,7 +1029,7 @@ func (s *Store) ListItemsBySource(ctx context.Context, sourceID string, limit in
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT id, source_id, guid, canonical_url, title, author, summary,
 			content_html, content_text, image_url, enclosure_url, enclosure_type,
 			categories_json, content_hash, published_at, fetched_at
@@ -951,7 +1068,7 @@ func (s *Store) ListItemsForVirtualFeed(ctx context.Context, vf *VirtualFeed) ([
 	// Fetch extra rows to accommodate keyword filtering & dedup.
 	args = append(args, limit*4)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.rdb.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1028,12 +1145,12 @@ func (s *Store) SearchItems(ctx context.Context, q string, limit int) ([]Item, e
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT i.id, i.source_id, i.guid, i.canonical_url, i.title, i.author, i.summary,
 			i.content_html, i.content_text, i.image_url, i.enclosure_url, i.enclosure_type,
 			i.categories_json, i.content_hash, i.published_at, i.fetched_at
 		FROM items i
-		INNER JOIN items_fts f ON f.item_id = i.id
+		INNER JOIN items_fts f ON f.rowid = i.rowid
 		WHERE items_fts MATCH ?
 		ORDER BY i.published_at DESC
 		LIMIT ?`, safeQ, limit)
@@ -1088,7 +1205,7 @@ func (s *Store) UpsertCredential(ctx context.Context, domain, label, encryptedBl
 func (s *Store) GetCredentialByDomain(ctx context.Context, domain string) (*Credential, error) {
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	var c Credential
-	err := s.db.QueryRowContext(ctx, `
+	err := s.rdb.QueryRowContext(ctx, `
 		SELECT id, domain, label, encrypted_blob, created_at, updated_at
 		FROM credentials WHERE domain = ? LIMIT 1`, domain).Scan(
 		&c.ID, &c.Domain, &c.Label, &c.EncryptedBlob, &c.CreatedAt, &c.UpdatedAt,
@@ -1100,7 +1217,7 @@ func (s *Store) GetCredentialByDomain(ctx context.Context, domain string) (*Cred
 }
 
 func (s *Store) ListCredentials(ctx context.Context) ([]Credential, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, domain, label, encrypted_blob, created_at, updated_at FROM credentials ORDER BY domain ASC`)
+	rows, err := s.rdb.QueryContext(ctx, `SELECT id, domain, label, encrypted_blob, created_at, updated_at FROM credentials ORDER BY domain ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1117,6 +1234,37 @@ func (s *Store) ListCredentials(ctx context.Context) ([]Credential, error) {
 		out = []Credential{}
 	}
 	return out, rows.Err()
+}
+
+func urlMatchesDomain(rawURL, dom string) bool {
+	low := strings.ToLower(strings.TrimSpace(rawURL))
+	if low == "" || dom == "" {
+		return false
+	}
+	if dom == "mp.weixin.qq.com" && strings.HasPrefix(low, "wechat://") {
+		return true
+	}
+	if dom == "x.com" && strings.HasPrefix(low, "x://") {
+		return true
+	}
+	if !strings.Contains(low, "://") {
+		low = "https://" + low
+	}
+	u, err := url.Parse(low)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if h == "" {
+		return false
+	}
+	if h == dom || strings.HasSuffix(h, "."+dom) {
+		return true
+	}
+	if dom == "x.com" && (h == "twitter.com" || strings.HasSuffix(h, ".twitter.com") || h == "fxtwitter.com" || strings.HasSuffix(h, ".fxtwitter.com")) {
+		return true
+	}
+	return false
 }
 
 // ResetAuthExpiredByDomain revives any sources paused with `auth_expired` for the given domain
@@ -1136,12 +1284,8 @@ func (s *Store) ResetAuthExpiredByDomain(ctx context.Context, domain string) ([]
 		if src.LastStatus != "auth_expired" && src.ConsecutiveErrors == 0 {
 			continue
 		}
-		hay := strings.ToLower(src.URL + " " + src.SiteURL + " " + src.RecipeYAML)
-		matches := strings.Contains(hay, dom)
-		if !matches && dom == "mp.weixin.qq.com" && strings.Contains(hay, "wechat://") {
-			matches = true
-		}
-		if !matches && dom == "x.com" && strings.Contains(hay, "twitter.com") {
+		matches := urlMatchesDomain(src.URL, dom) || urlMatchesDomain(src.SiteURL, dom)
+		if !matches && dom == "mp.weixin.qq.com" && strings.Contains(strings.ToLower(src.RecipeYAML), "wechat://") {
 			matches = true
 		}
 		if matches {
@@ -1198,7 +1342,7 @@ func (s *Store) GetVirtualFeed(ctx context.Context, idOrSlug string) (*VirtualFe
 	var vf VirtualFeed
 	var srcJSON, incJSON, excJSON string
 	var dedup int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.rdb.QueryRowContext(ctx, `
 		SELECT id, slug, name, description, source_ids_json, include_keywords_json, exclude_keywords_json, deduplicate, max_items, created_at, updated_at
 		FROM virtual_feeds WHERE id = ? OR slug = ? LIMIT 1`, idOrSlug, idOrSlug).Scan(
 		&vf.ID, &vf.Slug, &vf.Name, &vf.Description, &srcJSON, &incJSON, &excJSON, &dedup, &vf.MaxItems, &vf.CreatedAt, &vf.UpdatedAt,
@@ -1217,7 +1361,7 @@ func (s *Store) GetVirtualFeed(ctx context.Context, idOrSlug string) (*VirtualFe
 }
 
 func (s *Store) ListVirtualFeeds(ctx context.Context) ([]VirtualFeed, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT id, slug, name, description, source_ids_json, include_keywords_json, exclude_keywords_json, deduplicate, max_items, created_at, updated_at
 		FROM virtual_feeds ORDER BY created_at DESC`)
 	if err != nil {
@@ -1258,11 +1402,11 @@ func (s *Store) ListFetchLogs(ctx context.Context, sourceID string, limit int) (
 	var rows *sql.Rows
 	var err error
 	if sourceID != "" {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT id, source_id, level, status, items_found, items_new, latency_ms, error_msg, created_at
 			FROM fetch_logs WHERE source_id = ? ORDER BY created_at DESC LIMIT ?`, sourceID, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT id, source_id, level, status, items_found, items_new, latency_ms, error_msg, created_at
 			FROM fetch_logs ORDER BY created_at DESC LIMIT ?`, limit)
 	}
@@ -1286,13 +1430,13 @@ func (s *Store) ListFetchLogs(ctx context.Context, sourceID string, limit int) (
 
 func (s *Store) GetStats(ctx context.Context) (*DashboardStats, error) {
 	st := &DashboardStats{}
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources`).Scan(&st.TotalSources)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE consecutive_errors = 0 AND last_status != 'auth_expired'`).Scan(&st.HealthySources)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE consecutive_errors > 0`).Scan(&st.ErrorSources)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE last_status = 'auth_expired'`).Scan(&st.AuthExpiredSources)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM items`).Scan(&st.TotalItems)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM virtual_feeds`).Scan(&st.VirtualFeeds)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM credentials`).Scan(&st.CredentialsCount)
+	_ = s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources`).Scan(&st.TotalSources)
+	_ = s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE consecutive_errors = 0 AND last_status != 'auth_expired'`).Scan(&st.HealthySources)
+	_ = s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE consecutive_errors > 0`).Scan(&st.ErrorSources)
+	_ = s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM sources WHERE last_status = 'auth_expired'`).Scan(&st.AuthExpiredSources)
+	_ = s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM items`).Scan(&st.TotalItems)
+	_ = s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM virtual_feeds`).Scan(&st.VirtualFeeds)
+	_ = s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM credentials`).Scan(&st.CredentialsCount)
 
 	now := time.Now().UTC()
 	since := now.Add(-24 * time.Hour)
@@ -1307,7 +1451,7 @@ func (s *Store) GetStats(ctx context.Context) (*DashboardStats, error) {
 	var notMod int
 	var totalLatency int64
 	var latencyCount int64
-	if rows, err := s.db.QueryContext(ctx, `
+	if rows, err := s.rdb.QueryContext(ctx, `
 		SELECT status, items_new, latency_ms, created_at
 		FROM fetch_logs WHERE created_at >= ?`, since); err == nil {
 		defer rows.Close()

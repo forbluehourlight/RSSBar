@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from html import escape
 import json
 import logging
 import re
@@ -51,7 +52,7 @@ async def search_wechat_accounts(
         return {"ok": False, "error": f"mp.weixin.qq.com HTTP {page.status_code}", "accounts": []}
 
     ret = int(((page.json_data.get("base_resp") or {}).get("ret")) or 0)
-    if ret in (200003, 200040, 200002):
+    if ret in (200003, 200040, 200004):
         return {
             "ok": False,
             "auth_expired": True,
@@ -126,12 +127,19 @@ async def fetch_wechat_mp(
     page = await fetch_l1_tls(pub_url, cookies=cookies, headers=WECHAT_HEADERS, proxy_url=eff_proxy)
     if page.status_code < 400 and isinstance(page.json_data, dict):
         ret = int(((page.json_data.get("base_resp") or {}).get("ret")) or 0)
-        if ret in (200003, 200040, 200002):
+        if ret in (200003, 200040, 200004):
             return SocialFetchResult(
                 platform="wechat_mp",
                 level_used="L1",
                 auth_expired=True,
                 error=f"SESSION_EXPIRED: 微信公众平台登录态失效 (ret={ret})，请重新登录 mp.weixin.qq.com 并用浏览器扩展同步。",
+            )
+        if ret == 200013:
+            # Stop immediately on rate-limit instead of sending a second request that worsens throttling!
+            return SocialFetchResult(
+                platform="wechat_mp",
+                level_used="L1",
+                error="HTTP 429: 微信公众平台触发频率限制 (ret=200013)，请拉长该公众号刷新周期（建议 ≥ 60 分钟）。",
             )
         if ret == 0:
             items = parse_wechat_appmsgpublish(page.json_data, max_items)
@@ -154,12 +162,18 @@ async def fetch_wechat_mp(
     page2 = await fetch_l1_tls(legacy_url, cookies=cookies, headers=WECHAT_HEADERS, proxy_url=eff_proxy)
     if page2.status_code < 400 and isinstance(page2.json_data, dict):
         ret = int(((page2.json_data.get("base_resp") or {}).get("ret")) or 0)
-        if ret in (200003, 200040, 200002):
+        if ret in (200003, 200040, 200004):
             return SocialFetchResult(
                 platform="wechat_mp",
                 level_used="L1",
                 auth_expired=True,
                 error=f"SESSION_EXPIRED: 微信公众平台登录态失效 (ret={ret})",
+            )
+        if ret == 200013:
+            return SocialFetchResult(
+                platform="wechat_mp",
+                level_used="L1",
+                error="HTTP 429: 微信公众平台触发频率限制 (ret=200013)，请稍后重试。",
             )
         items = parse_wechat_appmsg_list(page2.json_data.get("app_msg_list") or [], max_items)
         if items:
@@ -216,9 +230,9 @@ def parse_wechat_appmsg_list(rows: list[dict[str, Any]], max_items: int = 15) ->
         cover = str(msg.get("cover") or "").strip()
         author = str(msg.get("author_name") or "").strip()
         ts = str(msg.get("update_time") or msg.get("create_time") or "")
-        body = f"<p>{digest}</p>" if digest else ""
+        body = f"<p>{escape(digest)}</p>" if digest else ""
         if cover:
-            body = f'<p><img src="{cover}" /></p>\n' + body
+            body = f'<p><img src="{escape(cover, quote=True)}" /></p>\n' + body
         items.append(
             WorkerItem(
                 guid=str(msg.get("aid") or link),

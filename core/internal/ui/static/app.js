@@ -24,9 +24,19 @@
     rssBatchParsed: [],
     logs: [],
     logFilter: "all",
+    authModalOpen: false,
+    translatingSourceIds: new Set(),
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function debounce(fn, wait = 120) {
+    let timer = null;
+    return (...args) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fn(...args), wait);
+    };
+  }
 
   // ============================================================================
   // Theme Switcher (Daylight Liquid Glass <-> Obsidian Liquid Glass)
@@ -34,6 +44,7 @@
   function applyTheme(theme) {
     const t = theme === "dark" ? "dark" : "light";
     document.documentElement.setAttribute("data-theme", t);
+    document.documentElement.style.colorScheme = t;
     localStorage.setItem("rssbar_theme", t);
     const icon = $("theme-icon");
     if (icon) {
@@ -73,37 +84,117 @@
   }
 
   function safeHref(url) {
-    const u = String(url || "").trim();
-    if (u.startsWith("https://") || u.startsWith("http://") || u.startsWith("/")) return u;
+    const u = String(url || "").replace(/[\u0000-\u0020\u007f]+/g, "").trim();
+    if (/^https?:\/\//i.test(u) || (u.startsWith("/") && !u.startsWith("//"))) return u;
     return "#";
   }
+
+  function safeMediaURL(url) {
+    const u = String(url || "").replace(/[\u0000-\u0020\u007f]+/g, "").trim();
+    if (/^https?:\/\//i.test(u) || (u.startsWith("/") && !u.startsWith("//"))) return u;
+    return "";
+  }
+
+  const READER_DROP_SUBTREE = new Set([
+    "SCRIPT", "STYLE", "IFRAME", "FRAME", "FRAMESET", "OBJECT", "EMBED", "APPLET",
+    "SVG", "MATH", "FORM", "INPUT", "BUTTON", "SELECT", "TEXTAREA", "BASE",
+    "META", "LINK", "TEMPLATE", "NOSCRIPT", "TITLE", "HEAD", "DIALOG", "MARQUEE",
+  ]);
+  const READER_ALLOWED_TAGS = new Set([
+    "P", "BR", "HR", "DIV", "SECTION", "ARTICLE", "HEADER", "FOOTER", "MAIN", "ASIDE",
+    "H1", "H2", "H3", "H4", "H5", "H6",
+    "UL", "OL", "LI", "DL", "DT", "DD",
+    "BLOCKQUOTE", "PRE", "CODE", "KBD", "SAMP",
+    "STRONG", "B", "EM", "I", "U", "S", "DEL", "INS", "MARK", "SMALL", "SUB", "SUP",
+    "SPAN", "ABBR", "TIME", "CITE", "Q",
+    "A", "IMG", "FIGURE", "FIGCAPTION", "PICTURE", "SOURCE", "VIDEO", "AUDIO",
+    "TABLE", "THEAD", "TBODY", "TFOOT", "TR", "TH", "TD", "CAPTION", "COLGROUP", "COL",
+    "DETAILS", "SUMMARY",
+  ]);
 
   function sanitizeReaderHTML(rawHtml) {
     if (!rawHtml) return "";
     try {
       const doc = new DOMParser().parseFromString(String(rawHtml), "text/html");
-      doc.querySelectorAll("script, iframe, object, embed, style, form, input, button, meta, link").forEach((el) => el.remove());
-      doc.querySelectorAll("*").forEach((el) => {
-        for (const attr of Array.from(el.attributes)) {
-          const name = attr.name.toLowerCase();
-          const val = attr.value.trim().toLowerCase();
-          if (name.startsWith("on") || ((name === "href" || name === "src" || name === "poster") && val.startsWith("javascript:"))) {
-            el.removeAttribute(attr.name);
+      const walk = (node) => {
+        for (const child of Array.from(node.childNodes)) {
+          if (child.nodeType === Node.COMMENT_NODE) {
+            child.remove();
+            continue;
+          }
+          if (child.nodeType !== Node.ELEMENT_NODE) continue;
+          const tag = child.tagName.toUpperCase();
+          if (READER_DROP_SUBTREE.has(tag)) {
+            child.remove();
+            continue;
+          }
+          walk(child);
+          if (!READER_ALLOWED_TAGS.has(tag)) {
+            while (child.firstChild) node.insertBefore(child.firstChild, child);
+            child.remove();
+            continue;
+          }
+          // Strict attribute allowlist: strip style, id, name, on*, and unsafe URLs
+          const kept = {};
+          const rawClass = child.getAttribute("class") || "";
+          const safeClasses = rawClass
+            .split(/\s+/)
+            .filter((c) => c === "rssbar-tr-bi" || c.startsWith("rssbar-tr-"));
+          if (safeClasses.length) kept.class = safeClasses.join(" ");
+
+          if (tag === "A") {
+            const href = safeMediaURL(child.getAttribute("href"));
+            if (href) kept.href = href;
+            const title = child.getAttribute("title");
+            if (title) kept.title = title;
+            kept.target = "_blank";
+            kept.rel = "noopener noreferrer";
+          } else if (tag === "IMG") {
+            const src = safeMediaURL(child.getAttribute("src"));
+            if (src) kept.src = src;
+            const alt = child.getAttribute("alt");
+            if (alt !== null) kept.alt = alt;
+            const title = child.getAttribute("title");
+            if (title) kept.title = title;
+            kept.loading = "lazy";
+            kept.referrerpolicy = "no-referrer";
+          } else if (tag === "VIDEO" || tag === "AUDIO") {
+            const src = safeMediaURL(child.getAttribute("src"));
+            if (src) kept.src = src;
+            const poster = safeMediaURL(child.getAttribute("poster"));
+            if (poster) kept.poster = poster;
+            kept.controls = "";
+            kept.preload = "none";
+            kept.referrerpolicy = "no-referrer";
+          } else if (tag === "SOURCE") {
+            const src = safeMediaURL(child.getAttribute("src"));
+            if (src) kept.src = src;
+            const type = child.getAttribute("type");
+            if (type) kept.type = type;
+          } else if (tag === "TIME") {
+            const dt = child.getAttribute("datetime");
+            if (dt) kept.datetime = dt;
+          } else if (tag === "TD" || tag === "TH") {
+            const cs = child.getAttribute("colspan");
+            const rs = child.getAttribute("rowspan");
+            if (cs && /^\d{1,2}$/.test(cs)) kept.colspan = cs;
+            if (rs && /^\d{1,2}$/.test(rs)) kept.rowspan = rs;
+          } else if (tag === "ABBR") {
+            const title = child.getAttribute("title");
+            if (title) kept.title = title;
+          } else if (tag === "DETAILS" && child.hasAttribute("open")) {
+            kept.open = "";
+          }
+
+          for (const attr of Array.from(child.attributes)) {
+            child.removeAttribute(attr.name);
+          }
+          for (const [k, v] of Object.entries(kept)) {
+            child.setAttribute(k, v);
           }
         }
-        if (el.tagName === "A") {
-          el.setAttribute("target", "_blank");
-          el.setAttribute("rel", "noopener noreferrer");
-        }
-        if (el.tagName === "IMG") {
-          el.setAttribute("loading", "lazy");
-          el.setAttribute("referrerpolicy", "no-referrer");
-        }
-        if (el.tagName === "VIDEO") {
-          el.setAttribute("preload", "none");
-          el.setAttribute("referrerpolicy", "no-referrer");
-        }
-      });
+      };
+      walk(doc.body);
       return doc.body.innerHTML;
     } catch {
       return `<p>${esc(rawHtml)}</p>`;
@@ -181,27 +272,79 @@
     return map[st] || { label: st || "未知", cls: "pill-muted", dot: "dot-muted" };
   }
 
+  function extractHostname(rawUrl) {
+    const s = String(rawUrl || "").trim();
+    if (!s) return "";
+    try {
+      return new URL(s.includes("://") ? s : `https://${s}`).hostname.toLowerCase().replace(/\.$/, "");
+    } catch {
+      return "";
+    }
+  }
+
+  function hostMatches(host, domain) {
+    return host === domain || host.endsWith("." + domain);
+  }
+
   function detectSourceBadge(src) {
-    const hay = `${src.url || ""} ${src.recipe_yaml || ""}`.toLowerCase();
     if (src.type === "newsletter") return { txt: "✉", bg: "#4f46e5", isOpt: false };
     if (src.type === "push") return { txt: "⚡", bg: "#0284c7", isOpt: false };
-    if (hay.includes("x.com") || hay.includes("twitter.com") || (hay.includes("social_adapter") && hay.includes("x:"))) {
+    const rawUrl = String(src.url || "").trim().toLowerCase();
+    const host = extractHostname(src.url) || extractHostname(src.site_url);
+    const recipeLow = String(src.recipe_yaml || "").toLowerCase();
+
+    if (
+      rawUrl.startsWith("x://") ||
+      hostMatches(host, "x.com") ||
+      hostMatches(host, "twitter.com") ||
+      hostMatches(host, "fxtwitter.com") ||
+      hostMatches(host, "vxtwitter.com") ||
+      hostMatches(host, "fixupx.com") ||
+      (recipeLow.includes("social_adapter") && /\bplatform\s*:\s*x\b/.test(recipeLow))
+    ) {
       return { txt: "𝕏", bg: "#181c22", isOpt: true };
     }
-    if (hay.includes("mp.weixin.qq.com") || hay.includes("wechat://")) {
+    if (rawUrl.startsWith("wechat://") || host === "mp.weixin.qq.com" || recipeLow.includes("wechat://")) {
       return { txt: "微", bg: "#07b359", isOpt: true };
     }
-    if (hay.includes("xiaohongshu.com")) {
+    if (hostMatches(host, "xiaohongshu.com")) {
       return { txt: "红", bg: "#e8324b", isOpt: true };
     }
-    if (hay.includes("zhihu.com")) {
+    if (hostMatches(host, "zhihu.com")) {
       return { txt: "知", bg: "#006fff", isOpt: true };
     }
-    if (hay.includes("bsky.app")) {
+    if (hostMatches(host, "bsky.app")) {
       return { txt: "🦋", bg: "#0284e8", isOpt: true };
     }
     const ch = (src.name || "R").trim().slice(0, 1).toUpperCase();
     return { txt: ch, bg: "#006fff", isOpt: false };
+  }
+
+  async function downloadOPML() {
+    try {
+      const headers = {};
+      if (state.token) headers["Authorization"] = "Bearer " + state.token;
+      const res = await fetch("/opml.xml", { headers });
+      if (res.status === 401) {
+        openAuthModal("导出 OPML 需要管理员密钥验证，请输入你的管理密钥。");
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "rssbar-subscriptions.opml";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast("已导出 OPML 订阅文件");
+    } catch (e) {
+      toast("导出 OPML 失败：" + e.message);
+    }
   }
 
   function copyText(txt, label) {
@@ -283,12 +426,14 @@
   });
 
   function openModal(title, html) {
+    state.authModalOpen = false;
     $("modal-title").textContent = title;
     $("modal-body").innerHTML = html;
     $("modal-backdrop").classList.remove("hidden");
     document.body.style.overflow = "hidden";
   }
   function closeModal() {
+    state.authModalOpen = false;
     $("modal-backdrop").classList.add("hidden");
     document.body.style.overflow = "";
   }
@@ -301,6 +446,10 @@
   });
 
   function openAuthModal(note = "") {
+    // Prevent concurrent 401 responses from overwriting the auth modal while the user is typing
+    if (state.authModalOpen && !$("modal-backdrop").classList.contains("hidden") && $("m-token")) {
+      return;
+    }
     openModal(
       "管理安全密钥 (Admin Token)",
       `<p class="hint">${esc(note || "填入部署时生成的 RSSBAR_ADMIN_TOKEN（保存在本地浏览器，不会明文暴露）。")}</p>
@@ -310,20 +459,38 @@
          <button id="m-clear-token" class="btn btn-glass" type="button">清除本地缓存</button>
        </div>`
     );
-    $("m-save-token").addEventListener("click", () => {
+    state.authModalOpen = true;
+    const submitToken = () => {
       state.token = $("m-token").value.trim();
       localStorage.setItem("rssbar_admin_token", state.token);
       closeModal();
       bootstrap();
+    };
+    $("m-save-token").addEventListener("click", submitToken);
+    $("m-token").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") submitToken();
     });
     $("m-clear-token").addEventListener("click", () => {
       state.token = "";
+      state.sources = [];
+      state.translators = [];
+      state.logs = [];
+      state.lastDiscover = null;
+      state.rssProbe = null;
+      state.rssBatchParsed = [];
       localStorage.removeItem("rssbar_admin_token");
+      if ($("dock-sources-count")) $("dock-sources-count").textContent = "0";
+      updateTranslateDockBadge();
+      renderSources();
+      renderTranslatorsList();
+      renderTranslateSourcesList();
+      renderLogs();
       closeModal();
-      toast("已清除本地密钥");
+      toast("已清除本地密钥与缓存数据");
     });
   }
   $("btn-auth").addEventListener("click", () => openAuthModal());
+  if ($("btn-export-opml")) $("btn-export-opml").addEventListener("click", downloadOPML);
 
   // Engine Diagnostics Popover Modal
   function openEngineStatusModal() {
@@ -515,6 +682,8 @@
   $("btn-save-source").addEventListener("click", async () => {
     const d = state.lastDiscover;
     if (!d) return;
+    const btn = $("btn-save-source");
+    btn.disabled = true;
     try {
       const res = await api("/api/v1/sources", {
         method: "POST",
@@ -537,6 +706,8 @@
       loadSources();
     } catch (err) {
       toast("保存失败：" + err.message);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -544,6 +715,8 @@
   $("btn-create-nl").addEventListener("click", async () => {
     const name = $("nl-name").value.trim();
     if (!name) return toast("请输入简报名称");
+    const btn = $("btn-create-nl");
+    btn.disabled = true;
     try {
       const res = await api("/api/v1/sources/newsletter", {
         method: "POST",
@@ -562,20 +735,34 @@
       $("btn-copy-nl-addr").addEventListener("click", () => copyText(res.inbound_address, "专属邮箱"));
       $("btn-copy-nl-rss").addEventListener("click", () => copyText(res.feed_urls.rss, " RSS 链接"));
       $("btn-send-test-nl").addEventListener("click", async () => {
-        await api(`/api/v1/sources/${res.source.id}/test-email`, { method: "POST", body: JSON.stringify({}) });
-        toast("测试邮件已入库为 RSS 文章！");
-        loadHealthAndStats();
+        const tb = $("btn-send-test-nl");
+        tb.disabled = true;
+        try {
+          await api(`/api/v1/sources/${res.source.id}/test-email`, { method: "POST", body: JSON.stringify({}) });
+          toast("测试邮件已入库为 RSS 文章！");
+          loadHealthAndStats();
+          loadSources();
+        } catch (err) {
+          toast("发送测试邮件失败：" + err.message);
+        } finally {
+          tb.disabled = false;
+        }
       });
       $("nl-name").value = "";
       loadHealthAndStats();
+      loadSources();
     } catch (err) {
       toast("创建失败：" + err.message);
+    } finally {
+      btn.disabled = false;
     }
   });
 
   $("btn-create-push").addEventListener("click", async () => {
     const name = $("push-name").value.trim();
     if (!name) return toast("请输入推送通道名称");
+    const btn = $("btn-create-push");
+    btn.disabled = true;
     try {
       const res = await api("/api/v1/sources/push", {
         method: "POST",
@@ -595,8 +782,11 @@
       $("btn-copy-push-rss").addEventListener("click", () => copyText(res.feed_urls.rss, " RSS 链接"));
       $("push-name").value = "";
       loadHealthAndStats();
+      loadSources();
     } catch (err) {
       toast("创建失败：" + err.message);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -623,6 +813,7 @@
       $("presets-list").querySelectorAll("[data-preset]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const p = list[Number(btn.dataset.preset)];
+          btn.disabled = true;
           try {
             const created = await api("/api/v1/sources", {
               method: "POST",
@@ -640,8 +831,11 @@
             toast(`已导入「${p.name}」并复制 RSS 链接`);
             copyText(created.feed_urls.rss, " RSS 链接");
             loadHealthAndStats();
+            loadSources();
           } catch (err) {
             toast("导入失败：" + err.message);
+          } finally {
+            btn.disabled = false;
           }
         });
       });
@@ -897,12 +1091,16 @@
 
     // Auto-detect if user pasted a full URL regardless of selected tab!
     if (/^https?:\/\//i.test(raw)) {
-      const u = new URL(raw);
-      if (state.xMode === "profile" || state.xMode === "list") {
-        if (noRt && !u.searchParams.has("exclude_retweets")) u.searchParams.set("exclude_retweets", "1");
-        if (mediaOnly && !u.searchParams.has("media_only")) u.searchParams.set("media_only", "1");
+      try {
+        const u = new URL(raw);
+        if (state.xMode === "profile" || state.xMode === "list") {
+          if (noRt && !u.searchParams.has("exclude_retweets")) u.searchParams.set("exclude_retweets", "1");
+          if (mediaOnly && !u.searchParams.has("media_only")) u.searchParams.set("media_only", "1");
+        }
+        return u.toString();
+      } catch {
+        return "";
       }
-      return u.toString();
     }
 
     if (state.xMode === "list") {
@@ -968,6 +1166,8 @@
     const prev = state.lastXPreview;
     if (!prev || !prev.data) return;
     const d = prev.data;
+    const btn = $("btn-x-confirm-save");
+    if (btn) btn.disabled = true;
     try {
       const created = await api("/api/v1/sources", {
         method: "POST",
@@ -988,8 +1188,11 @@
       $("x-preview-stage").classList.add("hidden");
       loadSocialStatus();
       loadHealthAndStats();
+      loadSources();
     } catch (e) {
       toast("保存失败：" + e.message);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -1057,6 +1260,7 @@
             copyText(c.feed_urls.rss, " RSS 链接");
             loadSocialStatus();
             loadHealthAndStats();
+            loadSources();
           } catch (err) {
             toast("保存失败：" + err.message);
           }
@@ -1081,6 +1285,7 @@
       copyText(created.feed_urls.rss, " RSS 链接");
       loadSocialStatus();
       loadHealthAndStats();
+      loadSources();
     } catch (e) {
       toast("订阅失败：" + e.message);
     }
@@ -1213,7 +1418,7 @@
             <span>⚡ ${esc(humanLevel(s.current_level))}</span>
             <span>⏱ ${s.last_latency_ms || 0}ms</span>
             <span title="${esc(lastTitle)}">🔄 ${esc(pollLabel)}</span>
-            ${nextLabel ? `<span title="${esc(nextTitle)}">⏰ ${esc(nextLabel)}</span>` : ""}
+            ${nextLabel ? `<span title="${esc(nextTitle)}" data-next-fetch-iso="${esc(s.next_fetch_at || "")}" data-next-fetch-en="${s.enabled ? "1" : "0"}" data-next-fetch-st="${esc(s.last_status || "")}">⏰ ${esc(nextLabel)}</span>` : ""}
             ${s.full_text ? `<span>📖 全文</span>` : ""}
           </div>
 
@@ -1260,22 +1465,47 @@
     );
     box.querySelectorAll("[data-test-nl]").forEach((b) =>
       b.addEventListener("click", async () => {
-        await api(`/api/v1/sources/${b.dataset.testNl}/test-email`, { method: "POST", body: JSON.stringify({}) });
-        toast("测试邮件已入库为最新文章！");
-        loadSources();
-        loadHealthAndStats();
+        b.disabled = true;
+        try {
+          await api(`/api/v1/sources/${b.dataset.testNl}/test-email`, { method: "POST", body: JSON.stringify({}) });
+          toast("测试邮件已入库为最新文章！");
+          loadSources();
+          loadHealthAndStats();
+        } catch (e) {
+          toast("测试收信失败：" + e.message);
+        } finally {
+          b.disabled = false;
+        }
       })
     );
     box.querySelectorAll("[data-del]").forEach((b) =>
       b.addEventListener("click", async () => {
         if (!confirm("确认删除此订阅源及其归档内容？")) return;
-        await api(`/api/v1/sources/${b.dataset.del}`, { method: "DELETE" });
-        toast("订阅源已删除");
-        loadSources();
-        loadHealthAndStats();
+        b.disabled = true;
+        try {
+          await api(`/api/v1/sources/${b.dataset.del}`, { method: "DELETE" });
+          toast("订阅源已删除");
+          loadSources();
+          loadHealthAndStats();
+        } catch (e) {
+          toast("删除失败：" + e.message);
+          b.disabled = false;
+        }
       })
     );
   }
+
+  // Keep relative next-fetch countdown labels fresh without full re-render
+  setInterval(() => {
+    document.querySelectorAll("[data-next-fetch-iso]").forEach((el) => {
+      const lbl = formatNextFetch(
+        el.dataset.nextFetchIso,
+        el.dataset.nextFetchEn === "1",
+        el.dataset.nextFetchSt
+      );
+      el.textContent = `⏰ ${lbl}`;
+    });
+  }, 30000);
 
   async function loadSources() {
     try {
@@ -1291,9 +1521,10 @@
   }
 
   $("btn-refresh-sources").addEventListener("click", loadSources);
+  const debouncedRenderSources = debounce(renderSources, 120);
   $("sources-search").addEventListener("input", (e) => {
     state.sourceQuery = e.target.value;
-    renderSources();
+    debouncedRenderSources();
   });
   document.querySelectorAll("[data-sfilter]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1325,26 +1556,39 @@
     $("modal-body").querySelectorAll("[data-mcopy]").forEach((b) => b.addEventListener("click", () => copyText(b.dataset.mcopy, "订阅链接")));
   }
 
-  async function openItemsModal(sourceID) {
+  async function openItemsModal(sourceID, rawMode = false) {
     const src = state.sources.find((x) => x.id === sourceID);
+    const hasTr = Boolean(src && src.translation && src.translation.enabled);
     openModal(`在线阅读 · ${src ? src.name : ""}`, `<div class="empty-state">正在加载已收录内容…</div>`);
     try {
-      const res = await api(`/api/v1/sources/${sourceID}/items?limit=25`);
+      const qs = rawMode ? "limit=25&raw=1" : "limit=25";
+      const res = await api(`/api/v1/sources/${sourceID}/items?${qs}`);
       const items = res.items || [];
+      const toggleBar = hasTr
+        ? `<div class="flex-between mb-16" style="padding:8px 12px;border-radius:var(--radius-md);background:var(--surface-2);border:1px solid var(--border);">
+            <span class="hint-sm" style="margin:0;">当前显示：<strong>${rawMode ? "原始语言（?raw=1）" : src.translation.mode === "translated_only" ? "仅译文" : "双语对照"}</strong></span>
+            <button id="btn-reader-toggle-raw" class="btn btn-sm btn-glass" type="button">${rawMode ? "切换到译文 / 双语" : "查看原文 (?raw=1)"}</button>
+          </div>`
+        : "";
       if (!items.length) {
-        $("modal-body").innerHTML = `<div class="empty-state"><strong>暂无已收录文章</strong><span>可点击卡片上的「立即更新」拉取最新内容</span></div>`;
-        return;
+        $("modal-body").innerHTML = `${toggleBar}<div class="empty-state"><strong>暂无已收录文章</strong><span>可点击卡片上的「立即更新」拉取最新内容</span></div>`;
+      } else {
+        $("modal-body").innerHTML =
+          toggleBar +
+          items
+            .map((it) => {
+              const safeHTML = it.content_html ? sanitizeReaderHTML(it.content_html) : `<p>${esc(it.summary || it.content_text || "")}</p>`;
+              return `<article class="reader-article">
+                <h4><a href="${esc(safeHref(it.canonical_url))}" target="_blank" rel="noopener noreferrer">${esc(it.title)}</a></h4>
+                <div class="hint-sm">${esc(it.author || "")}${it.author ? " · " : ""}${esc(formatRelTime(it.published_at))} · <a href="${esc(safeHref(it.canonical_url))}" target="_blank" rel="noopener noreferrer">查看原文 ↗</a></div>
+                <div class="reader-content">${safeHTML}</div>
+              </article>`;
+            })
+            .join("");
       }
-      $("modal-body").innerHTML = items
-        .map((it) => {
-          const safeHTML = it.content_html ? sanitizeReaderHTML(it.content_html) : `<p>${esc(it.summary || it.content_text || "")}</p>`;
-          return `<article class="reader-article">
-            <h4><a href="${esc(safeHref(it.canonical_url))}" target="_blank" rel="noopener noreferrer">${esc(it.title)}</a></h4>
-            <div class="hint-sm">${esc(it.author || "")}${it.author ? " · " : ""}${esc(formatRelTime(it.published_at))} · <a href="${esc(safeHref(it.canonical_url))}" target="_blank" rel="noopener noreferrer">查看原文 ↗</a></div>
-            <div class="reader-content">${safeHTML}</div>
-          </article>`;
-        })
-        .join("");
+      if ($("btn-reader-toggle-raw")) {
+        $("btn-reader-toggle-raw").addEventListener("click", () => openItemsModal(sourceID, !rawMode));
+      }
     } catch (e) {
       $("modal-body").innerHTML = `<div class="source-err-box">${esc(e.message)}</div>`;
     }
@@ -1406,8 +1650,9 @@
        </div>
        <details class="glass-disclosure mb-16" ${tr.enabled ? "open" : ""}>
          <summary>智能翻译设置（${tr.enabled ? (tr.mode === "translated_only" ? "仅译文" : "双语对照") + " · " + esc(tr.target_lang || "zh-CN") : "未开启"}）</summary>
+         ${!state.translators.length ? `<div class="hint-sm" style="margin:6px 0;color:var(--warn-text);">尚未导入翻译引擎：请先在「智能翻译」中导入 API 或一键启用 Google 免密翻译后再开启。</div>` : ""}
          <div class="switch-group" style="margin:8px 0 10px;">
-           <label class="toggle-pill"><input id="ms-tr-enabled" type="checkbox" ${tr.enabled ? "checked" : ""} /> 为此订阅启用翻译</label>
+           <label class="toggle-pill"><input id="ms-tr-enabled" type="checkbox" ${tr.enabled ? "checked" : ""} ${!state.translators.length && !tr.enabled ? "disabled" : ""} /> 为此订阅启用翻译</label>
            <label class="toggle-pill"><input id="ms-tr-body" type="checkbox" ${tr.translate_body !== false ? "checked" : ""} /> 同时翻译摘要与正文</label>
          </div>
          <div class="tr-form-grid">
@@ -1443,13 +1688,21 @@
       })
     );
     $("ms-save").addEventListener("click", async () => {
+      const nameVal = $("ms-name").value.trim();
+      if (!nameVal) return toast("订阅源名称不能为空");
+      const trOn = $("ms-tr-enabled").checked;
+      if (trOn && !state.translators.length) {
+        return toast("请先在「智能翻译」中导入至少一个翻译引擎");
+      }
+      const saveBtn = $("ms-save");
+      saveBtn.disabled = true;
       try {
         const rawMins = parseInt($("ms-poll").value, 10);
         const mins = Math.max(1, Math.min(1440, isNaN(rawMins) ? 30 : rawMins));
         await api(`/api/v1/sources/${sourceID}`, {
           method: "PUT",
           body: JSON.stringify({
-            name: $("ms-name").value.trim(),
+            name: nameVal,
             egress_profile: $("ms-egress").value.trim() || "direct",
             poll_interval_sec: mins * 60,
             enabled: $("ms-enabled").checked,
@@ -1461,7 +1714,7 @@
         await api(`/api/v1/sources/${sourceID}/translation`, {
           method: "PUT",
           body: JSON.stringify({
-            enabled: $("ms-tr-enabled").checked,
+            enabled: trOn,
             translator_id: $("ms-tr-engine").value,
             target_lang: $("ms-tr-lang").value,
             mode: $("ms-tr-mode").value,
@@ -1473,6 +1726,7 @@
         loadSources();
       } catch (e) {
         toast("保存失败：" + e.message);
+        saveBtn.disabled = false;
       }
     });
     if ($("ms-heal")) {
@@ -1527,6 +1781,8 @@
        <div class="list-stack">${verButtons || "<span class='hint-sm'>暂无历史版本</span>"}</div>`
     );
     $("m-save-recipe").addEventListener("click", async () => {
+      const btn = $("m-save-recipe");
+      btn.disabled = true;
       try {
         const res = await api(`/api/v1/sources/${sourceID}/recipe`, {
           method: "PUT",
@@ -1537,15 +1793,22 @@
         loadSources();
       } catch (e) {
         toast("YAML 格式有误：" + e.message);
+        btn.disabled = false;
       }
     });
     $("modal-body").querySelectorAll("[data-rb]").forEach((btn) =>
       btn.addEventListener("click", async () => {
         const v = btn.dataset.rb;
-        await api(`/api/v1/sources/${sourceID}/recipes/${v}/rollback`, { method: "POST" });
-        toast(`已回滚至规则 v${v}`);
-        closeModal();
-        loadSources();
+        btn.disabled = true;
+        try {
+          await api(`/api/v1/sources/${sourceID}/recipes/${v}/rollback`, { method: "POST" });
+          toast(`已回滚至规则 v${v}`);
+          closeModal();
+          loadSources();
+        } catch (e) {
+          toast("回滚失败：" + e.message);
+          btn.disabled = false;
+        }
       })
     );
   }
@@ -1788,9 +2051,15 @@
     );
     box.querySelectorAll("[data-tr-def-id]").forEach((btn) =>
       btn.addEventListener("click", async () => {
-        await api(`/api/v1/translators/${btn.dataset.trDefId}/default`, { method: "POST" });
-        toast("已切换默认翻译引擎");
-        await loadTranslationWorkspace();
+        btn.disabled = true;
+        try {
+          await api(`/api/v1/translators/${btn.dataset.trDefId}/default`, { method: "POST" });
+          toast("已切换默认翻译引擎");
+          await loadTranslationWorkspace();
+        } catch (e) {
+          toast("切换失败：" + e.message);
+          btn.disabled = false;
+        }
       })
     );
     box.querySelectorAll("[data-tr-edit-id]").forEach((btn) =>
@@ -1802,9 +2071,15 @@
     box.querySelectorAll("[data-tr-del-id]").forEach((btn) =>
       btn.addEventListener("click", async () => {
         if (!confirm("确认移除此翻译引擎配置？")) return;
-        await api(`/api/v1/translators/${btn.dataset.trDelId}`, { method: "DELETE" });
-        toast("已删除翻译引擎");
-        await loadTranslationWorkspace();
+        btn.disabled = true;
+        try {
+          await api(`/api/v1/translators/${btn.dataset.trDelId}`, { method: "DELETE" });
+          toast("已删除翻译引擎");
+          await loadTranslationWorkspace();
+        } catch (e) {
+          toast("删除失败：" + e.message);
+          btn.disabled = false;
+        }
       })
     );
   }
@@ -1853,6 +2128,7 @@
           translate_body: true,
         };
         const isOn = Boolean(tr.enabled);
+        const isBusy = state.translatingSourceIds.has(s.id);
         const mode = tr.mode === "translated_only" ? "translated_only" : "bilingual";
         const rssUrl = `${state.publicURL}/feeds/${s.slug}.xml`;
         return `<div class="tr-source-row ${isOn ? "tr-enabled" : ""}" data-tr-src-row="${esc(s.id)}">
@@ -1894,7 +2170,7 @@
             </select>
 
             <div class="btn-row" style="margin-left:auto;">
-              <button class="btn btn-sm btn-primary" data-tr-run-now="${esc(s.id)}" type="button" ${!isOn ? "disabled" : ""}>立即翻译</button>
+              <button class="btn btn-sm btn-primary" data-tr-run-now="${esc(s.id)}" type="button" ${!isOn || isBusy ? "disabled" : ""}>${isBusy ? "翻译中…" : "立即翻译"}</button>
               <button class="btn btn-sm btn-glass" data-tr-read="${esc(s.id)}" type="button">在线阅读</button>
               <button class="btn btn-sm btn-glass" data-tr-copy="${esc(rssUrl)}" type="button">复制 RSS</button>
             </div>
@@ -1954,6 +2230,8 @@
     box.querySelectorAll("[data-tr-run-now]").forEach((btn) =>
       btn.addEventListener("click", async () => {
         const sid = btn.dataset.trRunNow;
+        if (state.translatingSourceIds.has(sid)) return;
+        state.translatingSourceIds.add(sid);
         btn.disabled = true;
         btn.textContent = "翻译中…";
         try {
@@ -1969,8 +2247,8 @@
         } catch (e) {
           toast("翻译失败：" + e.message);
         } finally {
-          btn.disabled = false;
-          btn.textContent = "立即翻译";
+          state.translatingSourceIds.delete(sid);
+          renderTranslateSourcesList();
         }
       })
     );
@@ -2050,6 +2328,8 @@
   $("btn-tr-save").addEventListener("click", async () => {
     const name = $("tr-name").value.trim();
     if (!name) return toast("请为翻译引擎起一个名称");
+    const btn = $("btn-tr-save");
+    btn.disabled = true;
     try {
       await api("/api/v1/translators", {
         method: "POST",
@@ -2071,15 +2351,18 @@
       await loadTranslationWorkspace();
     } catch (e) {
       toast("保存失败：" + e.message);
+    } finally {
+      btn.disabled = false;
     }
   });
 
   $("btn-tr-cancel-edit").addEventListener("click", resetTranslatorForm);
   $("btn-refresh-translators").addEventListener("click", loadTranslationWorkspace);
   $("btn-refresh-tr-sources").addEventListener("click", loadTranslationWorkspace);
+  const debouncedRenderTrSources = debounce(renderTranslateSourcesList, 120);
   $("tr-sources-search").addEventListener("input", (e) => {
     state.trSourceQuery = e.target.value;
-    renderTranslateSourcesList();
+    debouncedRenderTrSources();
   });
   document.querySelectorAll("[data-tr-sfilter]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2095,10 +2378,9 @@
   // ============================================================================
   async function loadSourcesForPicker() {
     try {
-      if (!state.sources.length) {
-        const res = await api("/api/v1/sources");
-        state.sources = res.sources || [];
-      }
+      const res = await api("/api/v1/sources");
+      state.sources = res.sources || [];
+      $("dock-sources-count").textContent = state.sources.length;
       const box = $("vf-source-picker");
       if (!state.sources.length) {
         box.innerHTML = `<span class="hint-sm">暂无可选订阅源（保存后默认汇总全部未来订阅）</span>`;
@@ -2145,10 +2427,17 @@
       );
       $("vfeeds-list").querySelectorAll("[data-vdel]").forEach((b) =>
         b.addEventListener("click", async () => {
-          await api(`/api/v1/vfeeds/${b.dataset.vdel}`, { method: "DELETE" });
-          toast("合集已删除");
-          loadVirtualFeeds();
-          loadHealthAndStats();
+          if (!confirm("确认删除此精选合集？")) return;
+          b.disabled = true;
+          try {
+            await api(`/api/v1/vfeeds/${b.dataset.vdel}`, { method: "DELETE" });
+            toast("合集已删除");
+            loadVirtualFeeds();
+            loadHealthAndStats();
+          } catch (e) {
+            toast("删除失败：" + e.message);
+            b.disabled = false;
+          }
         })
       );
     } catch {}
@@ -2158,6 +2447,8 @@
   $("btn-create-vf").addEventListener("click", async () => {
     const name = $("vf-name").value.trim();
     if (!name) return toast("请给合集起一个名字");
+    const btn = $("btn-create-vf");
+    btn.disabled = true;
     const splitCSV = (s) => s.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
     const chosenIds = Array.from($("vf-source-picker").querySelectorAll("input:checked")).map((el) => el.value);
     try {
@@ -2181,6 +2472,8 @@
       loadHealthAndStats();
     } catch (e) {
       toast("创建失败：" + e.message);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -2256,10 +2549,16 @@
       $("creds-list").querySelectorAll("[data-cdel]").forEach((b) =>
         b.addEventListener("click", async () => {
           if (!confirm("确认移除此域名的加密凭据？")) return;
-          await api(`/api/v1/credentials/${b.dataset.cdel}`, { method: "DELETE" });
-          toast("已移除凭据");
-          loadCredentials();
-          loadSocialStatus();
+          b.disabled = true;
+          try {
+            await api(`/api/v1/credentials/${b.dataset.cdel}`, { method: "DELETE" });
+            toast("已移除凭据");
+            loadCredentials();
+            loadSocialStatus();
+          } catch (e) {
+            toast("移除失败：" + e.message);
+            b.disabled = false;
+          }
         })
       );
     } catch {}
@@ -2281,7 +2580,7 @@
     } else if (state.vaultPlat === "mp.weixin.qq.com") {
       const wt = $("cred-wx-token").value.trim();
       if (wt) headersObj["X-WeChat-Token"] = wt;
-    } else {
+    } else if (state.vaultPlat === "custom") {
       const rawHdr = $("cred-headers").value.trim();
       if (rawHdr) {
         try {
@@ -2292,6 +2591,8 @@
       }
     }
 
+    const btn = $("btn-save-cred");
+    btn.disabled = true;
     try {
       const res = await api("/api/v1/credentials", {
         method: "POST",
@@ -2316,6 +2617,8 @@
       loadSocialStatus();
     } catch (e) {
       toast("保存失败：" + e.message);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -2481,8 +2784,13 @@
     recipeYAML: "",
     rssXML: "",
     previewTab: "cards",
+    mobilePane: "canvas",
     previewTimer: null,
     previewSeq: 0,
+    previewAbort: null,
+    snapshotSeq: 0,
+    snapshotAbort: null,
+    lateTimers: [],
     repaintTimer: null,
     hoverRaf: 0,
     hoverTarget: null,
@@ -2960,62 +3268,91 @@
     const root = vsEnsureOverlayRoot(doc);
     if (!root) return;
 
-    // Preserve active hover elements while repainting selection boxes
-    root.querySelectorAll(".rssbar-ov-item, .rssbar-ov-field").forEach((n) => n.remove());
-    if (!vs.itemSelector) return;
+    if (!vs.itemSelector) {
+      root.querySelectorAll(".rssbar-ov-item, .rssbar-ov-field").forEach((n) => n.remove());
+      return;
+    }
 
+    // Phase 1: Batch all layout reads (getBoundingClientRect) BEFORE any DOM mutations to avoid layout thrashing
+    const scrollX = win.scrollX;
+    const scrollY = win.scrollY;
     const cards = vsSafeQueryAll(doc, vs.itemSelector);
     const maxBoxes = Math.min(cards.length, 60);
+    const activeFieldNames = ["title", "summary", "image", "published_at", "author", "link"].filter((fname) => {
+      const rule = vs.fields[fname];
+      if (!rule || !rule.path) return false;
+      if (fname === "link" && vs.fields.title && rule.path === vs.fields.title.path && !vs.linkManual) return false;
+      return true;
+    });
 
+    const measurements = [];
     for (let i = 0; i < maxBoxes; i++) {
       const card = cards[i];
       const rect = card.getBoundingClientRect();
       if (rect.width < 4 || rect.height < 4) continue;
-
-      const box = doc.createElement("div");
-      box.className = "rssbar-ov-box rssbar-ov-item";
-      box.style.left = `${rect.left + win.scrollX - 2}px`;
-      box.style.top = `${rect.top + win.scrollY - 2}px`;
-      box.style.width = `${rect.width + 4}px`;
-      box.style.height = `${rect.height + 4}px`;
-
-      const badge = doc.createElement("span");
-      badge.className = "rssbar-ov-item-badge";
-      badge.textContent = `#${i + 1}`;
-      box.appendChild(badge);
-      root.appendChild(box);
-
-      // Paint each selected field inside this card
-      for (const fname of ["title", "summary", "image", "published_at", "author", "link"]) {
-        const rule = vs.fields[fname];
-        if (!rule || !rule.path) continue;
-        // Skip duplicate box if link selector is identical to title selector
-        if (fname === "link" && vs.fields.title && rule.path === vs.fields.title.path && !vs.linkManual) continue;
-        const fEl = vsSafeQueryOne(card, rule.path);
+      const fieldRects = [];
+      for (const fname of activeFieldNames) {
+        const fEl = vsSafeQueryOne(card, vs.fields[fname].path);
         if (!fEl || !fEl.getBoundingClientRect) continue;
         const fr = fEl.getBoundingClientRect();
         if (fr.width < 2 || fr.height < 2) continue;
+        fieldRects.push({
+          fname,
+          left: fr.left + scrollX - 1,
+          top: fr.top + scrollY - 1,
+          width: fr.width + 2,
+          height: fr.height + 2,
+        });
+      }
+      measurements.push({
+        idx: i,
+        left: rect.left + scrollX - 2,
+        top: rect.top + scrollY - 2,
+        width: rect.width + 4,
+        height: rect.height + 4,
+        fields: fieldRects,
+      });
+    }
 
-        const meta = VS_FIELD_META[fname];
+    // Phase 2: Single batched DOM write via DocumentFragment
+    root.querySelectorAll(".rssbar-ov-item, .rssbar-ov-field").forEach((n) => n.remove());
+    const frag = doc.createDocumentFragment();
+    for (const m of measurements) {
+      const box = doc.createElement("div");
+      box.className = "rssbar-ov-box rssbar-ov-item";
+      box.style.left = `${m.left}px`;
+      box.style.top = `${m.top}px`;
+      box.style.width = `${m.width}px`;
+      box.style.height = `${m.height}px`;
+
+      const badge = doc.createElement("span");
+      badge.className = "rssbar-ov-item-badge";
+      badge.textContent = `#${m.idx + 1}`;
+      box.appendChild(badge);
+      frag.appendChild(box);
+
+      for (const fr of m.fields) {
+        const meta = VS_FIELD_META[fr.fname];
         const fbox = doc.createElement("div");
         fbox.className = "rssbar-ov-box rssbar-ov-field";
-        fbox.style.left = `${fr.left + win.scrollX - 1}px`;
-        fbox.style.top = `${fr.top + win.scrollY - 1}px`;
-        fbox.style.width = `${fr.width + 2}px`;
-        fbox.style.height = `${fr.height + 2}px`;
+        fbox.style.left = `${fr.left}px`;
+        fbox.style.top = `${fr.top}px`;
+        fbox.style.width = `${fr.width}px`;
+        fbox.style.height = `${fr.height}px`;
         fbox.style.borderColor = meta.color;
         fbox.style.backgroundColor = meta.bg;
 
-        if (i < 3) {
+        if (m.idx < 3) {
           const ftag = doc.createElement("span");
           ftag.className = "rssbar-ov-field-tag";
           ftag.style.backgroundColor = meta.color;
           ftag.textContent = meta.label;
           fbox.appendChild(ftag);
         }
-        root.appendChild(fbox);
+        frag.appendChild(fbox);
       }
     }
+    root.appendChild(frag);
   }
 
   function vsScheduleRepaint() {
@@ -3067,8 +3404,9 @@
     $("vs-sel-date").value = (vs.fields.published_at && vs.fields.published_at.path) || "";
     $("vs-sel-author").value = (vs.fields.author && vs.fields.author.path) || "";
 
-    // Confirm button state
+    // Confirm button state + mobile preview badge
     const validCount = vs.items.length;
+    if ($("vs-mobile-preview-badge")) $("vs-mobile-preview-badge").textContent = validCount;
     $("btn-vs-confirm").disabled = validCount === 0;
     $("vs-confirm-label").textContent =
       validCount > 0 ? `确认生成 RSS 订阅（${validCount} 条）` : "请先在左侧点选条目";
@@ -3142,12 +3480,20 @@
     }
 
     const runServer = async () => {
+      if (vs.previewAbort) {
+        try {
+          vs.previewAbort.abort();
+        } catch {}
+      }
+      const ctrl = new AbortController();
+      vs.previewAbort = ctrl;
       const seq = ++vs.previewSeq;
       $("vs-sync-pill").textContent = "服务端校验中…";
       $("vs-sync-pill").className = "pill pill-info";
       try {
         const res = await api("/api/v1/visual/preview", {
           method: "POST",
+          signal: ctrl.signal,
           body: JSON.stringify({
             session_id: vs.sessionId,
             url: vs.url,
@@ -3160,10 +3506,14 @@
             max_items: 30,
           }),
         });
-        if (seq !== vs.previewSeq) return;
+        if (!vs.open || seq !== vs.previewSeq) return;
         if (!res.ok) {
+          vs.items = [];
+          vs.recipeYAML = "";
+          vs.rssXML = "";
           $("vs-sync-pill").textContent = "校验异常";
           $("vs-sync-pill").className = "pill pill-err";
+          vsRenderPreviewSidebar();
           toast(res.error || "规则校验失败");
           return;
         }
@@ -3181,9 +3531,13 @@
         $("vs-sync-pill").className = vs.items.length ? "pill pill-ok" : "pill pill-warn";
         vsRenderPreviewSidebar();
       } catch (e) {
-        if (seq !== vs.previewSeq) return;
+        if ((e && e.name === "AbortError") || !vs.open || seq !== vs.previewSeq) return;
+        vs.items = [];
+        vs.recipeYAML = "";
+        vs.rssXML = "";
         $("vs-sync-pill").textContent = "校验失败";
         $("vs-sync-pill").className = "pill pill-err";
+        vsRenderPreviewSidebar();
       }
     };
 
@@ -3429,10 +3783,26 @@
     win.addEventListener("resize", vsScheduleRepaint, { passive: true });
     doc.addEventListener("load", vsScheduleRepaint, true);
 
-    // Repaint once late stylesheets/fonts settle
-    setTimeout(vsPaintOverlays, 180);
-    setTimeout(vsPaintOverlays, 700);
-    setTimeout(vsPaintOverlays, 1600);
+    // Repaint once late stylesheets/fonts settle (tracked so closeVisualStudio clears them)
+    vs.lateTimers.forEach((t) => clearTimeout(t));
+    vs.lateTimers = [
+      setTimeout(vsPaintOverlays, 180),
+      setTimeout(vsPaintOverlays, 700),
+      setTimeout(vsPaintOverlays, 1600),
+    ];
+  }
+
+  function vsSetMobilePane(pane) {
+    vs.mobilePane = pane === "preview" ? "preview" : "canvas";
+    const ws = $("vs-workspace");
+    if (ws) {
+      ws.classList.toggle("vs-mobile-canvas", vs.mobilePane === "canvas");
+      ws.classList.toggle("vs-mobile-preview", vs.mobilePane === "preview");
+    }
+    document.querySelectorAll("[data-vs-mpane]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.vsMpane === vs.mobilePane);
+    });
+    if (vs.mobilePane === "canvas") vsScheduleRepaint();
   }
 
   function vsSetActiveField(field) {
@@ -3451,6 +3821,14 @@
   }
 
   function vsResetSelection() {
+    clearTimeout(vs.previewTimer);
+    vs.previewSeq++;
+    if (vs.previewAbort) {
+      try {
+        vs.previewAbort.abort();
+      } catch {}
+      vs.previewAbort = null;
+    }
     vs.itemSelector = "";
     vs.fields = {};
     vs.linkManual = false;
@@ -3473,9 +3851,23 @@
     if (!url) return toast("请先输入想要可视化自定义订阅的网页链接");
     if (!/^https?:\/\//i.test(url)) url = "https://" + url;
 
+    if (vs.snapshotAbort) {
+      try {
+        vs.snapshotAbort.abort();
+      } catch {}
+    }
+    vs.lateTimers.forEach((t) => clearTimeout(t));
+    vs.lateTimers = [];
+
+    const snapCtrl = new AbortController();
+    vs.snapshotAbort = snapCtrl;
+    const snapSeq = ++vs.snapshotSeq;
+
     vs.open = true;
     vs.url = url;
+    vs.suggested = null;
     vsResetSelection();
+    vsSetMobilePane("canvas");
     $("visual-studio").classList.remove("hidden");
     document.body.style.overflow = "hidden";
     $("vs-url-input").value = url;
@@ -3484,13 +3876,17 @@
     $("vs-error-state").classList.add("hidden");
     $("vs-loading").classList.remove("hidden");
     $("vs-loading-text").textContent = `正在安全抓取并构建可视化画布：${url}`;
-    $("vs-iframe").removeAttribute("src");
+    const iframeEl = $("vs-iframe");
+    iframeEl.onload = null;
+    iframeEl.src = "about:blank";
 
     try {
       const res = await api("/api/v1/visual/snapshot", {
         method: "POST",
+        signal: snapCtrl.signal,
         body: JSON.stringify({ url, auto_suggest: true }),
       });
+      if (!vs.open || snapSeq !== vs.snapshotSeq) return;
 
       if (!res.ok) {
         $("vs-loading").classList.add("hidden");
@@ -3535,6 +3931,7 @@
 
       const iframe = $("vs-iframe");
       iframe.onload = () => {
+        if (!vs.open || snapSeq !== vs.snapshotSeq) return;
         $("vs-loading").classList.add("hidden");
         vsBindIframeDocument();
         // If auto-suggestion found clean items, pre-populate visual boxes so user immediately sees results and can tweak!
@@ -3546,6 +3943,7 @@
       };
       iframe.src = res.frame_url;
     } catch (e) {
+      if ((e && e.name === "AbortError") || !vs.open || snapSeq !== vs.snapshotSeq) return;
       $("vs-loading").classList.add("hidden");
       $("vs-error-state").classList.remove("hidden");
       $("vs-error-state").innerHTML = `
@@ -3558,10 +3956,35 @@
 
   function closeVisualStudio() {
     vs.open = false;
+    vs.snapshotSeq++;
+    vs.previewSeq++;
+    if (vs.snapshotAbort) {
+      try {
+        vs.snapshotAbort.abort();
+      } catch {}
+      vs.snapshotAbort = null;
+    }
+    if (vs.previewAbort) {
+      try {
+        vs.previewAbort.abort();
+      } catch {}
+      vs.previewAbort = null;
+    }
     clearTimeout(vs.previewTimer);
     clearTimeout(vs.repaintTimer);
+    if (vs.hoverRaf) cancelAnimationFrame(vs.hoverRaf);
+    vs.hoverRaf = 0;
+    vs.lateTimers.forEach((t) => clearTimeout(t));
+    vs.lateTimers = [];
+    vs.anchorElement = null;
+    vs.containerChain = [];
+    vs.hoverTarget = null;
     $("visual-studio").classList.add("hidden");
-    $("vs-iframe").removeAttribute("src");
+    const iframe = $("vs-iframe");
+    if (iframe) {
+      iframe.onload = null;
+      iframe.src = "about:blank";
+    }
     document.body.style.overflow = "";
   }
 
@@ -3667,6 +4090,9 @@
 
   document.querySelectorAll("[data-vs-ptab]").forEach((btn) => {
     btn.addEventListener("click", () => vsSetPreviewTab(btn.dataset.vsPtab));
+  });
+  document.querySelectorAll("[data-vs-mpane]").forEach((btn) => {
+    btn.addEventListener("click", () => vsSetMobilePane(btn.dataset.vsMpane));
   });
 
   $("btn-vs-apply-selectors").addEventListener("click", () => {
@@ -3819,8 +4245,10 @@
   function updateRSSSlugPreview() {
     const box = $("rss-imp-slug-preview");
     if (!box) return;
-    const rawSlug = ($("rss-imp-slug").value || "").trim() || makeClientSlug($("rss-imp-name").value) || (state.rssProbe && state.rssProbe.suggested_slug) || "my-feed";
-    const clean = makeClientSlug(rawSlug) || "my-feed";
+    const manualSlug = makeClientSlug($("rss-imp-slug").value);
+    const titleSlug = makeClientSlug($("rss-imp-name").value);
+    const serverSlug = makeClientSlug(state.rssProbe && state.rssProbe.suggested_slug);
+    const clean = manualSlug || titleSlug || serverSlug || "feed-自动生成";
     const base = String(state.publicURL || window.location.origin).replace(/\/+$/, "");
     box.innerHTML = `<span>新 RSS 订阅链接预览：</span><code>${esc(`${base}/feeds/${clean}.xml`)}</code><span class="hint-sm" style="margin:0;">（同时自动提供 .atom 与 .json 格式）</span>`;
   }
@@ -4137,37 +4565,54 @@
 
     const btn = $("btn-rss-batch-submit");
     btn.disabled = true;
-    btn.textContent = `正在批量导入 ${selected.length} 个 RSS 源…`;
+    const CHUNK_SIZE = 100;
+    const totalChunks = Math.ceil(selected.length / CHUNK_SIZE);
+    const agg = { imported: 0, skipped: 0, failed: 0, translation_queued: 0, results: [] };
     try {
-      const res = await api("/api/v1/rss/import/batch", {
-        method: "POST",
-        body: JSON.stringify({
-          feeds: selected.map((f) => ({
-            url: f.url,
-            name: f.name,
-            site_url: f.site_url || "",
-            description: f.description || "",
-            category: f.category || "",
-          })),
-          skip_existing: $("rss-batch-skip-dup").checked,
-          full_text: $("rss-batch-fulltext").checked,
-          proxy_media: $("rss-batch-proxy").checked,
-          translation: trEnabled
-            ? {
-                enabled: true,
-                translator_id: $("rss-batch-tr-engine").value,
-                target_lang: $("rss-batch-tr-lang").value || "zh-CN",
-                mode: state.rssBatchTrMode,
-                translate_body: $("rss-batch-tr-scope").value === "1",
-                translate_now: true,
-              }
-            : { enabled: false },
-        }),
-      });
+      const trPayload = trEnabled
+        ? {
+            enabled: true,
+            translator_id: $("rss-batch-tr-engine").value,
+            target_lang: $("rss-batch-tr-lang").value || "zh-CN",
+            mode: state.rssBatchTrMode,
+            translate_body: $("rss-batch-tr-scope").value === "1",
+            translate_now: true,
+          }
+        : { enabled: false };
+
+      for (let i = 0; i < selected.length; i += CHUNK_SIZE) {
+        const chunkIdx = Math.floor(i / CHUNK_SIZE) + 1;
+        const slice = selected.slice(i, i + CHUNK_SIZE);
+        btn.textContent =
+          totalChunks > 1
+            ? `正在批量导入第 ${chunkIdx}/${totalChunks} 批（共 ${selected.length} 个）…`
+            : `正在批量导入 ${selected.length} 个 RSS 源…`;
+        const res = await api("/api/v1/rss/import/batch", {
+          method: "POST",
+          body: JSON.stringify({
+            feeds: slice.map((f) => ({
+              url: f.url,
+              name: f.name,
+              site_url: f.site_url || "",
+              description: f.description || "",
+              category: f.category || "",
+            })),
+            skip_existing: $("rss-batch-skip-dup").checked,
+            full_text: $("rss-batch-fulltext").checked,
+            proxy_media: $("rss-batch-proxy").checked,
+            translation: trPayload,
+          }),
+        });
+        agg.imported += res.imported || 0;
+        agg.skipped += res.skipped || 0;
+        agg.failed += res.failed || 0;
+        agg.translation_queued += res.translation_queued || 0;
+        if (Array.isArray(res.results)) agg.results.push(...res.results);
+      }
 
       const box = $("rss-batch-results");
       box.classList.remove("hidden");
-      const rowsHTML = (res.results || [])
+      const rowsHTML = agg.results
         .map((r) => {
           const stPill =
             r.status === "imported"
@@ -4191,19 +4636,22 @@
         <div class="flex-between mb-16">
           <div class="btn-row">
             <strong>批量导入完成</strong>
-            <span class="pill pill-ok">成功 ${res.imported}</span>
-            ${res.skipped ? `<span class="pill pill-warn">跳过 ${res.skipped}</span>` : ""}
-            ${res.failed ? `<span class="pill pill-err">失败 ${res.failed}</span>` : ""}
-            ${res.translation_queued ? `<span class="pill pill-info">已为 ${res.translation_queued} 个源启动后台自动翻译</span>` : ""}
+            <span class="pill pill-ok">成功 ${agg.imported}</span>
+            ${agg.skipped ? `<span class="pill pill-warn">跳过 ${agg.skipped}</span>` : ""}
+            ${agg.failed ? `<span class="pill pill-err">失败 ${agg.failed}</span>` : ""}
+            ${agg.translation_queued ? `<span class="pill pill-info">已为 ${agg.translation_queued} 个源启动后台自动翻译</span>` : ""}
           </div>
-          <a class="btn btn-sm btn-primary" href="/opml.xml" target="_blank" rel="noopener noreferrer">导出全部新链接 OPML</a>
+          <button class="btn btn-sm btn-primary" id="btn-batch-export-opml" type="button">导出全部新链接 OPML</button>
         </div>
         <div class="rss-batch-list">${rowsHTML}</div>
       `;
+      if ($("btn-batch-export-opml")) {
+        $("btn-batch-export-opml").addEventListener("click", downloadOPML);
+      }
       box.querySelectorAll("[data-batch-new-copy]").forEach((b) =>
         b.addEventListener("click", () => copyText(b.dataset.batchNewCopy, " 新 RSS 链接"))
       );
-      toast(`批量导入完成：成功 ${res.imported} 个，跳过 ${res.skipped} 个${res.failed ? `，失败 ${res.failed} 个` : ""}`);
+      toast(`批量导入完成：成功 ${agg.imported} 个，跳过 ${agg.skipped} 个${agg.failed ? `，失败 ${agg.failed} 个` : ""}`);
       loadHealthAndStats();
       loadSources();
     } catch (e) {

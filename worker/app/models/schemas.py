@@ -26,13 +26,13 @@ class WorkerItem(BaseModel):
 
 
 class FetchRequest(BaseModel):
-    url: str
-    recipe_yaml: str = ""
-    etag: str = ""
-    last_modified: str = ""
+    url: str = Field(..., max_length=4096)
+    recipe_yaml: str = Field(default="", max_length=262_144)
+    etag: str = Field(default="", max_length=512)
+    last_modified: str = Field(default="", max_length=256)
     full_text: bool = False
     credentials: Optional[CredentialPayload] = None
-    proxy_url: str = ""
+    proxy_url: str = Field(default="", max_length=1024)
 
 
 class FetchResponse(BaseModel):
@@ -49,16 +49,16 @@ class FetchResponse(BaseModel):
 
 
 class DiscoverRequest(BaseModel):
-    url: str
-    hint: str = ""
-    min_level: str = "auto"
+    url: str = Field(..., max_length=4096)
+    hint: str = Field(default="", max_length=1024)
+    min_level: str = Field(default="auto", max_length=16)
     full_text: bool = False
     proxy_media: bool = True
     credentials: Optional[CredentialPayload] = None
-    proxy_url: str = ""
-    prefetched_html: str = ""
-    prefetched_final_url: str = ""
-    prefetched_content_type: str = ""
+    proxy_url: str = Field(default="", max_length=1024)
+    prefetched_html: str = Field(default="", max_length=4_000_000)
+    prefetched_final_url: str = Field(default="", max_length=4096)
+    prefetched_content_type: str = Field(default="", max_length=256)
 
 
 class DiscoverResponse(BaseModel):
@@ -76,11 +76,11 @@ class DiscoverResponse(BaseModel):
 
 
 class HealRequest(BaseModel):
-    url: str
-    old_recipe_yaml: str
-    failure_reason: str = ""
+    url: str = Field(..., max_length=4096)
+    old_recipe_yaml: str = Field(..., max_length=262_144)
+    failure_reason: str = Field(default="", max_length=2048)
     credentials: Optional[CredentialPayload] = None
-    proxy_url: str = ""
+    proxy_url: str = Field(default="", max_length=1024)
 
 
 class HealResponse(BaseModel):
@@ -94,9 +94,9 @@ class HealResponse(BaseModel):
 
 
 class FullTextRequest(BaseModel):
-    url: str
+    url: str = Field(..., max_length=4096)
     credentials: Optional[CredentialPayload] = None
-    proxy_url: str = ""
+    proxy_url: str = Field(default="", max_length=1024)
 
 
 class FullTextResponse(BaseModel):
@@ -112,9 +112,9 @@ class FullTextResponse(BaseModel):
 
 
 class BatchFullTextRequest(BaseModel):
-    urls: list[str]
+    urls: list[str] = Field(..., max_length=15)
     credentials: Optional[CredentialPayload] = None
-    proxy_url: str = ""
+    proxy_url: str = Field(default="", max_length=1024)
     max_concurrency: int = 5
 
 
@@ -129,10 +129,10 @@ class WeChatSearchRequest(BaseModel):
 
 
 class VisualSnapshotRequest(BaseModel):
-    url: str
-    min_level: str = "L1"
+    url: str = Field(..., max_length=4096)
+    min_level: str = Field(default="L1", max_length=16)
     credentials: Optional[CredentialPayload] = None
-    proxy_url: str = ""
+    proxy_url: str = Field(default="", max_length=1024)
     auto_suggest: bool = True
 
 
@@ -156,19 +156,19 @@ class VisualSnapshotResponse(BaseModel):
 
 
 class VisualExtractRequest(BaseModel):
-    url: str
-    final_url: str = ""
-    raw_html: str = ""
-    name: str = ""
-    description: str = ""
-    level_used: str = "L1"
-    item_selector: str
+    url: str = Field(..., max_length=4096)
+    final_url: str = Field(default="", max_length=4096)
+    raw_html: str = Field(default="", max_length=4_000_000)
+    name: str = Field(default="", max_length=256)
+    description: str = Field(default="", max_length=2048)
+    level_used: str = Field(default="L1", max_length=16)
+    item_selector: str = Field(..., max_length=1024)
     fields: dict[str, dict[str, str]] = Field(default_factory=dict)
     full_text: bool = False
     proxy_media: bool = True
     max_items: int = 30
     credentials: Optional[CredentialPayload] = None
-    proxy_url: str = ""
+    proxy_url: str = Field(default="", max_length=1024)
 
 
 class VisualExtractResponse(BaseModel):

@@ -21,13 +21,24 @@ from app.extractors.adaptive import (
 )
 from app.fetchers.http_tls import FetchedPage
 from app.models.schemas import WorkerItem
+from app.netutil import validate_public_http_url  # re-exported for callers & tests
 
 logger = logging.getLogger("rssbar.extractor.visual")
 
-_STRIP_TAGS = ("script", "iframe", "frame", "frameset", "object", "embed", "applet", "base", "portal")
+_STRIP_TAGS = (
+    "script", "iframe", "frame", "frameset", "object", "embed", "applet", "base", "portal",
+    "animate", "animatetransform", "animatemotion", "set", "use", "foreignobject",
+)
 _CSS_URL_RE = re.compile(r"""url\(\s*(['"]?)([^'")]+)\1\s*\)""", re.I)
 _CSS_IMPORT_RE = re.compile(r"""@import\s+(?:url\(\s*)?['"]([^'"]+)['"]\s*\)?""", re.I)
-_DANGEROUS_PROTO_RE = re.compile(r"^\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:", re.I)
+_CTRL_SPACE_RE = re.compile(r"[\x00-\x20]+")
+_DANGEROUS_PROTO_RE = re.compile(r"^(?:javascript|vbscript|data\s*:\s*text/html|data\s*:\s*application/xhtml)", re.I)
+_STYLE_CLOSE_RE = re.compile(r"</style", re.I)
+
+
+def _is_dangerous_proto(val: str) -> bool:
+    norm = _CTRL_SPACE_RE.sub("", val or "")
+    return bool(_DANGEROUS_PROTO_RE.match(norm))
 
 VISUAL_OVERLAY_BASE_CSS = """
 html, body {
@@ -119,111 +130,28 @@ a, button, input, select, textarea, summary, label {
 """
 
 
-_BLOCKED_V4_NETS = (
-    ipaddress.IPv4Network("0.0.0.0/8"),
-    ipaddress.IPv4Network("10.0.0.0/8"),
-    ipaddress.IPv4Network("100.64.0.0/10"),
-    ipaddress.IPv4Network("127.0.0.0/8"),
-    ipaddress.IPv4Network("169.254.0.0/16"),
-    ipaddress.IPv4Network("172.16.0.0/12"),
-    ipaddress.IPv4Network("192.168.0.0/16"),
-    ipaddress.IPv4Network("224.0.0.0/4"),
-    ipaddress.IPv4Network("240.0.0.0/4"),
-)
-_BLOCKED_V6_NETS = (
-    ipaddress.IPv6Network("::/128"),
-    ipaddress.IPv6Network("::1/128"),
-    ipaddress.IPv6Network("fc00::/7"),
-    ipaddress.IPv6Network("fe80::/10"),
-    ipaddress.IPv6Network("ff00::/8"),
-)
-
-
-def _is_blocked_ip(ip_str: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return True
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if isinstance(ip, ipaddress.IPv4Address):
-        return any(ip in net for net in _BLOCKED_V4_NETS)
-    return any(ip in net for net in _BLOCKED_V6_NETS)
-
-
-async def validate_public_http_url(raw_url: str, *, allow_private: Optional[bool] = None) -> str:
-    """
-    Validates target URL scheme & blocks SSRF to loopback/RFC1918/link-local/metadata/CGNAT IPs.
-    Set RSSBAR_ALLOW_PRIVATE_FETCH=true ONLY in local integration tests.
-    """
-    url = (raw_url or "").strip()
-    if not url:
-        raise ValueError("url is required")
-    if "://" not in url:
-        url = "https://" + url
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("only valid http:// or https:// URLs are supported")
-
-    if allow_private is None:
-        allow_private = os.getenv("RSSBAR_ALLOW_PRIVATE_FETCH", "").strip().lower() in ("1", "true", "yes")
-    if allow_private:
-        return url
-
-    host = parsed.hostname.strip().lower()
-    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
-        raise ValueError(f"blocked private/local host: {host}")
-
-    # Direct IP literal check (ONLY when host is actually an IP address literal!)
-    is_ip_literal = False
-    try:
-        ipaddress.ip_address(host)
-        is_ip_literal = True
-    except ValueError:
-        is_ip_literal = False
-
-    if is_ip_literal:
-        if _is_blocked_ip(host):
-            raise ValueError(f"blocked private/unsafe target IP: {host}")
-        return url
-
-    # DNS resolution check (offloaded off event loop)
-    def _resolve() -> list[str]:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-        return list({str(info[4][0]) for info in infos if info and info[4]})
-
-    try:
-        ips = await asyncio.to_thread(_resolve)
-    except Exception as exc:
-        raise ValueError(f"failed to resolve host {host}: {exc}") from exc
-
-    if not ips:
-        raise ValueError(f"no IP address resolved for host: {host}")
-    for ip_str in ips:
-        if _is_blocked_ip(ip_str):
-            raise ValueError(f"blocked private/internal IP {ip_str} for host {host}")
-    return url
-
-
 def _rewrite_css_urls(css_text: str, base_url: str) -> str:
     if not css_text:
         return ""
-    # Strip legacy IE expression() just in case
-    cleaned = re.sub(r"expression\s*\(", "blocked(", css_text, flags=re.I)
+    # Strip legacy IE expression() and prevent </style> breakout inside CSS text
+    cleaned = _STYLE_CLOSE_RE.sub("<\\/style", css_text)
+    cleaned = re.sub(r"expression\s*\(", "blocked(", cleaned, flags=re.I)
 
     def _repl_url(m: re.Match[str]) -> str:
         quote = m.group(1) or '"'
         raw = m.group(2).strip()
-        if not raw or raw.startswith(("data:", "#")):
+        if not raw or raw.startswith("#"):
             return m.group(0)
-        if _DANGEROUS_PROTO_RE.match(raw):
+        if _is_dangerous_proto(raw):
             return 'url("")'
+        if raw.lower().startswith("data:"):
+            return m.group(0)
         abs_u = urljoin(base_url, raw)
         return f"url({quote}{abs_u}{quote})"
 
     def _repl_import(m: re.Match[str]) -> str:
         raw = m.group(1).strip()
-        if not raw or _DANGEROUS_PROTO_RE.match(raw):
+        if not raw or _is_dangerous_proto(raw):
             return ""
         return f'@import url("{urljoin(base_url, raw)}")'
 
@@ -239,7 +167,7 @@ def _rewrite_srcset(raw_srcset: str, base_url: str) -> str:
         if not toks:
             continue
         u = toks[0].strip()
-        if _DANGEROUS_PROTO_RE.match(u):
+        if _is_dangerous_proto(u):
             continue
         if not u.startswith(("data:", "http://", "https://")):
             u = urljoin(base_url, u)
@@ -283,10 +211,10 @@ def sanitize_visual_snapshot(html: str, final_url: str) -> str:
     for tag in soup.find_all(list(_STRIP_TAGS)):
         tag.decompose()
 
-    # Remove meta refresh / CSP / X-Frame-Options
+    # Remove meta refresh / set-cookie / CSP / X-Frame-Options
     for meta in soup.find_all("meta"):
         http_eq = str(meta.get("http-equiv") or "").strip().lower()
-        if http_eq in ("refresh", "content-security-policy", "x-frame-options"):
+        if http_eq in ("refresh", "set-cookie", "content-security-policy", "x-frame-options"):
             meta.decompose()
 
     # Rewrite <style> blocks
@@ -307,7 +235,7 @@ def sanitize_visual_snapshot(html: str, final_url: str) -> str:
                 del el.attrs[attr_name]
                 continue
             val = el.attrs.get(attr_name)
-            if isinstance(val, str) and _DANGEROUS_PROTO_RE.match(val):
+            if isinstance(val, str) and _is_dangerous_proto(val):
                 del el.attrs[attr_name]
 
         # Resolve inline style url(...)
@@ -335,7 +263,7 @@ def sanitize_visual_snapshot(html: str, final_url: str) -> str:
                 val = el.get(la)
                 if isinstance(val, str) and val.strip():
                     s = val.strip()
-                    if not _DANGEROUS_PROTO_RE.match(s) and not s.startswith(("data:", "http://", "https://")):
+                    if not _is_dangerous_proto(s) and not s.startswith(("data:", "http://", "https://")):
                         s = urljoin(final_url, s)
                         el[la] = s
                     if not best_lazy and not _is_placeholder_image(s):

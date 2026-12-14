@@ -24,7 +24,7 @@ services:
     expose:
       - "8080"
     ports:
-      - "${RSSBAR_SMTP_PORT:-2525}:2525"
+      - "${RSSBAR_SMTP_BIND:-127.0.0.1}:${RSSBAR_SMTP_PORT:-2525}:2525"
     environment:
       RSSBAR_HOST: 0.0.0.0
       RSSBAR_PORT: 8080
@@ -52,6 +52,7 @@ services:
       RSSBAR_WORKER_URL: ${RSSBAR_WORKER_URL:-http://worker:8001}
       RSSBAR_WORKER_TOKEN: ${RSSBAR_WORKER_TOKEN:-internal-worker-shared-secret}
       RSSBAR_WORKER_TIMEOUT_SECONDS: ${RSSBAR_WORKER_TIMEOUT_SECONDS:-45}
+      RSSBAR_ALLOW_PRIVATE_NETWORK: ${RSSBAR_ALLOW_PRIVATE_NETWORK:-false}
       RSSBAR_RECIPES_DIR: /app/recipes
       DEFAULT_RESIDENTIAL_PROXY: ${DEFAULT_RESIDENTIAL_PROXY:-}
       RSSBAR_ALERT_WEBHOOK_URL: ${RSSBAR_ALERT_WEBHOOK_URL:-}
@@ -98,6 +99,7 @@ services:
     environment:
       RSSBAR_PROFILE: lite
       RSSBAR_WORKER_TOKEN: ${RSSBAR_WORKER_TOKEN:-internal-worker-shared-secret}
+      RSSBAR_ALLOW_PRIVATE_NETWORK: ${RSSBAR_ALLOW_PRIVATE_NETWORK:-false}
       # Optional Cloud LLM API (leave blank for zero-LLM deterministic mode)
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
@@ -138,6 +140,7 @@ services:
     environment:
       RSSBAR_PROFILE: standard
       RSSBAR_WORKER_TOKEN: ${RSSBAR_WORKER_TOKEN:-internal-worker-shared-secret}
+      RSSBAR_ALLOW_PRIVATE_NETWORK: ${RSSBAR_ALLOW_PRIVATE_NETWORK:-false}
       # Optional Cloud LLM API (leave blank for zero-LLM deterministic mode)
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}

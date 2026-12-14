@@ -8,9 +8,9 @@
 # Plain HTTP (port 80):
 # - Caddy automatically handles Let's Encrypt / ZeroSSL ACME HTTP-01 challenges on /.well-known/acme-challenge/*.
 # - Public read-only RSS feeds redirect cleanly (308) to HTTPS.
-# - Panel UI, Admin API, and all other routes are strictly REJECTED over plain HTTP (426 Upgrade Required).
+# - Panel UI, Admin API, authenticated OPML export, and all other routes are strictly REJECTED over plain HTTP (426 Upgrade Required).
 http://{$RSSBAR_DOMAIN} {
-	@public_feeds path /feeds/* /vfeeds/* /opml.xml /media/*
+	@public_feeds path /feeds/* /vfeeds/* /media/*
 	handle @public_feeds {
 		redir https://{$RSSBAR_DOMAIN}{uri} 308
 	}
@@ -35,10 +35,21 @@ https://{$RSSBAR_DOMAIN} {
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
 		X-Content-Type-Options "nosniff"
-		X-Frame-Options "DENY"
-		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()"
 		-Server
+	}
+
+	# Allow same-origin framing ONLY for the Visual Custom Subscription Studio sandboxed iframe
+	@visual_frame path /api/v1/visual/frame/*
+	header @visual_frame {
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "no-referrer"
+	}
+
+	@not_visual_frame not path /api/v1/visual/frame/*
+	header @not_visual_frame {
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
 	}
 
 	reverse_proxy core:8080 {

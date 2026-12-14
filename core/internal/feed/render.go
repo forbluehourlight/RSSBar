@@ -85,6 +85,8 @@ func RenderRSS2(meta Meta, items []db.Item, proxy *media.Proxy) ([]byte, error) 
 		desc := it.Summary
 		if desc == "" {
 			desc = bodyHTML
+		} else if meta.ProxyMedia && proxy != nil {
+			desc = proxy.RewriteHTML(desc, it.CanonicalURL)
 		}
 		ri := rssItem{
 			Title:      sanitizeXML(it.Title),
@@ -181,13 +183,18 @@ type atomContent struct {
 	Body string `xml:",cdata"`
 }
 
+type atomSummary struct {
+	Type string `xml:"type,attr,omitempty"`
+	Body string `xml:",chardata"`
+}
+
 type atomEntry struct {
 	Title   string       `xml:"title"`
 	ID      string       `xml:"id"`
 	Link    *atomLink    `xml:"link,omitempty"`
 	Updated string       `xml:"updated"`
 	Author  *atomAuthor  `xml:"author,omitempty"`
-	Summary string       `xml:"summary,omitempty"`
+	Summary *atomSummary `xml:"summary,omitempty"`
 	Content *atomContent `xml:"content,omitempty"`
 }
 
@@ -204,7 +211,16 @@ func RenderAtom(meta Meta, items []db.Item, proxy *media.Proxy) ([]byte, error) 
 			Title:   sanitizeXML(it.Title),
 			ID:      sanitizeXML(it.GUID),
 			Updated: it.PublishedAt.UTC().Format(time.RFC3339),
-			Summary: sanitizeXML(it.Summary),
+		}
+		if sum := strings.TrimSpace(it.Summary); sum != "" {
+			sumType := "text"
+			if strings.Contains(sum, "<") && strings.Contains(sum, ">") {
+				sumType = "html"
+				if meta.ProxyMedia && proxy != nil {
+					sum = proxy.RewriteHTML(sum, it.CanonicalURL)
+				}
+			}
+			e.Summary = &atomSummary{Type: sumType, Body: sanitizeXML(sum)}
 		}
 		if it.CanonicalURL != "" {
 			e.Link = &atomLink{Href: sanitizeXML(it.CanonicalURL), Rel: "alternate", Type: "text/html"}

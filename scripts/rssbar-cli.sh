@@ -400,15 +400,25 @@ cmd_update() {
   printf '%s============================================================%s\n' "$C_CYAN" "$C_RESET"
 
   # 1. Pull latest code safely (never touching .env, data/, plugins/, backups/)
+  local old_caddy_hash="" new_caddy_hash=""
+  if [ -f deploy/Caddyfile ]; then
+    old_caddy_hash=$(cksum deploy/Caddyfile 2>/dev/null | awk '{print $1}' || true)
+  fi
+
   if [ -d .git ]; then
     if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then
       warn "检测到本地存在未提交的代码改动，尝试安全拉取..."
     fi
     info "正在从远端拉取最新代码 (origin/${branch})..."
-    git fetch origin "$branch" --quiet
-    if ! git pull --ff-only origin "$branch"; then
-      err "无法快进合并（本地代码与远端有冲突）。请先在 ${RSSBAR_DIR} 检查 git status。"
-      exit 1
+    if ! git fetch origin "$branch" --quiet 2>/dev/null; then
+      warn "HTTP/2 拉取受阻，自动切换至 HTTP/1.1 重试..."
+      git -c http.version=HTTP/1.1 fetch origin "$branch" --quiet
+    fi
+    if ! git pull --ff-only origin "$branch" 2>/dev/null; then
+      if ! git -c http.version=HTTP/1.1 pull --ff-only origin "$branch"; then
+        err "无法快进合并（本地代码与远端有冲突）。请先在 ${RSSBAR_DIR} 检查 git status。"
+        exit 1
+      fi
     fi
     new_sha=$(git rev-parse --short HEAD)
     if [ "$old_sha" = "$new_sha" ]; then
@@ -421,12 +431,43 @@ cmd_update() {
     warn "当前目录不是 Git 仓库，跳过 git pull，直接重建容器。"
   fi
 
+  # 1.5 Smoothly migrate legacy uncustomized scheduler defaults in .env
+  local cur_tick cur_min cur_max migrated_env="false"
+  cur_tick=$(get_env_var RSSBAR_SCHEDULER_TICK_SECONDS)
+  cur_min=$(get_env_var RSSBAR_MIN_POLL_MINUTES)
+  cur_max=$(get_env_var RSSBAR_MAX_POLL_MINUTES)
+  if [ "$cur_tick" = "30" ]; then
+    set_env_var "RSSBAR_SCHEDULER_TICK_SECONDS" "10"
+    migrated_env="true"
+  fi
+  if [ "$cur_min" = "5" ]; then
+    set_env_var "RSSBAR_MIN_POLL_MINUTES" "1"
+    migrated_env="true"
+  fi
+  if [ "$cur_max" = "360" ]; then
+    set_env_var "RSSBAR_MAX_POLL_MINUTES" "1440"
+    migrated_env="true"
+  fi
+  if [ "$migrated_env" = "true" ]; then
+    ok "已平滑升级 .env 中的旧刷新频率默认值（心跳 10s，周期范围 1~1440 分钟）"
+  fi
+
   chmod 600 .env
   chmod +x "${RSSBAR_DIR}/scripts/rssbar-cli.sh" "${RSSBAR_DIR}/scripts/deploy-vps.sh" 2>/dev/null || true
 
   # 2. Rebuild & restart containers for active profile
   info "正在增量构建并平滑重启容器（profile=${prof}）..."
   compose_up_profile "$prof" "$build_flag" "$ts_running"
+
+  # 2.5 Auto-reload Caddy if deploy/Caddyfile changed
+  if [ -f deploy/Caddyfile ]; then
+    new_caddy_hash=$(cksum deploy/Caddyfile 2>/dev/null | awk '{print $1}' || true)
+  fi
+  if [ -n "$new_caddy_hash" ] && [ "$old_caddy_hash" != "$new_caddy_hash" ]; then
+    info "检测到 deploy/Caddyfile 变更，正在平滑重载 Caddy 反代配置..."
+    dcompose exec -T caddy caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1 || dcompose restart caddy >/dev/null 2>&1 || true
+    ok "Caddy 配置已热重载"
+  fi
 
   # 3. Clean up dangling images to protect small VPS disk
   if [ "$keep_images" != "true" ]; then

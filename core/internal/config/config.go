@@ -1,11 +1,17 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const DefaultInsecureSecret = "rssbar-dev-insecure-secret-change-in-prod"
 
 // Config holds all runtime settings for the RSSBar Go Control Plane.
 // Defaults are tuned for a 1C1G–1C2G VPS ("lite" profile).
@@ -41,10 +47,11 @@ type Config struct {
 	WorkerToken   string
 	WorkerTimeout time.Duration
 
-	RecipesDir      string
-	DefaultProxy    string
-	PluginsDir      string
-	AlertWebhookURL string
+	RecipesDir          string
+	DefaultProxy        string
+	PluginsDir          string
+	AlertWebhookURL     string
+	AllowPrivateNetwork bool
 }
 
 // Load reads configuration from environment variables with safe lite-VPS defaults.
@@ -70,7 +77,7 @@ func Load() Config {
 		MediaCacheMaxMB: int64(envInt("RSSBAR_MEDIA_CACHE_MAX_MB", 256)),
 
 		AdminToken: envStr("RSSBAR_ADMIN_TOKEN", ""),
-		SecretKey:  envStr("RSSBAR_SECRET_KEY", "rssbar-dev-insecure-secret-change-in-prod"),
+		SecretKey:  envStr("RSSBAR_SECRET_KEY", DefaultInsecureSecret),
 
 		SMTPEnabled: envBool("RSSBAR_SMTP_ENABLED", true),
 		SMTPAddr:    envStr("RSSBAR_SMTP_ADDR", ":2525"),
@@ -89,11 +96,56 @@ func Load() Config {
 		WorkerToken:   envStr("RSSBAR_WORKER_TOKEN", ""),
 		WorkerTimeout: time.Duration(envInt("RSSBAR_WORKER_TIMEOUT_SECONDS", 45)) * time.Second,
 
-		RecipesDir:      envStr("RSSBAR_RECIPES_DIR", "./recipes"),
-		DefaultProxy:    envStr("DEFAULT_RESIDENTIAL_PROXY", ""),
-		PluginsDir:      envStr("RSSBAR_PLUGINS_DIR", "./plugins"),
-		AlertWebhookURL: envStr("RSSBAR_ALERT_WEBHOOK_URL", ""),
+		RecipesDir:          envStr("RSSBAR_RECIPES_DIR", "./recipes"),
+		DefaultProxy:        envStr("DEFAULT_RESIDENTIAL_PROXY", ""),
+		PluginsDir:          envStr("RSSBAR_PLUGINS_DIR", "./plugins"),
+		AlertWebhookURL:     envStr("RSSBAR_ALERT_WEBHOOK_URL", ""),
+		AllowPrivateNetwork: envBool("RSSBAR_ALLOW_PRIVATE_NETWORK", false),
 	}
+}
+
+// IsWeakSecret reports whether key is empty or still set to a known placeholder default.
+func IsWeakSecret(key string) bool {
+	k := strings.TrimSpace(key)
+	switch k {
+	case "", DefaultInsecureSecret, "change-me-in-production", "change-me-to-a-32-char-random-secret-key":
+		return true
+	}
+	return len(k) < 16
+}
+
+// EnsureSecretKey enforces a strong cryptographic key in production (PanelHTTPSOnly=true)
+// and auto-generates a persistent 0600 key next to the SQLite database in local dev mode.
+func EnsureSecretKey(cfg *Config) error {
+	if !IsWeakSecret(cfg.SecretKey) {
+		return nil
+	}
+	if cfg.PanelHTTPSOnly {
+		return errors.New("RSSBAR_SECRET_KEY must be set to a strong random value (>=16 chars) when RSSBAR_PANEL_HTTPS_ONLY=true")
+	}
+	if cfg.DBPath != "" && cfg.DBPath != ":memory:" && !strings.HasPrefix(cfg.DBPath, "file:") {
+		dir := filepath.Dir(cfg.DBPath)
+		keyPath := filepath.Join(dir, ".rssbar_secret")
+		if raw, err := os.ReadFile(keyPath); err == nil {
+			if existing := strings.TrimSpace(string(raw)); !IsWeakSecret(existing) {
+				cfg.SecretKey = existing
+				return nil
+			}
+		}
+		var buf [32]byte
+		if _, err := rand.Read(buf[:]); err == nil {
+			gen := hex.EncodeToString(buf[:])
+			if os.MkdirAll(dir, 0o755) == nil {
+				_ = os.WriteFile(keyPath, []byte(gen+"\n"), 0o600)
+			}
+			cfg.SecretKey = gen
+			return nil
+		}
+	}
+	var buf [32]byte
+	_, _ = rand.Read(buf[:])
+	cfg.SecretKey = hex.EncodeToString(buf[:])
+	return nil
 }
 
 func normalizeDomain(raw string) string {

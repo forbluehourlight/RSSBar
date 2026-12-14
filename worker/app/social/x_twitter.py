@@ -118,7 +118,14 @@ def _is_in_cooldown(channel: str) -> bool:
 
 
 def _trip_cooldown(channel: str, seconds: float) -> None:
-    _CHANNEL_COOLDOWN[channel] = time.monotonic() + max(10.0, seconds)
+    now = time.monotonic()
+    # Prune expired entries & enforce upper bound so cooldown map never grows unbounded.
+    for k in [key for key, exp in _CHANNEL_COOLDOWN.items() if exp <= now]:
+        _CHANNEL_COOLDOWN.pop(k, None)
+    if len(_CHANNEL_COOLDOWN) >= 128:
+        oldest = min(_CHANNEL_COOLDOWN, key=_CHANNEL_COOLDOWN.get)  # type: ignore[arg-type]
+        _CHANNEL_COOLDOWN.pop(oldest, None)
+    _CHANNEL_COOLDOWN[channel] = now + max(10.0, seconds)
 
 
 def _get_cached_user(handle: str) -> Optional[dict[str, str]]:
@@ -145,9 +152,19 @@ def _set_cached_user(handle: str, info: dict[str, str]) -> None:
 
 
 def get_x_channel_diagnostics(settings: Optional[Settings] = None) -> dict[str, Any]:
-    """Returns safe non-secret readiness & circuit-breaker diagnostics for the Control Panel."""
+    """Returns safe non-secret readiness & circuit-breaker diagnostics for the Control Panel (redacting private bridge URLs)."""
     now = time.monotonic()
-    active_cooldowns = {k: int(v - now) for k, v in _CHANNEL_COOLDOWN.items() if v > now}
+    active_cooldowns: dict[str, int] = {}
+    bridge_idx = 0
+    for k, v in list(_CHANNEL_COOLDOWN.items()):
+        if v <= now:
+            _CHANNEL_COOLDOWN.pop(k, None)
+            continue
+        if k.startswith("bridge:"):
+            bridge_idx += 1
+            active_cooldowns[f"bridge#{bridge_idx}"] = int(v - now)
+        else:
+            active_cooldowns[k] = int(v - now)
     bridges = _parse_bridge_urls(os.getenv("X_BRIDGE_BASE_URL", ""))
     return {
         "api_v2_env": bool(os.getenv("X_BEARER_TOKEN", "").strip()),
@@ -674,7 +691,7 @@ async def _try_official_api_v2(
 
     raw_data = t_page.json_data.get("data")
     rows = [raw_data] if isinstance(raw_data, dict) else (raw_data or [])
-    items: list[WorkerItem] = []
+    parsed_pairs: list[tuple[int, WorkerItem]] = []
     for tw in rows:
         if not isinstance(tw, dict):
             continue
@@ -687,29 +704,9 @@ async def _try_official_api_v2(
         sn = uinfo.get("username") or target.target_id.lstrip("@")
         aname = uinfo.get("name") or sn
 
-        images: list[str] = []
-        videos: list[dict[str, str]] = []
-        for k in (tw.get("attachments") or {}).get("media_keys") or []:
-            mo = media_map.get(str(k))
-            if not mo:
-                continue
-            mtype = str(mo.get("type") or "")
-            if mtype in {"video", "animated_gif"}:
-                mp4 = _pick_best_mp4(mo.get("variants") or [])
-                if mp4:
-                    videos.append({"url": mp4, "thumb": str(mo.get("preview_image_url") or "")})
-                elif mo.get("preview_image_url"):
-                    images.append(str(mo["preview_image_url"]))
-            else:
-                mu = mo.get("url") or mo.get("preview_image_url")
-                if mu:
-                    images.append(str(mu))
-
-        if media_only and not images and not videos:
-            continue
-
         quote_info = None
         rt_by = ""
+        media_source_tw = tw
         for ref in tw.get("referenced_tweets") or []:
             rtype = ref.get("type")
             ref_tw = ref_map.get(str(ref.get("id") or ""))
@@ -732,35 +729,59 @@ async def _try_official_api_v2(
                 sn = ref_u.get("username") or sn
                 aname = ref_u.get("name") or aname
                 txt = str((ref_tw.get("note_tweet") or {}).get("text") or ref_tw.get("text") or txt).strip()
+                if not (tw.get("attachments") or {}).get("media_keys") and (ref_tw.get("attachments") or {}).get("media_keys"):
+                    media_source_tw = ref_tw
 
         if not txt:
             continue
 
-        urls_ent = ((tw.get("note_tweet") or {}).get("entities") or tw.get("entities") or {}).get("urls") or []
+        images: list[str] = []
+        videos: list[dict[str, str]] = []
+        for k in (media_source_tw.get("attachments") or {}).get("media_keys") or []:
+            mo = media_map.get(str(k))
+            if not mo:
+                continue
+            mtype = str(mo.get("type") or "")
+            if mtype in {"video", "animated_gif"}:
+                mp4 = _pick_best_mp4(mo.get("variants") or [])
+                if mp4:
+                    videos.append({"url": mp4, "thumb": str(mo.get("preview_image_url") or "")})
+                elif mo.get("preview_image_url"):
+                    images.append(str(mo["preview_image_url"]))
+            else:
+                mu = mo.get("url") or mo.get("preview_image_url")
+                if mu:
+                    images.append(str(mu))
+
+        if media_only and not images and not videos:
+            continue
+
+        urls_ent = ((media_source_tw.get("note_tweet") or {}).get("entities") or media_source_tw.get("entities") or {}).get("urls") or []
         txt = _expand_tco_urls(txt, urls_ent)
-        items.append(
-            _build_tweet_item(
-                screen_name=sn,
-                author_name=aname,
-                tweet_id=tid,
-                text=txt,
-                created_at=str(tw.get("created_at") or ""),
-                images=images,
-                videos=videos,
-                quote=quote_info,
-                retweeted_by=rt_by,
-            )
+        item = _build_tweet_item(
+            screen_name=sn,
+            author_name=aname,
+            tweet_id=tid,
+            text=txt,
+            created_at=str(tw.get("created_at") or ""),
+            images=images,
+            videos=videos,
+            quote=quote_info,
+            retweeted_by=rt_by,
         )
-        if len(items) >= max_items:
+        parsed_pairs.append((int(tid) if tid.isdigit() else 0, item))
+        if len(parsed_pairs) >= max_items:
             break
 
+    parsed_pairs.sort(key=lambda pair: pair[0], reverse=True)
+    items = [it for _, it in parsed_pairs]
     return SocialFetchResult(
         platform="x",
         level_used="L0",
         title=title,
         description=desc,
         site_url=site_url,
-        items=_sort_items_by_snowflake(items),
+        items=items,
         notes=[f"通过官方 X API v2 获取 {len(items)} 条实时推文"],
     )
 
@@ -886,7 +907,7 @@ async def _get_gql_query_ids(proxy_url: str = "", *, cookies: str = "", force_re
         merged.update(_GQL_ID_CACHE)
         return merged
 
-    if not _is_in_cooldown("gql_id_scan"):
+    if force_refresh or not _is_in_cooldown("gql_id_scan"):
         try:
             discovered = await _discover_gql_query_ids_from_bundles(proxy_url, cookies=cookies)
             if discovered:
@@ -894,10 +915,10 @@ async def _get_gql_query_ids(proxy_url: str = "", *, cookies: str = "", force_re
                 _GQL_ID_REFRESHED_AT = now
                 logger.info("Dynamically discovered %d X GraphQL queryIds", len(discovered))
             else:
-                _trip_cooldown("gql_id_scan", 600.0)
+                _trip_cooldown("gql_id_scan", 300.0)
         except Exception as exc:
             logger.debug("X GraphQL queryId discovery skipped: %s", exc)
-            _trip_cooldown("gql_id_scan", 600.0)
+            _trip_cooldown("gql_id_scan", 300.0)
 
     merged.update(_GQL_ID_CACHE)
     return merged
@@ -998,11 +1019,11 @@ async def _try_direct_graphql(
         return 404, None, "queryId rotated"
 
     def is_auth_error(status: int, payload: Any) -> bool:
-        if status == 401:
+        if status in (401, 403):
             return True
         if isinstance(payload, dict):
             for err in payload.get("errors") or []:
-                if isinstance(err, dict) and err.get("code") in {32, 64, 89, 239, 326}:
+                if isinstance(err, dict) and err.get("code") in {32, 64, 89, 239, 326, 353}:
                     return True
         return False
 
@@ -1101,13 +1122,14 @@ async def _try_direct_graphql(
     )
     if not items:
         return SocialFetchResult(platform="x", error="GraphQL returned 0 tweets (empty or challenge required)")
+    # Preserve outer_tid chronological order from parse_x_graphql_usertweets (do NOT re-sort by inner retweeted tweet ID!)
     return SocialFetchResult(
         platform="x",
         level_used="L1",
         title=title,
         description=desc,
         site_url=target.url,
-        items=_sort_items_by_snowflake(items),
+        items=items,
         notes=[f"通过 L1 登录态直连 GraphQL 获取 {len(items)} 条实时推文（零浏览器低内存）"],
     )
 
@@ -1213,7 +1235,8 @@ async def _try_x_ssr_relay(
     if page.status_code >= 400 or not page.html:
         return SocialFetchResult(platform="x", error=f"HTTP {page.status_code}")
 
-    profile_meta, items = parse_x_ssr_relay_html(
+    profile_meta, items = await asyncio.to_thread(
+        parse_x_ssr_relay_html,
         page.html,
         handle=handle,
         max_items=max_items,
@@ -1351,6 +1374,9 @@ def parse_x_ssr_relay_html(
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
+            # Filter out promoted / ad timeline items so RSS never includes X ads!
+            if node.get("promotedMetadata") or node.get("promoted_metadata") or node.get("ad_metadata"):
+                return
             if node.get("__typename") == "Tweet" and isinstance(node.get("details"), dict):
                 outer_tid = str(node.get("rest_id") or "").strip()
                 if outer_tid and outer_tid not in seen:
@@ -1738,7 +1764,13 @@ async def _try_l3_graphql_intercept(
         )
         if len(items) >= max_items:
             break
-    items = _sort_items_by_snowflake(items)[:max_items]
+    seen_guids: set[str] = set()
+    deduped: list[WorkerItem] = []
+    for it in items:
+        if it.guid not in seen_guids:
+            seen_guids.add(it.guid)
+            deduped.append(it)
+    items = deduped[:max_items]
     return SocialFetchResult(
         platform="x",
         level_used=page.level_used,
@@ -1796,6 +1828,8 @@ def parse_x_graphql_usertweets(
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
+            if node.get("promotedMetadata") or node.get("promoted_metadata") or node.get("ad_metadata"):
+                return
             if "tweet_results" in node and isinstance(node["tweet_results"], dict):
                 res = _unwrap_gql_tweet_node(node["tweet_results"].get("result"))
                 if res:
@@ -1809,7 +1843,8 @@ def parse_x_graphql_usertweets(
                         is_rt = rt_res is not None or str(outer_legacy.get("full_text") or "").startswith("RT @")
                         is_reply = bool(outer_legacy.get("in_reply_to_status_id_str"))
                         if not (exclude_retweets and is_rt) and not (exclude_replies and is_reply):
-                            outer_u = (((res.get("core") or {}).get("user_results") or {}).get("result") or {}).get("legacy") or {}
+                            outer_u_res = (((res.get("core") or {}).get("user_results") or {}).get("result") or {})
+                            outer_u = outer_u_res.get("core") or outer_u_res.get("legacy") or {}
                             retweeted_by = ""
                             active_res = res
                             if rt_res is not None:
@@ -1819,9 +1854,11 @@ def parse_x_graphql_usertweets(
                             active_legacy = active_res.get("legacy") or {}
                             raw_txt, urls_ent = _extract_gql_tweet_text_and_urls(active_res)
                             if raw_txt:
-                                u_leg = (((active_res.get("core") or {}).get("user_results") or {}).get("result") or {}).get("legacy") or {}
-                                sn = str(u_leg.get("screen_name") or handle or "i")
-                                aname = str(u_leg.get("name") or sn)
+                                u_res_obj = (((active_res.get("core") or {}).get("user_results") or {}).get("result") or {})
+                                u_core = u_res_obj.get("core") or {}
+                                u_leg = u_res_obj.get("legacy") or {}
+                                sn = str(u_core.get("screen_name") or u_leg.get("screen_name") or handle or "i")
+                                aname = str(u_core.get("name") or u_leg.get("name") or sn)
                                 ext_media = (active_legacy.get("extended_entities") or active_legacy.get("entities") or {}).get("media") or []
                                 images, videos = _extract_legacy_media(ext_media)
 
@@ -1835,15 +1872,18 @@ def parse_x_graphql_usertweets(
                                     if q_res is not None:
                                         q_leg = q_res.get("legacy") or {}
                                         q_txt, q_urls = _extract_gql_tweet_text_and_urls(q_res)
-                                        q_u = (((q_res.get("core") or {}).get("user_results") or {}).get("result") or {}).get("legacy") or {}
-                                        q_sn = str(q_u.get("screen_name") or "i")
+                                        q_u_res = (((q_res.get("core") or {}).get("user_results") or {}).get("result") or {})
+                                        q_u_core = q_u_res.get("core") or {}
+                                        q_u_leg = q_u_res.get("legacy") or {}
+                                        q_sn = str(q_u_core.get("screen_name") or q_u_leg.get("screen_name") or "i")
+                                        q_name = str(q_u_core.get("name") or q_u_leg.get("name") or q_sn)
                                         q_id = str(q_leg.get("id_str") or q_res.get("rest_id") or "")
                                         q_imgs, _ = _extract_legacy_media(
                                             (q_leg.get("extended_entities") or q_leg.get("entities") or {}).get("media") or []
                                         )
                                         if q_txt:
                                             quote_info = {
-                                                "author_name": str(q_u.get("name") or q_sn),
+                                                "author_name": q_name,
                                                 "screen_name": q_sn,
                                                 "text": _expand_tco_urls(q_txt, q_urls),
                                                 "url": f"https://x.com/{q_sn}/status/{q_id}" if q_id else f"https://x.com/{q_sn}",
