@@ -313,6 +313,8 @@ func (s *Store) CreateSource(ctx context.Context, src *Source, versionReason str
 	}
 	if src.NextFetchAt.IsZero() {
 		src.NextFetchAt = now
+	} else {
+		src.NextFetchAt = src.NextFetchAt.UTC()
 	}
 	if src.LastStatus == "" {
 		src.LastStatus = "pending"
@@ -529,16 +531,21 @@ func (s *Store) ListDueSources(ctx context.Context, now time.Time, limit int) ([
 
 func (s *Store) UpdateSourceMeta(ctx context.Context, src *Source) error {
 	src.UpdatedAt = time.Now().UTC()
+	if src.NextFetchAt.IsZero() {
+		src.NextFetchAt = src.UpdatedAt
+	} else {
+		src.NextFetchAt = src.NextFetchAt.UTC()
+	}
 	tagsJSON, _ := json.Marshal(src.Tags)
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE sources SET
 			name = ?, description = ?, url = ?, site_url = ?, tags_json = ?,
 			enabled = ?, auto_heal = ?, full_text = ?, proxy_media = ?,
-			egress_profile = ?, poll_interval_sec = ?, updated_at = ?
+			egress_profile = ?, poll_interval_sec = ?, next_fetch_at = ?, updated_at = ?
 		WHERE id = ?`,
 		src.Name, src.Description, src.URL, src.SiteURL, string(tagsJSON),
 		boolToInt(src.Enabled), boolToInt(src.AutoHeal), boolToInt(src.FullText), boolToInt(src.ProxyMedia),
-		src.EgressProfile, src.PollIntervalSec, src.UpdatedAt, src.ID,
+		src.EgressProfile, src.PollIntervalSec, src.NextFetchAt, src.UpdatedAt, src.ID,
 	)
 	return err
 }
@@ -625,7 +632,8 @@ func (s *Store) DeleteSource(ctx context.Context, idOrSlug string) error {
 	return err
 }
 
-// RecordFetchResult updates source health, conditional HTTP headers, adaptive poll interval, and logs telemetry.
+// RecordFetchResult updates source health, conditional HTTP headers, next scheduled fetch time, and logs telemetry.
+// Importantly, it NEVER overwrites the user's configured `poll_interval_sec`.
 func (s *Store) RecordFetchResult(ctx context.Context, sourceID, level, status, errMsg, etag, lastMod string, itemsFound, itemsNew int, latencyMs int64, nextPollSec int, nextFetchAt time.Time) error {
 	now := time.Now().UTC()
 	var err error
@@ -635,7 +643,6 @@ func (s *Store) RecordFetchResult(ctx context.Context, sourceID, level, status, 
 				current_level = CASE WHEN ? != '' THEN ? ELSE current_level END,
 				etag = CASE WHEN ? != '' THEN ? ELSE etag END,
 				last_modified = CASE WHEN ? != '' THEN ? ELSE last_modified END,
-				poll_interval_sec = ?,
 				next_fetch_at = ?,
 				last_fetch_at = ?,
 				last_success_at = ?,
@@ -646,13 +653,12 @@ func (s *Store) RecordFetchResult(ctx context.Context, sourceID, level, status, 
 				updated_at = ?
 			WHERE id = ?`,
 			level, level, etag, etag, lastMod, lastMod,
-			nextPollSec, nextFetchAt.UTC(), now, now, status, latencyMs, now, sourceID,
+			nextFetchAt.UTC(), now, now, status, latencyMs, now, sourceID,
 		)
 	} else {
 		_, err = s.db.ExecContext(ctx, `
 			UPDATE sources SET
 				current_level = CASE WHEN ? != '' THEN ? ELSE current_level END,
-				poll_interval_sec = ?,
 				next_fetch_at = ?,
 				last_fetch_at = ?,
 				last_status = ?,
@@ -661,7 +667,7 @@ func (s *Store) RecordFetchResult(ctx context.Context, sourceID, level, status, 
 				consecutive_errors = consecutive_errors + 1,
 				updated_at = ?
 			WHERE id = ?`,
-			level, level, nextPollSec, nextFetchAt.UTC(), now, status, errMsg, latencyMs, now, sourceID,
+			level, level, nextFetchAt.UTC(), now, status, errMsg, latencyMs, now, sourceID,
 		)
 	}
 	if err != nil {

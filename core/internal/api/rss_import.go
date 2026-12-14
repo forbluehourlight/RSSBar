@@ -536,10 +536,7 @@ func (s *Server) createImportedRSSSource(
 	if in.ProxyMedia != nil {
 		proxyMedia = *in.ProxyMedia
 	}
-	pollSec := int(s.cfg.DefaultPollInterval.Seconds())
-	if in.PollMinutes > 0 {
-		pollSec = in.PollMinutes * 60
-	}
+	pollSec := s.clampPollSec(in.PollMinutes * 60)
 	minLevel := "L0"
 	if levelUsed == "L1" {
 		minLevel = "L1"

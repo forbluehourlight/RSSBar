@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"math/rand"
 	"net/url"
 	"strings"
 	"sync"
@@ -93,8 +92,11 @@ func (s *Scheduler) SetAlerter(a *notify.Alerter) {
 // Start runs the background polling loop until ctx is cancelled.
 func (s *Scheduler) Start(ctx context.Context) {
 	tick := s.cfg.SchedulerTick
-	if tick < 5*time.Second {
-		tick = 15 * time.Second
+	if tick <= 0 {
+		tick = 10 * time.Second
+	}
+	if tick < time.Second {
+		tick = time.Second
 	}
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
@@ -114,6 +116,17 @@ func (s *Scheduler) Start(ctx context.Context) {
 		case <-s.drainCh:
 			s.runDueOnce(ctx)
 		}
+	}
+}
+
+// TriggerNow wakes up the scheduler immediately (e.g. after a user shortens a source's poll interval or re-enables it).
+func (s *Scheduler) TriggerNow() {
+	if s == nil {
+		return
+	}
+	select {
+	case s.drainCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -275,8 +288,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 		if l0Err == nil && l0Res != nil {
 			lat := time.Since(start).Milliseconds()
 			if l0Res.NotModified {
-				nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, false, false)
-				nextAt := time.Now().UTC().Add(time.Duration(nextSec) * time.Second)
+				nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, false)
 				_ = s.store.RecordFetchResult(ctx, src.ID, "L0", "not_modified", "", l0Res.ETag, l0Res.LastModified, 0, 0, lat, nextSec, nextAt)
 				return FetchOutcome{
 					SourceID: src.ID, Level: "L0", Status: "not_modified", LatencyMs: lat, NextPollSec: nextSec,
@@ -289,8 +301,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 				if inserted > 0 && s.translator != nil {
 					s.translator.TranslateNewItemsForSource(ctx, src.ID, min(inserted, 10))
 				}
-				nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, inserted > 0, false)
-				nextAt := time.Now().UTC().Add(time.Duration(nextSec) * time.Second)
+				nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, false)
 				_ = s.store.RecordFetchResult(ctx, src.ID, "L0", "ok", "", l0Res.ETag, l0Res.LastModified, len(items), inserted, lat, nextSec, nextAt)
 				return FetchOutcome{
 					SourceID: src.ID, Level: "L0", Status: "ok", ItemsFound: len(items), ItemsNew: inserted, LatencyMs: lat, NextPollSec: nextSec,
@@ -332,8 +343,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 		}
 
 		if fetchResp.Status == "not_modified" {
-			nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, false, false)
-			nextAt := time.Now().UTC().Add(time.Duration(nextSec) * time.Second)
+			nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, false)
 			_ = s.store.RecordFetchResult(ctx, src.ID, fetchResp.LevelUsed, "not_modified", "", fetchResp.ETag, fetchResp.LastModified, 0, 0, lat, nextSec, nextAt)
 			return FetchOutcome{
 				SourceID: src.ID, Level: fetchResp.LevelUsed, Status: "not_modified", LatencyMs: lat, NextPollSec: nextSec,
@@ -364,8 +374,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 				if inserted > 0 && s.translator != nil {
 					s.translator.TranslateNewItemsForSource(ctx, src.ID, min(inserted, 10))
 				}
-				nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, inserted > 0, false)
-				nextAt := time.Now().UTC().Add(time.Duration(nextSec) * time.Second)
+				nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, false)
 				_ = s.store.RecordFetchResult(ctx, src.ID, fetchResp.LevelUsed, "ok", "", fetchResp.ETag, fetchResp.LastModified, len(dbItems), inserted, lat, nextSec, nextAt)
 				return FetchOutcome{
 					SourceID: src.ID, Level: fetchResp.LevelUsed, Status: "ok", ItemsFound: len(dbItems), ItemsNew: inserted, LatencyMs: lat, NextPollSec: nextSec,
@@ -416,8 +425,7 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 				s.translator.TranslateNewItemsForSource(ctx, src.ID, min(inserted, 10))
 			}
 			totalLat := time.Since(start).Milliseconds()
-			nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, inserted > 0, false)
-			nextAt := time.Now().UTC().Add(time.Duration(nextSec) * time.Second)
+			nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, false)
 			_ = s.store.RecordFetchResult(ctx, src.ID, healResp.LevelUsed, "healed", "", "", "", len(dbItems), inserted, totalLat, nextSec, nextAt)
 			return FetchOutcome{
 				SourceID: src.ID, Level: healResp.LevelUsed, Status: "healed", ItemsFound: len(dbItems), ItemsNew: inserted, LatencyMs: totalLat, Healed: true, NextPollSec: nextSec,
@@ -437,43 +445,88 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 
 func (s *Scheduler) recordErrorOutcome(ctx context.Context, src *db.Source, level, errMsg string, start time.Time) FetchOutcome {
 	lat := time.Since(start).Milliseconds()
-	nextSec := s.computeAdaptiveInterval(src.PollIntervalSec, false, true)
-	nextAt := time.Now().UTC().Add(time.Duration(nextSec) * time.Second)
+	nextSec, nextAt := s.scheduleNextFetch(ctx, src, start, true)
 	_ = s.store.RecordFetchResult(ctx, src.ID, level, "error", errMsg, "", "", 0, 0, lat, nextSec, nextAt)
 	return FetchOutcome{
 		SourceID: src.ID, Level: level, Status: "error", LatencyMs: lat, Error: errMsg, NextPollSec: nextSec,
 	}
 }
 
-func (s *Scheduler) computeAdaptiveInterval(currentSec int, hadNewItems bool, hadError bool) int {
+// scheduleNextFetch computes the exact next fetch timestamp strictly honoring the user's configured
+// poll_interval_sec (re-checked from SQLite in case the user edited settings mid-fetch).
+// Normal fetches anchor to fetch start time to prevent cumulative latency drift.
+// Consecutive errors apply temporary backoff to next_fetch_at ONLY, never mutating poll_interval_sec.
+func (s *Scheduler) scheduleNextFetch(ctx context.Context, src *db.Source, fetchStart time.Time, hadError bool) (int, time.Time) {
+	userSec := src.PollIntervalSec
+	consecErrs := src.ConsecutiveErrors
+	if latest, err := s.store.GetSource(ctx, src.ID); err == nil && latest != nil {
+		if latest.PollIntervalSec > 0 {
+			userSec = latest.PollIntervalSec
+		}
+		consecErrs = latest.ConsecutiveErrors
+	}
+	delaySec := s.computeNextDelaySec(userSec, consecErrs, hadError)
+	now := time.Now().UTC()
+	nextAt := fetchStart.UTC().Add(time.Duration(delaySec) * time.Second)
+	// Guard against tight retry loops if a fetch itself lasted longer than the configured interval.
+	minFloor := now.Add(15 * time.Second)
+	if delaySec < 15 {
+		minFloor = now.Add(time.Duration(delaySec) * time.Second)
+	}
+	if nextAt.Before(minFloor) {
+		nextAt = minFloor
+	}
+	return delaySec, nextAt
+}
+
+func (s *Scheduler) computeNextDelaySec(userIntervalSec int, consecutiveErrors int, hadError bool) int {
 	minSec := int(s.cfg.MinPollInterval.Seconds())
+	if minSec <= 0 {
+		minSec = 60
+	}
 	maxSec := int(s.cfg.MaxPollInterval.Seconds())
+	if maxSec < minSec {
+		maxSec = 86400
+	}
 	defSec := int(s.cfg.DefaultPollInterval.Seconds())
-	if currentSec <= 0 {
-		currentSec = defSec
+	if defSec <= 0 {
+		defSec = 1800
 	}
 
-	next := float64(currentSec)
-	switch {
-	case hadError:
-		next = next * 1.8
-	case hadNewItems:
-		next = next * 0.75
-	default:
-		next = next * 1.25
+	baseSec := userIntervalSec
+	if baseSec <= 0 {
+		baseSec = defSec
+	}
+	if baseSec < minSec {
+		baseSec = minSec
+	}
+	if baseSec > maxSec {
+		baseSec = maxSec
 	}
 
-	jitter := 0.85 + rand.Float64()*0.30
-	next = next * jitter
+	if !hadError {
+		// Strictly honor the user's configured refresh frequency with zero drift or random jitter!
+		return baseSec
+	}
 
-	out := int(next)
-	if out < minSec {
-		out = minSec
+	// On first single transient failure, retry right at the user's normal interval;
+	// only gently back off next_fetch_at on repeated consecutive failures (capped at max(baseSec, 4h)).
+	if consecutiveErrors <= 0 {
+		return baseSec
 	}
-	if out > maxSec {
-		out = maxSec
+	mult := 2
+	if consecutiveErrors >= 2 {
+		mult = 4
 	}
-	return out
+	backoff := baseSec * mult
+	capSec := max(baseSec, 4*3600)
+	if capSec > maxSec {
+		capSec = maxSec
+	}
+	if backoff > capSec {
+		backoff = capSec
+	}
+	return backoff
 }
 
 func (s *Scheduler) waitDomainLimit(ctx context.Context, targetURL string) {

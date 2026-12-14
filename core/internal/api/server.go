@@ -516,7 +516,7 @@ func (s *Server) writeFormattedFeed(w http.ResponseWriter, r *http.Request, meta
 	}
 	etag := `W/"` + hex.EncodeToString(h.Sum(nil)[:12]) + `"`
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.Header().Set("Cache-Control", "public, max-age=15, must-revalidate")
 	if r != nil && r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -820,10 +820,7 @@ func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 	if in.ProxyMedia != nil {
 		proxyMedia = *in.ProxyMedia
 	}
-	pollSec := int(s.cfg.DefaultPollInterval.Seconds())
-	if in.PollMinutes > 0 {
-		pollSec = in.PollMinutes * 60
-	}
+	pollSec := s.clampPollSec(in.PollMinutes * 60)
 
 	src := &db.Source{
 		Slug:            in.Slug,
@@ -1073,11 +1070,15 @@ func (s *Server) handleUpdateSource(w http.ResponseWriter, r *http.Request) {
 		ProxyMedia      *bool    `json:"proxy_media"`
 		EgressProfile   *string  `json:"egress_profile"`
 		PollIntervalSec *int     `json:"poll_interval_sec"`
+		PollMinutes     *int     `json:"poll_minutes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
+	oldInterval := src.PollIntervalSec
+	wasEnabled := src.Enabled
+
 	if in.Name != nil {
 		src.Name = strings.TrimSpace(*in.Name)
 	}
@@ -1108,12 +1109,42 @@ func (s *Server) handleUpdateSource(w http.ResponseWriter, r *http.Request) {
 	if in.EgressProfile != nil {
 		src.EgressProfile = *in.EgressProfile
 	}
-	if in.PollIntervalSec != nil && *in.PollIntervalSec >= 60 {
-		src.PollIntervalSec = *in.PollIntervalSec
+	requestedSec := 0
+	if in.PollIntervalSec != nil {
+		requestedSec = *in.PollIntervalSec
+	} else if in.PollMinutes != nil {
+		requestedSec = *in.PollMinutes * 60
 	}
+	if requestedSec > 0 {
+		src.PollIntervalSec = s.clampPollSec(requestedSec)
+	}
+
+	// Recalculate next_fetch_at immediately whenever the user modifies refresh frequency
+	// or re-enables a paused source, so a shortened interval takes effect right away!
+	now := time.Now().UTC()
+	shouldWakeScheduler := false
+	if src.PollIntervalSec != oldInterval || (!wasEnabled && src.Enabled) {
+		if src.LastFetchAt != nil && !src.LastFetchAt.IsZero() {
+			candidate := src.LastFetchAt.UTC().Add(time.Duration(src.PollIntervalSec) * time.Second)
+			if candidate.Before(now) {
+				src.NextFetchAt = now
+			} else {
+				src.NextFetchAt = candidate
+			}
+		} else {
+			src.NextFetchAt = now
+		}
+		if src.Enabled && !src.NextFetchAt.After(now.Add(time.Second)) {
+			shouldWakeScheduler = true
+		}
+	}
+
 	if err := s.store.UpdateSourceMeta(r.Context(), src); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if shouldWakeScheduler && s.sched != nil {
+		s.sched.TriggerNow()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"source": src})
 }
@@ -1245,6 +1276,9 @@ func (s *Server) handleUpdateRecipe(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if s.sched != nil {
+		s.sched.TriggerNow()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"version": ver, "status": "updated"})
 }
@@ -1625,6 +1659,25 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- Helpers ---
+
+func (s *Server) clampPollSec(sec int) int {
+	minSec := max(60, int(s.cfg.MinPollInterval.Seconds()))
+	maxSec := max(86400, int(s.cfg.MaxPollInterval.Seconds()))
+	defSec := int(s.cfg.DefaultPollInterval.Seconds())
+	if defSec <= 0 {
+		defSec = 1800
+	}
+	if sec <= 0 {
+		sec = defSec
+	}
+	if sec < minSec {
+		return minSec
+	}
+	if sec > maxSec {
+		return maxSec
+	}
+	return sec
+}
 
 func (s *Server) feedURLsFor(slug string) map[string]string {
 	return map[string]string{

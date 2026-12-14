@@ -210,9 +210,27 @@
             </div>
           </div>
 
-          <div class="form-row">
-            <label>订阅源名称</label>
-            <input id="save-name" type="text" placeholder="订阅源名称" />
+          <div class="tr-form-grid">
+            <div class="form-row">
+              <label>订阅源名称</label>
+              <input id="save-name" type="text" placeholder="订阅源名称" />
+            </div>
+            <div class="form-row">
+              <label for="save-poll-min">自动刷新频率</label>
+              <select id="save-poll-min">
+                <option value="0">默认（每 30 分钟）</option>
+                <option value="1">每 1 分钟</option>
+                <option value="5">每 5 分钟</option>
+                <option value="10">每 10 分钟</option>
+                <option value="15">每 15 分钟</option>
+                <option value="30">每 30 分钟</option>
+                <option value="60">每 1 小时</option>
+                <option value="180">每 3 小时</option>
+                <option value="360">每 6 小时</option>
+                <option value="720">每 12 小时</option>
+                <option value="1440">每 24 小时</option>
+              </select>
+            </div>
           </div>
 
           <h4>实时抓取预览</h4>
@@ -321,12 +339,18 @@
                   <label class="toggle-pill"><input id="rss-imp-fulltext" type="checkbox" /> 自动抓取全文</label>
                   <label class="toggle-pill"><input id="rss-imp-proxy" type="checkbox" checked /> 防盗链图片中转</label>
                 </div>
-                <select id="rss-imp-poll" class="tr-inline-select" title="自动轮询频率">
-                  <option value="0">更新频率：默认自适应</option>
-                  <option value="15">每 15 分钟检查</option>
-                  <option value="30">每 30 分钟检查</option>
-                  <option value="60">每 60 分钟检查</option>
-                  <option value="180">每 3 小时检查</option>
+                <select id="rss-imp-poll" class="tr-inline-select" title="自动刷新频率">
+                  <option value="0">刷新频率：默认 30 分钟</option>
+                  <option value="1">每 1 分钟自动刷新</option>
+                  <option value="5">每 5 分钟自动刷新</option>
+                  <option value="10">每 10 分钟自动刷新</option>
+                  <option value="15">每 15 分钟自动刷新</option>
+                  <option value="30">每 30 分钟自动刷新</option>
+                  <option value="60">每 1 小时自动刷新</option>
+                  <option value="180">每 3 小时自动刷新</option>
+                  <option value="360">每 6 小时自动刷新</option>
+                  <option value="720">每 12 小时自动刷新</option>
+                  <option value="1440">每 24 小时自动刷新</option>
                 </select>
               </div>
 

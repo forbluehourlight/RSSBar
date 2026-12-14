@@ -286,3 +286,106 @@ func TestDomainInterleaveAndContinuousBacklogDrain(t *testing.T) {
 	}
 	t.Fatalf("continuous drain did not finish all 24 due L0 sources within 3s")
 }
+
+func TestStrictUserPollIntervalPreservationAndErrorRecovery(t *testing.T) {
+	var mode atomic.Int32 // 0 = ok (new item), 1 = ok (no new items), 2 = 304 not_modified, 3 = 503 error
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 2:
+			w.WriteHeader(http.StatusNotModified)
+			return
+		case 3:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		default:
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Clockwork Feed</title><item><title>Stable Story</title><link>https://clockwork.test/1</link><guid>g-1</guid></item></channel></rss>`))
+		}
+	}))
+	defer feedSrv.Close()
+
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	cfg := config.Load()
+	cfg.DomainMinInterval = 0
+	sched := New(cfg, store, crypto.NewVault("interval-sec"), ingest.NewL0Fetcher(), nil)
+
+	// 1. User configures 2 minutes (120s) — must NEVER be clamped to 5 min or drifted by 1.25x/jitter!
+	src2m := &db.Source{
+		Name:            "Breaking 2m Feed",
+		Type:            db.SourceTypeWeb,
+		URL:             feedSrv.URL + "/2m.xml",
+		Enabled:         true,
+		CurrentLevel:    "L0",
+		PollIntervalSec: 120,
+		RecipeYAML:      fmt.Sprintf("id: b2m\nversion: 1\nmatch:\n  url: %s/2m.xml\nfetch:\n  min_level: L0\nextract:\n  strategy: native_feed\n", feedSrv.URL),
+	}
+	if err := store.CreateSource(context.Background(), src2m, "initial"); err != nil {
+		t.Fatalf("CreateSource 2m: %v", err)
+	}
+
+	for step, m := range []int32{0, 1, 2} {
+		mode.Store(m)
+		freshBefore, _ := store.GetSource(context.Background(), src2m.ID)
+		before := time.Now().UTC()
+		out := sched.FetchSource(context.Background(), freshBefore)
+		if out.NextPollSec != 120 {
+			t.Fatalf("step %d (mode=%d): expected exact NextPollSec=120, got %d", step, m, out.NextPollSec)
+		}
+		freshAfter, _ := store.GetSource(context.Background(), src2m.ID)
+		if freshAfter.PollIntervalSec != 120 {
+			t.Fatalf("step %d (mode=%d): user PollIntervalSec was mutated! want 120, got %d", step, m, freshAfter.PollIntervalSec)
+		}
+		delta := freshAfter.NextFetchAt.Sub(before).Seconds()
+		if delta < 115 || delta > 126 {
+			t.Fatalf("step %d (mode=%d): NextFetchAt drifted out of ~120s window: delta=%.1fs", step, m, delta)
+		}
+	}
+
+	// 2. Repeated transient errors must NOT overwrite PollIntervalSec, and recovery must immediately restore 120s!
+	mode.Store(3)
+	s1, _ := store.GetSource(context.Background(), src2m.ID)
+	errOut1 := sched.FetchSource(context.Background(), s1)
+	if errOut1.Status != "error" || errOut1.NextPollSec != 120 {
+		t.Fatalf("first transient error should retry at exact 120s, got %+v", errOut1)
+	}
+	s2, _ := store.GetSource(context.Background(), src2m.ID)
+	if s2.PollIntervalSec != 120 || s2.ConsecutiveErrors != 1 {
+		t.Fatalf("after 1st error PollIntervalSec must stay 120 (got %d, consec=%d)", s2.PollIntervalSec, s2.ConsecutiveErrors)
+	}
+	errOut2 := sched.FetchSource(context.Background(), s2)
+	if errOut2.Status != "error" || errOut2.NextPollSec != 240 {
+		t.Fatalf("second consecutive error should apply gentle 2x temporary delay (240s), got %+v", errOut2)
+	}
+	s3, _ := store.GetSource(context.Background(), src2m.ID)
+	if s3.PollIntervalSec != 120 {
+		t.Fatalf("after 2nd error user PollIntervalSec must STILL stay 120, got %d", s3.PollIntervalSec)
+	}
+	mode.Store(0)
+	okAgain := sched.FetchSource(context.Background(), s3)
+	if okAgain.Status != "ok" || okAgain.NextPollSec != 120 {
+		t.Fatalf("after recovery NextPollSec must immediately return to 120s, got %+v", okAgain)
+	}
+
+	// 3. Long user interval (12h = 43200s) must NOT be clamped down to 6h (21600s)!
+	src12h := &db.Source{
+		Name:            "Daily 12h Feed",
+		Type:            db.SourceTypeWeb,
+		URL:             feedSrv.URL + "/12h.xml",
+		Enabled:         true,
+		CurrentLevel:    "L0",
+		PollIntervalSec: 43200,
+		RecipeYAML:      fmt.Sprintf("id: d12h\nversion: 1\nmatch:\n  url: %s/12h.xml\nfetch:\n  min_level: L0\nextract:\n  strategy: native_feed\n", feedSrv.URL),
+	}
+	_ = store.CreateSource(context.Background(), src12h, "initial")
+	out12h := sched.FetchSource(context.Background(), src12h)
+	fresh12h, _ := store.GetSource(context.Background(), src12h.ID)
+	if out12h.NextPollSec != 43200 || fresh12h.PollIntervalSec != 43200 {
+		t.Fatalf("12h user interval must be honored exactly (43200s), got out=%d stored=%d", out12h.NextPollSec, fresh12h.PollIntervalSec)
+	}
+}

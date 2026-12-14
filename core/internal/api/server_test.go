@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -1069,5 +1070,111 @@ func TestExternalRSSProbeImportTranslateAndOPMLBatch(t *testing.T) {
 	_ = json.Unmarshal(batchRes.Body.Bytes(), &bResp)
 	if bResp.Imported != 1 || bResp.Skipped != 1 || bResp.Failed != 0 {
 		t.Fatalf("expected imported=1 skipped=1 failed=0, got %+v (%s)", bResp, batchRes.Body.String())
+	}
+}
+
+func TestUpdatePollIntervalRecalculatesNextFetchAndWakesScheduler(t *testing.T) {
+	var hits atomic.Int32
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		_, _ = fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Live Poll</title><item><title>Entry %d</title><link>https://poll.test/%d</link><guid>p-%d</guid></item></channel></rss>`, n, n, n)
+	}))
+	defer feedSrv.Close()
+
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	tmpDir := t.TempDir()
+	cfg := config.Load()
+	cfg.AdminToken = "poll-tok"
+	cfg.SecretKey = "poll-secret"
+	cfg.PublicURL = "http://127.0.0.1:18088"
+	cfg.PanelHTTPSOnly = false
+	cfg.SchedulerEnabled = true
+	cfg.SchedulerTick = 10 * time.Second // long enough to prove TriggerNow wakes immediately!
+	cfg.DomainMinInterval = 0
+	cfg.MediaCacheDir = tmpDir
+
+	vault := crypto.NewVault(cfg.SecretKey)
+	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
+	l0 := ingest.NewL0Fetcher()
+	sched := scheduler.New(cfg, store, vault, l0, nil)
+	srv := NewServer(cfg, store, vault, mp, l0, nil, nil, sched, plugin.NewManager(tmpDir), nil)
+	handler := srv.Handler()
+
+	// Create a source initially set to 60 minutes (3600s), last fetched now, next_fetch_at = +60m.
+	src := &db.Source{
+		Name:            "Interval Test Feed",
+		Type:            db.SourceTypeWeb,
+		URL:             feedSrv.URL + "/feed.xml",
+		Enabled:         true,
+		CurrentLevel:    "L0",
+		PollIntervalSec: 3600,
+		NextFetchAt:     time.Now().UTC().Add(50 * time.Minute),
+		RecipeYAML:      fmt.Sprintf("id: poll-t\nversion: 1\nmatch:\n  url: %s/feed.xml\nfetch:\n  min_level: L0\nextract:\n  strategy: native_feed\n", feedSrv.URL),
+	}
+	if err := store.CreateSource(context.Background(), src, "initial"); err != nil {
+		t.Fatalf("CreateSource: %v", err)
+	}
+	// Simulate an older fetch 10 minutes ago (with next_fetch_at 50 min in the future).
+	// Calling RecordFetchResult sets last_fetch_at = now; then we shorten interval to 120s and also test overdue wakeup.
+	schedCtx, schedCancel := context.WithCancel(context.Background())
+	defer schedCancel()
+	go sched.Start(schedCtx)
+	time.Sleep(80 * time.Millisecond)
+	if hits.Load() != 0 {
+		t.Fatalf("source scheduled 50m in the future should not have been fetched yet, got %d hits", hits.Load())
+	}
+
+	// User edits refresh frequency down to 5 minutes (300s).
+	// Since last_fetch_at is nil, next_fetch_at immediately becomes <= now and TriggerNow() wakes the scheduler!
+	body, _ := json.Marshal(map[string]any{"poll_interval_sec": 300})
+	req := httptest.NewRequest("PUT", "/api/v1/sources/"+src.ID, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer poll-tok")
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/sources failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Wait up to 2s (well below the 10s SchedulerTick) for instant wakeup + fetch!
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && hits.Load() == 0 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if hits.Load() == 0 {
+		t.Fatalf("expected immediate scheduler wakeup after shortening poll interval, but 0 fetches occurred within 2s")
+	}
+
+	// Wait briefly for RecordFetchResult to commit, then assert exact 300s interval & next_fetch_at ~ now+300s!
+	time.Sleep(100 * time.Millisecond)
+	after, _ := store.GetSource(context.Background(), src.ID)
+	if after.PollIntervalSec != 300 {
+		t.Fatalf("expected PollIntervalSec to remain 300 after auto-fetch, got %d", after.PollIntervalSec)
+	}
+	rem := time.Until(after.NextFetchAt).Seconds()
+	if rem < 285 || rem > 305 {
+		t.Fatalf("expected next_fetch_at ~ 300s from now, got %.1fs", rem)
+	}
+
+	// Now user changes interval from 5 min (300s) to 20 min (1200s): next_fetch_at must recalculate to last_fetch_at + 1200s!
+	body2, _ := json.Marshal(map[string]any{"poll_interval_sec": 1200})
+	req2 := httptest.NewRequest("PUT", "/api/v1/sources/"+src.ID, bytes.NewReader(body2))
+	req2.Header.Set("Authorization", "Bearer poll-tok")
+	req2.Header.Set("Content-Type", "application/json")
+	rr2 := httptest.NewRecorder()
+	handler.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("second PUT failed: %d %s", rr2.Code, rr2.Body.String())
+	}
+	after2, _ := store.GetSource(context.Background(), src.ID)
+	rem2 := time.Until(after2.NextFetchAt).Seconds()
+	if after2.PollIntervalSec != 1200 || rem2 < 1185 || rem2 > 1205 {
+		t.Fatalf("expected PollIntervalSec=1200 and next_fetch_at ~ 1200s, got sec=%d rem=%.1fs", after2.PollIntervalSec, rem2)
 	}
 }

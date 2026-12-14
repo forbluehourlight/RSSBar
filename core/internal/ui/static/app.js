@@ -122,6 +122,28 @@
     return d.toLocaleDateString("zh-CN");
   }
 
+  function formatPollInterval(sec) {
+    const mins = Math.max(1, Math.round((sec || 1800) / 60));
+    if (mins >= 60 && mins % 60 === 0) {
+      return `每 ${mins / 60} 小时`;
+    }
+    return `每 ${mins} 分钟`;
+  }
+
+  function formatNextFetch(isoStr, enabled, lastStatus) {
+    if (!enabled) return "已暂停自动刷新";
+    if (lastStatus === "auth_expired") return "待更新登录态";
+    if (!isoStr) return "等待调度";
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return "等待调度";
+    const diffSec = Math.round((d.getTime() - Date.now()) / 1000);
+    if (diffSec <= 15) return "即将自动刷新";
+    if (diffSec < 60) return `${diffSec} 秒后刷新`;
+    if (diffSec < 3600) return `${Math.ceil(diffSec / 60)} 分钟后刷新`;
+    const hrs = (diffSec / 3600).toFixed(1).replace(/\.0$/, "");
+    return `${hrs} 小时后刷新`;
+  }
+
   function humanLevel(lvl) {
     const map = {
       L0: "极速直连",
@@ -505,6 +527,7 @@
           recipe_yaml: $("save-recipe").value,
           full_text: $("disc-fulltext").checked,
           proxy_media: $("disc-proxy").checked,
+          poll_minutes: Number($("save-poll-min") ? $("save-poll-min").value : 0),
           initial_items: d.preview_items || [],
         }),
       });
@@ -1166,7 +1189,10 @@
         const badge = detectSourceBadge(s);
         const isImportedRSS = Array.isArray(s.tags) && s.tags.includes("imported-rss");
         const rssUrl = `${state.publicURL}/feeds/${s.slug}.xml`;
-        const pollMin = Math.round((s.poll_interval_sec || 1800) / 60);
+        const pollLabel = formatPollInterval(s.poll_interval_sec);
+        const nextLabel = s.type === "web" ? formatNextFetch(s.next_fetch_at, s.enabled, s.last_status) : "";
+        const nextTitle = s.next_fetch_at ? `下次计划刷新：${new Date(s.next_fetch_at).toLocaleString("zh-CN")}` : "";
+        const lastTitle = s.last_fetch_at ? `上次刷新：${formatRelTime(s.last_fetch_at)}` : "尚未刷新";
         return `<div class="glass glass-interactive source-card">
           <div class="source-head">
             <div class="source-avatar" style="background:${badge.bg};">${esc(badge.txt)}</div>
@@ -1186,7 +1212,8 @@
             <span>📄 ${s.item_count} 篇</span>
             <span>⚡ ${esc(humanLevel(s.current_level))}</span>
             <span>⏱ ${s.last_latency_ms || 0}ms</span>
-            <span>🔄 每 ${pollMin} 分钟</span>
+            <span title="${esc(lastTitle)}">🔄 ${esc(pollLabel)}</span>
+            ${nextLabel ? `<span title="${esc(nextTitle)}">⏰ ${esc(nextLabel)}</span>` : ""}
             ${s.full_text ? `<span>📖 全文</span>` : ""}
           </div>
 
@@ -1341,7 +1368,7 @@
         state.translators = trRes.translators || [];
       } catch {}
     }
-    const pollMin = Math.max(5, Math.round((src.poll_interval_sec || 1800) / 60));
+    const pollMin = Math.max(1, Math.min(1440, Math.round((src.poll_interval_sec || 1800) / 60)));
     const tr = src.translation || { enabled: false, translator_id: "", target_lang: "zh-CN", mode: "bilingual", translate_body: true };
     const trOpts = [
       `<option value="" ${!tr.translator_id ? "selected" : ""}>跟随默认翻译引擎</option>`,
@@ -1349,10 +1376,28 @@
         (e) => `<option value="${esc(e.id)}" ${tr.translator_id === e.id ? "selected" : ""}>${esc(e.name)} (${esc(humanTranslatorProvider(e.provider))})</option>`
       ),
     ].join("");
+    const lastStr = src.last_fetch_at ? formatRelTime(src.last_fetch_at) : "尚未刷新";
+    const nextStr = src.type === "web" ? formatNextFetch(src.next_fetch_at, src.enabled, src.last_status) : "被动接收";
     openModal(
       `订阅设置 · ${src.name}`,
       `<div class="form-row"><label>显示名称</label><input id="ms-name" type="text" value="${esc(src.name)}" /></div>
-       <div class="form-row"><label>检查更新间隔（分钟）</label><input id="ms-poll" type="number" min="5" max="1440" value="${pollMin}" /></div>
+       <div class="form-row">
+         <label>自动刷新频率（分钟，1 ~ 1440）</label>
+         <input id="ms-poll" type="number" min="1" max="1440" value="${pollMin}" />
+         <div class="quick-examples" style="margin-top:8px;">
+           <span>快捷：</span>
+           <button class="chip-btn" data-ms-poll="1" type="button">1 分钟</button>
+           <button class="chip-btn" data-ms-poll="5" type="button">5 分钟</button>
+           <button class="chip-btn" data-ms-poll="10" type="button">10 分钟</button>
+           <button class="chip-btn" data-ms-poll="15" type="button">15 分钟</button>
+           <button class="chip-btn" data-ms-poll="30" type="button">30 分钟</button>
+           <button class="chip-btn" data-ms-poll="60" type="button">1 小时</button>
+           <button class="chip-btn" data-ms-poll="180" type="button">3 小时</button>
+           <button class="chip-btn" data-ms-poll="720" type="button">12 小时</button>
+           <button class="chip-btn" data-ms-poll="1440" type="button">24 小时</button>
+         </div>
+         <div class="hint-sm" style="margin-top:6px;">上次刷新：${esc(lastStr)} · 下次计划：${esc(nextStr)}（严格按设定间隔刷新，保存后立即生效）</div>
+       </div>
        <div class="switch-group mb-16">
          <label class="toggle-pill"><input id="ms-enabled" type="checkbox" ${src.enabled ? "checked" : ""} /> 开启自动更新</label>
          <label class="toggle-pill"><input id="ms-fulltext" type="checkbox" ${src.full_text ? "checked" : ""} /> 自动抓取全文</label>
@@ -1392,9 +1437,15 @@
          ${src.type === "web" ? `<button id="ms-heal" class="btn btn-warn" type="button">尝试自动修复规则</button>` : ""}
        </div>`
     );
+    $("modal-body").querySelectorAll("[data-ms-poll]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        $("ms-poll").value = btn.dataset.msPoll;
+      })
+    );
     $("ms-save").addEventListener("click", async () => {
       try {
-        const mins = Math.max(5, parseInt($("ms-poll").value, 10) || 30);
+        const rawMins = parseInt($("ms-poll").value, 10);
+        const mins = Math.max(1, Math.min(1440, isNaN(rawMins) ? 30 : rawMins));
         await api(`/api/v1/sources/${sourceID}`, {
           method: "PUT",
           body: JSON.stringify({
@@ -1417,7 +1468,7 @@
             translate_body: $("ms-tr-body").checked,
           }),
         });
-        toast("订阅与翻译设置已更新");
+        toast(`设置已保存：每 ${mins} 分钟自动刷新`);
         closeModal();
         loadSources();
       } catch (e) {

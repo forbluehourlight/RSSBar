@@ -77,13 +77,13 @@ func Load() Config {
 		SMTPDomain:  envStr("RSSBAR_SMTP_DOMAIN", defaultSMTPDomain),
 
 		SchedulerEnabled:    envBool("RSSBAR_SCHEDULER_ENABLED", true),
-		SchedulerTick:       time.Duration(envInt("RSSBAR_SCHEDULER_TICK_SECONDS", 30)) * time.Second,
+		SchedulerTick:       time.Duration(envInt("RSSBAR_SCHEDULER_TICK_SECONDS", 10)) * time.Second,
 		L0Concurrency:       envInt("RSSBAR_L0_CONCURRENCY", 16),
 		MaxConcurrentFetch:  envInt("RSSBAR_MAX_CONCURRENT_FETCHES", 6),
 		DomainMinInterval:   time.Duration(envInt("RSSBAR_DOMAIN_MIN_INTERVAL_SECONDS", 3)) * time.Second,
 		DefaultPollInterval: time.Duration(envInt("RSSBAR_DEFAULT_POLL_MINUTES", 30)) * time.Minute,
-		MinPollInterval:     time.Duration(envInt("RSSBAR_MIN_POLL_MINUTES", 5)) * time.Minute,
-		MaxPollInterval:     time.Duration(envInt("RSSBAR_MAX_POLL_MINUTES", 360)) * time.Minute,
+		MinPollInterval:     time.Duration(envInt("RSSBAR_MIN_POLL_MINUTES", 1)) * time.Minute,
+		MaxPollInterval:     time.Duration(envInt("RSSBAR_MAX_POLL_MINUTES", 1440)) * time.Minute,
 
 		WorkerURL:     strings.TrimRight(envStr("RSSBAR_WORKER_URL", "http://127.0.0.1:8001"), "/"),
 		WorkerToken:   envStr("RSSBAR_WORKER_TOKEN", ""),
