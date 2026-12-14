@@ -1,13 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  GlassButton,
-  GlassButtonGroup,
-  GlassButtonGroupItem,
-  GlassButtonGroupSeparator,
-  GlassTabs,
-} from '@/components/liquid-glass'
+import { GlassButton, GlassTabs } from '@/components/liquid-glass'
 import { Switch } from '@/components/liquid-glass/controls/Switch'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { toast } from '@/components/liquid-glass/glass-toast'
 import {
   AppIcon,
@@ -18,7 +11,7 @@ import {
   PlusSignIcon,
   SparklesIcon,
 } from '@/components/Icons'
-import { GLASS, Pill, PreviewCard } from '@/components/ui'
+import { GLASS, Pill, PreviewCard, QuietButton, TextInput } from '@/components/ui'
 import { api, copyText } from '@/lib/api'
 import type {
   PreviewItem,
@@ -640,39 +633,29 @@ export function VisualStudio({ open, initialUrl, onClose, onCreated }: VisualStu
           }}
           className="flex min-w-0 flex-1 items-center gap-2"
         >
-          <GlassInput
-            size="md"
+          <TextInput
             value={urlInput}
             onValueChange={setUrlInput}
             placeholder="输入目标网页地址"
-            clearLabel="清空"
-            className="min-w-0 flex-1"
+            wrapperClassName="min-w-0 flex-1"
           />
-          <GlassButton
-            type="submit"
-            size="md"
-            material="tinted"
-            className={GLASS.subtle}
-            icon={<AppIcon icon={ArrowReloadHorizontalIcon} />}
-          >
-            加载
-          </GlassButton>
+          <QuietButton type="submit" size="md">
+            <AppIcon icon={ArrowReloadHorizontalIcon} /> 加载
+          </QuietButton>
         </form>
 
-        <GlassButtonGroup aria-label="画布工具" size="md" className={GLASS.group}>
-          <GlassButtonGroupItem onClick={applySuggested} aria-label="智能自动框选">
+        <div className="flex items-center gap-1.5">
+          <QuietButton size="md" onClick={applySuggested} aria-label="智能自动框选">
             <AppIcon icon={SparklesIcon} />
             <span className="hidden md:inline">自动</span>
-          </GlassButtonGroupItem>
-          <GlassButtonGroupSeparator />
-          <GlassButtonGroupItem onClick={resetSelection} aria-label="清空重选">
+          </QuietButton>
+          <QuietButton size="md" onClick={resetSelection} aria-label="清空重选">
             清空
-          </GlassButtonGroupItem>
-          <GlassButtonGroupSeparator />
-          <GlassButtonGroupItem onClick={onClose} aria-label="关闭画布">
+          </QuietButton>
+          <QuietButton size="md" onClick={onClose} aria-label="关闭画布">
             <AppIcon icon={Cancel01Icon} />
-          </GlassButtonGroupItem>
-        </GlassButtonGroup>
+          </QuietButton>
+        </div>
       </header>
 
       {/* Field Selection Bar */}
@@ -717,24 +700,23 @@ export function VisualStudio({ open, initialUrl, onClose, onCreated }: VisualStu
           })}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          <GlassButtonGroup aria-label="条目范围调整" size="sm" className={GLASS.group}>
-            <GlassButtonGroupItem
-              aria-label="缩小范围"
-              disabled={!(chainInfo.len > 1 && chainInfo.idx > 0)}
-              onClick={() => adjustScope(-1)}
-            >
-              <AppIcon icon={MinusSignIcon} />
-            </GlassButtonGroupItem>
-            <GlassButtonGroupSeparator />
-            <GlassButtonGroupItem
-              aria-label="扩大范围"
-              disabled={!(chainInfo.len > 1 && chainInfo.idx < chainInfo.len - 1)}
-              onClick={() => adjustScope(1)}
-            >
-              <AppIcon icon={PlusSignIcon} />
-            </GlassButtonGroupItem>
-          </GlassButtonGroup>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <QuietButton
+            size="xs"
+            aria-label="缩小范围"
+            disabled={!(chainInfo.len > 1 && chainInfo.idx > 0)}
+            onClick={() => adjustScope(-1)}
+          >
+            <AppIcon icon={MinusSignIcon} />
+          </QuietButton>
+          <QuietButton
+            size="xs"
+            aria-label="扩大范围"
+            disabled={!(chainInfo.len > 1 && chainInfo.idx < chainInfo.len - 1)}
+            onClick={() => adjustScope(1)}
+          >
+            <AppIcon icon={PlusSignIcon} />
+          </QuietButton>
           <Pill tone={matchCount > 0 ? 'ok' : 'neutral'}>
             {matchCount > 0 ? `已框选 ${matchCount} 条` : '待点选'}
           </Pill>
@@ -858,16 +840,13 @@ export function VisualStudio({ open, initialUrl, onClose, onCreated }: VisualStu
             {previewTab === 'xml' && (
               <div className="space-y-2">
                 <div className="flex justify-end">
-                  <GlassButton
-                    size="sm"
-                    material="tinted"
-                    className={GLASS.subtle}
-                    icon={<AppIcon icon={Copy01Icon} />}
+                  <QuietButton
+                    size="xs"
                     disabled={!rssXML}
                     onClick={() => copyText(rssXML, '已复制 XML')}
                   >
-                    复制 XML
-                  </GlassButton>
+                    <AppIcon icon={Copy01Icon} /> 复制 XML
+                  </QuietButton>
                 </div>
                 <pre className="overflow-x-auto rounded-xl border border-border bg-code p-3 font-mono text-[11px] leading-relaxed text-foreground">
                   {rssXML || '<!-- 选取条目后将生成标准 RSS 2.0 XML -->'}
@@ -879,36 +858,24 @@ export function VisualStudio({ open, initialUrl, onClose, onCreated }: VisualStu
               <div className="space-y-3">
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-muted-foreground">条目容器 (item_selector)</label>
-                  <GlassInput
-                    size="sm"
-                    value={manItem}
-                    onValueChange={setManItem}
-                    placeholder="如 article.post"
-                    className="w-full"
-                  />
+                  <TextInput size="sm" value={manItem} onValueChange={setManItem} placeholder="如 article.post" />
                 </div>
                 {VS_FIELD_ORDER.map((k) => (
                   <div key={k} className="space-y-1">
                     <label className="text-[11px] font-medium text-muted-foreground">
                       {VS_FIELD_META[k].label} ({k})
                     </label>
-                    <GlassInput
+                    <TextInput
                       size="sm"
                       value={manFields[k]}
                       onValueChange={(v) => setManFields((prev) => ({ ...prev, [k]: v }))}
                       placeholder="相对 CSS 选择器"
-                      className="w-full"
                     />
                   </div>
                 ))}
-                <GlassButton
-                  size="md"
-                  material="tinted"
-                  className={`w-full ${GLASS.subtle}`}
-                  onClick={applyManualSelectors}
-                >
+                <QuietButton size="sm" className="w-full" onClick={applyManualSelectors}>
                   应用规则并重新框选
-                </GlassButton>
+                </QuietButton>
               </div>
             )}
           </div>
@@ -928,33 +895,29 @@ export function VisualStudio({ open, initialUrl, onClose, onCreated }: VisualStu
               </div>
             )}
 
-            <GlassInput
-              size="md"
-              value={feedName}
-              onValueChange={setFeedName}
-              placeholder="订阅名称"
-              clearLabel="清空"
-              className="w-full"
-            />
+            <TextInput value={feedName} onValueChange={setFeedName} placeholder="订阅名称" />
 
             <div className="flex items-center justify-between gap-3">
               <Switch size="sm" label="抓取全文" checked={fullText} onChange={setFullText} />
               <Switch size="sm" label="图片中转" checked={proxyMedia} onChange={setProxyMedia} />
             </div>
 
-            <GlassButton
-              size="md"
-              material="tinted"
-              className={`w-full ${GLASS.primary}`}
-              disabled={items.length === 0 || saving || !sessionId}
-              onClick={handleConfirm}
-            >
-              {saving
-                ? '生成中…'
-                : items.length > 0
-                  ? `生成 RSS 订阅（${items.length} 条）`
-                  : '请先点选条目'}
-            </GlassButton>
+            <div className="flex justify-end">
+              <GlassButton
+                aria-label="生成 RSS 订阅"
+                size="sm"
+                material="tinted"
+                className={GLASS.primary}
+                disabled={items.length === 0 || saving || !sessionId}
+                onClick={handleConfirm}
+              >
+                {saving
+                  ? '生成中…'
+                  : items.length > 0
+                    ? `生成 RSS（${items.length} 条）`
+                    : '请先点选条目'}
+              </GlassButton>
+            </div>
           </div>
         </aside>
       </div>

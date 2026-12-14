@@ -1,13 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  GlassButton,
-  GlassButtonGroup,
-  GlassButtonGroupItem,
-  GlassButtonGroupSeparator,
-  GlassTabs,
-} from '@/components/liquid-glass'
+import { GlassButton, GlassTabs } from '@/components/liquid-glass'
 import { Switch } from '@/components/liquid-glass/controls/Switch'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { toast } from '@/components/liquid-glass/glass-toast'
 import {
   AppIcon,
@@ -17,7 +10,7 @@ import {
   RefreshIcon,
 } from '@/components/Icons'
 import { SocialRecoveryDialog } from '@/components/GlobalModals'
-import { GLASS, Panel, PanelHeader, Pill, PreviewCard, StatusDot } from '@/components/ui'
+import { GLASS, Panel, PanelHeader, Pill, PreviewCard, QuietButton, StatusDot, TextInput } from '@/components/ui'
 import { api, copyText, STORAGE_KEYS } from '@/lib/api'
 import type { DiscoverResponse, SocialPlatformStatus, SocialStatusResponse, WeChatAccount } from '@/lib/types'
 
@@ -76,16 +69,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
   const [otherBusy, setOtherBusy] = useState(false)
 
   // Recovery dialog
-  const [recovery, setRecovery] = useState<{
-    open: boolean
-    title: string
-    error: string
-    vaultDomain: string
-    url: string
-    name: string
-    fullText: boolean
-    recipeYaml: string
-  }>({
+  const [recovery, setRecovery] = useState({
     open: false,
     title: '',
     error: '',
@@ -129,7 +113,6 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
     railRef.current?.scrollBy({ left: dir * 200, behavior: 'smooth' })
   }
 
-  // Build X URL respecting mode + filters + pasted full URL auto-detection
   const buildXUrl = (rawVal?: string): string => {
     const raw = (rawVal ?? xInput).trim()
     if (!raw) return ''
@@ -353,25 +336,29 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
             {status?.default_proxy_set && <Pill tone="ok">代理已配置</Pill>}
             {status?.alert_webhook_enabled && <Pill tone="neutral">告警已开</Pill>}
           </div>
-          <GlassButtonGroup aria-label="平台切换与刷新" size="sm" className={GLASS.group}>
-            <GlassButtonGroupItem aria-label="上一个平台" disabled={activeIdx <= 0} onClick={() => scrollRailBy(-1)}>
+          <div className="flex items-center gap-1">
+            <QuietButton
+              size="xs"
+              aria-label="上一个平台"
+              disabled={activeIdx <= 0}
+              onClick={() => scrollRailBy(-1)}
+            >
               <AppIcon icon={ArrowLeft01Icon} />
-            </GlassButtonGroupItem>
-            <GlassButtonGroupItem
+            </QuietButton>
+            <QuietButton
+              size="xs"
               aria-label="下一个平台"
               disabled={activeIdx >= platforms.length - 1}
               onClick={() => scrollRailBy(1)}
             >
               <AppIcon icon={ArrowRight01Icon} />
-            </GlassButtonGroupItem>
-            <GlassButtonGroupSeparator />
-            <GlassButtonGroupItem aria-label="刷新平台状态" onClick={() => void onRefreshStatus()}>
+            </QuietButton>
+            <QuietButton size="xs" aria-label="刷新平台状态" onClick={() => void onRefreshStatus()}>
               <AppIcon icon={RefreshIcon} />
-            </GlassButtonGroupItem>
-          </GlassButtonGroup>
+            </QuietButton>
+          </div>
         </div>
 
-        {/* Scrollable Rail */}
         <div ref={railRef} className="flex gap-2 overflow-x-auto no-scrollbar pb-1">
           {platforms.map((p) => {
             const selected = p.id === activePlat
@@ -411,7 +398,6 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
           })}
         </div>
 
-        {/* Subtle progress track */}
         <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
           <div
             className="h-full rounded-full bg-foreground/40 transition-all duration-200"
@@ -434,19 +420,12 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
             title="X (Twitter)"
             subtitle="零登录实时流 · 支持主页、公开列表、关键词与单条长文"
             action={
-              <GlassButton
-                size="sm"
-                material="tinted"
-                className={GLASS.subtle}
-                icon={<AppIcon icon={Key01Icon} />}
-                onClick={() => onJumpVault('x.com')}
-              >
-                配置凭据
-              </GlassButton>
+              <QuietButton size="sm" onClick={() => onJumpVault('x.com')}>
+                <AppIcon icon={Key01Icon} /> 配置凭据
+              </QuietButton>
             }
           />
 
-          {/* 6-Channel Readiness Strip */}
           <div className="flex flex-wrap items-center gap-1.5">
             <Pill tone={xc?.ssr_relay_ready !== false ? 'ok' : 'neutral'}>零登录主通道</Pill>
             <Pill tone={xc?.syndication_list_ready !== false ? 'ok' : 'neutral'}>公开列表通道</Pill>
@@ -478,10 +457,9 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
               e.preventDefault()
               void handleXAction(true)
             }}
-            className="flex flex-col gap-2 sm:flex-row sm:items-center"
+            className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
           >
-            <GlassInput
-              size="md"
+            <TextInput
               value={xInput}
               onValueChange={setXInput}
               placeholder={
@@ -493,20 +471,14 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                       ? '粘贴推文链接或状态 ID'
                       : '输入 @用户名 或主页链接'
               }
-              clearLabel="清空"
-              className="w-full sm:flex-1"
+              wrapperClassName="w-full sm:flex-1 h-10"
             />
             <div className="flex items-center gap-2">
-              <GlassButton
-                type="submit"
-                size="md"
-                material="tinted"
-                className={GLASS.subtle}
-                disabled={xBusy}
-              >
+              <QuietButton type="submit" size="md" disabled={xBusy}>
                 {xBusy ? '处理中…' : '预览'}
-              </GlassButton>
+              </QuietButton>
               <GlassButton
+                aria-label="一键订阅"
                 type="button"
                 size="md"
                 material="tinted"
@@ -551,13 +523,14 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
           </div>
 
           {xPreview && (
-            <div className="space-y-3 rounded-2xl border border-border bg-background/50 p-4">
+            <div className="space-y-3 rounded-xl border border-border bg-background/50 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs">
                   <span className="font-semibold text-foreground">{xPreview.name || xInput}</span>
                   <Pill tone="ok">{(xPreview.preview_items || []).length} 条</Pill>
                 </div>
                 <GlassButton
+                  aria-label="确认订阅并复制"
                   size="sm"
                   material="tinted"
                   className={GLASS.accent}
@@ -578,9 +551,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
           )}
 
           <details className="rounded-xl border border-border bg-background/60 px-3.5 py-2.5 text-xs text-muted-foreground">
-            <summary className="cursor-pointer list-none font-medium text-foreground">
-              稳定抓取建议
-            </summary>
+            <summary className="cursor-pointer list-none font-medium text-foreground">稳定抓取建议</summary>
             <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
               <div>1. 公开 X List 无需登录即可按时间序拉取多名博主动态。</div>
               <div>2. 个人号直连可在「凭据」中填入浏览器 Cookie，内存占用极低。</div>
@@ -596,15 +567,9 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
             title="微信公众号"
             subtitle="搜索公众号一键订阅，自动中转防盗链图片并保留全文"
             action={
-              <GlassButton
-                size="sm"
-                material="tinted"
-                className={GLASS.subtle}
-                icon={<AppIcon icon={Key01Icon} />}
-                onClick={() => onJumpVault('mp.weixin.qq.com')}
-              >
-                配置凭据
-              </GlassButton>
+              <QuietButton size="sm" onClick={() => onJumpVault('mp.weixin.qq.com')}>
+                <AppIcon icon={Key01Icon} /> 配置凭据
+              </QuietButton>
             }
           />
           <form
@@ -612,17 +577,16 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
               e.preventDefault()
               void searchWeChat()
             }}
-            className="flex flex-col gap-2 sm:flex-row sm:items-center"
+            className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
           >
-            <GlassInput
-              size="md"
+            <TextInput
               value={wxQuery}
               onValueChange={setWxQuery}
               placeholder="输入公众号名称，如 晚点LatePost、机器之心"
-              clearLabel="清空"
-              className="w-full sm:flex-1"
+              wrapperClassName="w-full sm:flex-1 h-10"
             />
             <GlassButton
+              aria-label="搜索公众号"
               type="submit"
               size="md"
               material="tinted"
@@ -647,24 +611,21 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                       {acc.signature ? ` · ${acc.signature}` : ''}
                     </div>
                   </div>
-                  <GlassButton
-                    size="sm"
-                    material="tinted"
-                    className={GLASS.primary}
+                  <QuietButton
+                    variant="solid"
+                    size="xs"
                     disabled={wxSubBusy === acc.fakeid}
                     onClick={() => void subscribeWeChat(acc)}
                   >
                     {wxSubBusy === acc.fakeid ? '订阅中' : '订阅'}
-                  </GlassButton>
+                  </QuietButton>
                 </div>
               ))}
             </div>
           )}
 
           <details className="rounded-xl border border-border bg-background/60 px-3.5 py-2.5 text-xs text-muted-foreground">
-            <summary className="cursor-pointer list-none font-medium text-foreground">
-              凭据同步说明
-            </summary>
+            <summary className="cursor-pointer list-none font-medium text-foreground">凭据同步说明</summary>
             <p className="mt-2">
               登录 mp.weixin.qq.com 后，使用伴侣扩展一键同步 Cookie 与 Token，或在「凭据」中手动粘贴。
             </p>
@@ -678,15 +639,9 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
             title="小红书"
             subtitle="订阅博主主页图文与视频笔记，自动保留跳转令牌"
             action={
-              <GlassButton
-                size="sm"
-                material="tinted"
-                className={GLASS.subtle}
-                icon={<AppIcon icon={Key01Icon} />}
-                onClick={() => onJumpVault('xiaohongshu.com')}
-              >
-                配置凭据
-              </GlassButton>
+              <QuietButton size="sm" onClick={() => onJumpVault('xiaohongshu.com')}>
+                <AppIcon icon={Key01Icon} /> 配置凭据
+              </QuietButton>
             }
           />
           <form
@@ -704,17 +659,16 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                 setOtherBusy(false)
               }
             }}
-            className="flex flex-col gap-2 sm:flex-row sm:items-center"
+            className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
           >
-            <GlassInput
-              size="md"
+            <TextInput
               value={xhsInput}
               onValueChange={setXhsInput}
               placeholder="粘贴博主主页链接或用户 ID"
-              clearLabel="清空"
-              className="w-full sm:flex-1"
+              wrapperClassName="w-full sm:flex-1 h-10"
             />
             <GlassButton
+              aria-label="探测订阅"
               type="submit"
               size="md"
               material="tinted"
@@ -725,9 +679,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
             </GlassButton>
           </form>
           <details className="rounded-xl border border-border bg-background/60 px-3.5 py-2.5 text-xs text-muted-foreground">
-            <summary className="cursor-pointer list-none font-medium text-foreground">
-              风控与稳定建议
-            </summary>
+            <summary className="cursor-pointer list-none font-medium text-foreground">风控与稳定建议</summary>
             <p className="mt-2">
               建议配置浏览器登录态 Cookie，并搭配住宅出口或伴侣扩展本地中继推送以提高稳定性。
             </p>
@@ -741,15 +693,9 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
             title="知乎"
             subtitle="支持专栏、答主主页动态与每日热榜"
             action={
-              <GlassButton
-                size="sm"
-                material="tinted"
-                className={GLASS.subtle}
-                icon={<AppIcon icon={Key01Icon} />}
-                onClick={() => onJumpVault('zhihu.com')}
-              >
-                配置凭据
-              </GlassButton>
+              <QuietButton size="sm" onClick={() => onJumpVault('zhihu.com')}>
+                <AppIcon icon={Key01Icon} /> 配置凭据
+              </QuietButton>
             }
           />
           <form
@@ -766,18 +712,17 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                 setOtherBusy(false)
               }
             }}
-            className="flex flex-col gap-2 sm:flex-row sm:items-center"
+            className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
           >
-            <GlassInput
-              size="md"
+            <TextInput
               value={zhihuInput}
               onValueChange={setZhihuInput}
               placeholder="粘贴专栏或个人主页链接，如 zhuanlan.zhihu.com/..."
-              clearLabel="清空"
-              className="w-full sm:flex-1"
+              wrapperClassName="w-full sm:flex-1 h-10"
             />
             <div className="flex items-center gap-2">
               <GlassButton
+                aria-label="探测订阅"
                 type="submit"
                 size="md"
                 material="tinted"
@@ -786,11 +731,8 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
               >
                 {otherBusy ? '探测中…' : '探测订阅'}
               </GlassButton>
-              <GlassButton
-                type="button"
+              <QuietButton
                 size="md"
-                material="tinted"
-                className={GLASS.subtle}
                 disabled={otherBusy}
                 onClick={async () => {
                   setOtherBusy(true)
@@ -808,7 +750,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                 }}
               >
                 订阅热榜
-              </GlassButton>
+              </QuietButton>
             </div>
           </form>
         </Panel>
@@ -838,17 +780,16 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                 setOtherBusy(false)
               }
             }}
-            className="flex flex-col gap-2 sm:flex-row sm:items-center"
+            className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
           >
-            <GlassInput
-              size="md"
+            <TextInput
               value={bskyInput}
               onValueChange={setBskyInput}
               placeholder="输入账号名，如 bsky.app 或 jay.bsky.team"
-              clearLabel="清空"
-              className="w-full sm:flex-1"
+              wrapperClassName="w-full sm:flex-1 h-10"
             />
             <GlassButton
+              aria-label="一键订阅"
               type="submit"
               size="md"
               material="tinted"

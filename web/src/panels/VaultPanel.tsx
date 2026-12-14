@@ -1,10 +1,9 @@
 import { useEffect, useState } from 'react'
 import { GlassButton, GlassTabs } from '@/components/liquid-glass'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { toast } from '@/components/liquid-glass/glass-toast'
 import { AppIcon, Delete02Icon, LockIcon, RefreshIcon } from '@/components/Icons'
 import { ConfirmDialog } from '@/components/GlobalModals'
-import { EmptyState, FieldRow, GLASS, Panel, PanelHeader, Pill } from '@/components/ui'
+import { EmptyState, FieldRow, GLASS, Panel, PanelHeader, Pill, QuietButton, TextInput } from '@/components/ui'
 import { api, formatRelTime } from '@/lib/api'
 import type { CredentialItem } from '@/lib/types'
 
@@ -37,7 +36,6 @@ export function VaultPanel({
   const [cookies, setCookies] = useState('')
   const [proxyUrl, setProxyUrl] = useState('')
 
-  // Platform-specific header fields
   const [xBearer, setXBearer] = useState('')
   const [xBridge, setXBridge] = useState('')
   const [xTapi, setXTapi] = useState('')
@@ -138,7 +136,7 @@ export function VaultPanel({
       <Panel className="space-y-4 lg:col-span-7">
         <PanelHeader title="平台凭据与加速" subtitle="本地 AES-256-GCM 加密，永不明文回显" />
 
-        <div className="overflow-x-auto no-scrollbar">
+        <div className="max-w-full overflow-x-auto no-scrollbar py-0.5">
           <GlassTabs
             aria-label="凭据平台"
             size="md"
@@ -160,23 +158,15 @@ export function VaultPanel({
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <FieldRow label="目标域名">
-            <GlassInput
-              size="md"
+            <TextInput
               value={domain}
               onValueChange={setDomain}
               disabled={plat !== 'custom'}
               placeholder="如 example.com"
-              className="w-full"
             />
           </FieldRow>
           <FieldRow label="备注名称">
-            <GlassInput
-              size="md"
-              value={label}
-              onValueChange={setLabel}
-              placeholder="如 主账号"
-              className="w-full"
-            />
+            <TextInput value={label} onValueChange={setLabel} placeholder="如 主账号" />
           </FieldRow>
         </div>
 
@@ -193,46 +183,20 @@ export function VaultPanel({
         {plat === 'x.com' && (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <FieldRow label="X API v2 Bearer">
-              <GlassInput
-                type="password"
-                size="md"
-                value={xBearer}
-                onValueChange={setXBearer}
-                placeholder="可选"
-                className="w-full"
-              />
+              <TextInput type="password" value={xBearer} onValueChange={setXBearer} placeholder="可选" />
             </FieldRow>
             <FieldRow label="镜像池地址" hint="逗号分隔">
-              <GlassInput
-                size="md"
-                value={xBridge}
-                onValueChange={setXBridge}
-                placeholder="https://nitter..."
-                className="w-full"
-              />
+              <TextInput value={xBridge} onValueChange={setXBridge} placeholder="https://nitter..." />
             </FieldRow>
-            <FieldRow label="托管网关 API Key">
-              <GlassInput
-                type="password"
-                size="md"
-                value={xTapi}
-                onValueChange={setXTapi}
-                placeholder="可选"
-                className="w-full"
-              />
+            <FieldRow label="托管网关 Key">
+              <TextInput type="password" value={xTapi} onValueChange={setXTapi} placeholder="可选" />
             </FieldRow>
           </div>
         )}
 
         {plat === 'mp.weixin.qq.com' && (
           <FieldRow label="公众平台 Token">
-            <GlassInput
-              size="md"
-              value={wxToken}
-              onValueChange={setWxToken}
-              placeholder="后台 URL 中的 token 数字串"
-              className="w-full"
-            />
+            <TextInput value={wxToken} onValueChange={setWxToken} placeholder="后台 URL 中的 token 数字串" />
           </FieldRow>
         )}
 
@@ -249,21 +213,17 @@ export function VaultPanel({
         )}
 
         <FieldRow label="专属出口代理" hint="可选">
-          <GlassInput
-            size="md"
-            value={proxyUrl}
-            onValueChange={setProxyUrl}
-            placeholder="如 socks5://100.x.x.x:1080 或 http://..."
-            className="w-full"
-          />
+          <TextInput value={proxyUrl} onValueChange={setProxyUrl} placeholder="如 socks5://100.x.x.x:1080 或 http://..." />
         </FieldRow>
 
-        <div className="flex justify-end">
+        <div className="flex justify-end pt-1">
           <GlassButton
-            size="md"
+            aria-label="加密保存"
+            size="sm"
             material="tinted"
             className={GLASS.primary}
             icon={<AppIcon icon={LockIcon} />}
+            iconPosition="start"
             disabled={saving}
             onClick={saveCredential}
           >
@@ -277,26 +237,18 @@ export function VaultPanel({
         <PanelHeader
           title={`已保存凭据 (${credentials.length})`}
           action={
-            <GlassButton
-              size="sm"
-              material="tinted"
-              className={GLASS.subtle}
-              aria-label="刷新凭据"
-              icon={<AppIcon icon={RefreshIcon} />}
-              onClick={() => void onRefresh()}
-            />
+            <QuietButton size="sm" aria-label="刷新凭据" onClick={() => void onRefresh()}>
+              <AppIcon icon={RefreshIcon} />
+            </QuietButton>
           }
         />
 
         {credentials.length === 0 ? (
           <EmptyState title="暂无已存凭据" hint="公开网站与大部分平台零登录即可抓取，按需在此补充。" />
         ) : (
-          <div className="space-y-2.5">
+          <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-background/50">
             {credentials.map((c) => (
-              <div
-                key={c.id}
-                className="flex items-center justify-between gap-3 rounded-xl border border-border bg-background/60 px-3.5 py-3"
-              >
+              <div key={c.id} className="flex items-center justify-between gap-3 px-3.5 py-3">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="truncate font-mono text-xs font-semibold text-foreground">{c.domain}</span>
@@ -307,14 +259,14 @@ export function VaultPanel({
                     {c.updated_at ? ` · ${formatRelTime(c.updated_at)}` : ''}
                   </div>
                 </div>
-                <GlassButton
-                  size="sm"
-                  material="tinted"
-                  className={GLASS.subtle}
+                <QuietButton
+                  variant="danger"
+                  size="xs"
                   aria-label={`移除 ${c.domain}`}
-                  icon={<AppIcon icon={Delete02Icon} />}
                   onClick={() => setDeleteTarget(c)}
-                />
+                >
+                  <AppIcon icon={Delete02Icon} />
+                </QuietButton>
               </div>
             ))}
           </div>

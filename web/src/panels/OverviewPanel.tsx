@@ -1,16 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import {
-  GlassActionButton,
-  GlassButton,
-  GlassButtonGroup,
-  GlassButtonGroupItem,
-  GlassButtonGroupSeparator,
-  GlassTabs,
-} from '@/components/liquid-glass'
+import { GlassActionButton, GlassButton, GlassTabs } from '@/components/liquid-glass'
 import { Checkbox } from '@/components/liquid-glass/controls/Checkbox'
 import { Switch } from '@/components/liquid-glass/controls/Switch'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
-import { GlassSelect } from '@/components/liquid-glass/glass-select'
 import { toast } from '@/components/liquid-glass/glass-toast'
 import {
   AppIcon,
@@ -24,7 +15,18 @@ import {
   SparklesIcon,
   Upload01Icon,
 } from '@/components/Icons'
-import { GLASS, Panel, PanelHeader, Pill, PreviewCard, StatusDot } from '@/components/ui'
+import {
+  FieldRow,
+  GLASS,
+  Panel,
+  PanelHeader,
+  Pill,
+  PreviewCard,
+  QuietButton,
+  SelectField,
+  StatusDot,
+  TextInput,
+} from '@/components/ui'
 import { api, copyText, downloadOPML, LANG_OPTIONS, POLL_OPTIONS, SCOPE_OPTIONS } from '@/lib/api'
 import type {
   DiscoverResponse,
@@ -36,7 +38,6 @@ import type {
   RSSBatchItemResult,
   RSSImportResponse,
   RSSProbeResponse,
-  Source,
   StatsResponse,
   TabId,
   Translator,
@@ -573,7 +574,6 @@ export function OverviewPanel({
               <span>异常 {errSrc}</span>
             </div>
           </div>
-          {/* Mini 24h Spark Bars */}
           <div className="flex h-12 w-28 shrink-0 items-end gap-1" title={`24h 执行 ${stats?.fetches_last_24h ?? 0} 次`}>
             {buckets.slice(-12).map((b, idx) => {
               const total = b.ok + b.not_modified + b.error
@@ -627,7 +627,7 @@ export function OverviewPanel({
       </div>
 
       {/* Unified Creation Workbench */}
-      <Panel className="space-y-5">
+      <Panel className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="max-w-full overflow-x-auto no-scrollbar py-0.5">
             <GlassTabs
@@ -658,15 +658,13 @@ export function OverviewPanel({
                 e.preventDefault()
                 void runDiscover().catch(() => {})
               }}
-              className="flex flex-col gap-2 sm:flex-row sm:items-center"
+              className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
             >
-              <GlassInput
-                size="md"
+              <TextInput
                 value={discUrl}
                 onValueChange={setDiscUrl}
                 placeholder="粘贴任意网页、博客或资讯网址"
-                clearLabel="清空"
-                className="w-full sm:flex-1"
+                wrapperClassName="w-full sm:flex-1 h-10"
               />
               <GlassActionButton
                 aria-label="识别预览"
@@ -684,7 +682,6 @@ export function OverviewPanel({
               </GlassActionButton>
             </form>
 
-            {/* Quick examples & compact toggles */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs text-faint">示例</span>
@@ -710,23 +707,22 @@ export function OverviewPanel({
 
             <details className="rounded-xl border border-border bg-background/60 px-3.5 py-2.5">
               <summary className="cursor-pointer list-none text-xs font-medium text-muted-foreground hover:text-foreground">
-                高级选项（提取提示词 / 强制解析网页）
+                高级选项（提取提示词 / 忽略原生 RSS）
               </summary>
               <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center">
-                <GlassInput
+                <TextInput
                   size="sm"
                   value={discHint}
                   onValueChange={setDiscHint}
                   placeholder="可选：说明想提取的内容（如仅保留原创文章）"
-                  className="w-full sm:flex-1"
+                  wrapperClassName="w-full sm:flex-1"
                 />
                 <Switch size="sm" label="忽略原生 RSS" checked={discForceAI} onChange={setDiscForceAI} />
               </div>
             </details>
 
-            {/* Discovery Result */}
             {discRes && (
-              <div className="space-y-4 rounded-2xl border border-border bg-background/50 p-4">
+              <div className="space-y-4 rounded-xl border border-border bg-background/50 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Pill tone="neutral">{discRes.level_used || 'L0'}</Pill>
@@ -739,23 +735,18 @@ export function OverviewPanel({
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    <QuietButton size="sm" onClick={() => onOpenVisual(discRes.site_url || discUrl)}>
+                      <AppIcon icon={Cursor02Icon} /> 可视化微调
+                    </QuietButton>
                     <GlassButton
-                      size="md"
-                      material="tinted"
-                      className={GLASS.subtle}
-                      icon={<AppIcon icon={Cursor02Icon} />}
-                      onClick={() => onOpenVisual(discRes.site_url || discUrl)}
-                    >
-                      可视化微调
-                    </GlassButton>
-                    <GlassButton
-                      size="md"
+                      aria-label="订阅并复制 RSS"
+                      size="sm"
                       material="tinted"
                       className={GLASS.accent}
                       disabled={savingDisc}
                       onClick={saveDiscovered}
                     >
-                      {savingDisc ? '保存中…' : '订阅并复制 RSS'}
+                      {savingDisc ? '保存中…' : '订阅并复制'}
                     </GlassButton>
                   </div>
                 </div>
@@ -766,24 +757,18 @@ export function OverviewPanel({
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:items-end">
-                  <div className="space-y-2">
-                    <label className="text-sm font-medium text-foreground">订阅名称</label>
-                    <GlassInput
-                      size="lg"
-                      value={saveName}
-                      onValueChange={setSaveName}
-                      placeholder="输入订阅名称"
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <FieldRow label="订阅名称">
+                    <TextInput value={saveName} onValueChange={setSaveName} placeholder="输入订阅名称" />
+                  </FieldRow>
+                  <FieldRow label="刷新频率">
+                    <SelectField
+                      value={savePoll}
+                      onValueChange={setSavePoll}
+                      options={POLL_OPTIONS}
                       className="w-full"
                     />
-                  </div>
-                  <GlassSelect
-                    label="刷新频率"
-                    value={savePoll}
-                    onValueChange={(v) => v && setSavePoll(v)}
-                    options={[...POLL_OPTIONS]}
-                    className="w-full"
-                  />
+                  </FieldRow>
                 </div>
 
                 {discRes.preview_items && discRes.preview_items.length > 0 && (
@@ -828,22 +813,22 @@ export function OverviewPanel({
                 }
                 onOpenVisual(visUrl.trim())
               }}
-              className="flex flex-col gap-2 sm:flex-row sm:items-center"
+              className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
             >
-              <GlassInput
-                size="md"
+              <TextInput
                 value={visUrl}
                 onValueChange={setVisUrl}
                 placeholder="输入任意网页链接，打开可视化选取画布"
-                clearLabel="清空"
-                className="w-full sm:flex-1"
+                wrapperClassName="w-full sm:flex-1 h-10"
               />
               <GlassButton
+                aria-label="打开画布"
                 type="submit"
                 size="md"
                 material="tinted"
                 className={GLASS.primary}
                 icon={<AppIcon icon={Cursor02Icon} />}
+                iconPosition="start"
               >
                 打开画布
               </GlassButton>
@@ -891,17 +876,16 @@ export function OverviewPanel({
                     e.preventDefault()
                     void runRssProbe()
                   }}
-                  className="flex flex-col gap-2 sm:flex-row sm:items-center"
+                  className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
                 >
-                  <GlassInput
-                    size="md"
+                  <TextInput
                     value={impUrl}
                     onValueChange={setImpUrl}
                     placeholder="粘贴 RSS / Atom / JSON Feed 链接"
-                    clearLabel="清空"
-                    className="w-full sm:flex-1"
+                    wrapperClassName="w-full sm:flex-1 h-10"
                   />
                   <GlassButton
+                    aria-label="解析预览"
                     type="submit"
                     size="md"
                     material="tinted"
@@ -931,25 +915,23 @@ export function OverviewPanel({
                     代理与自定义请求头（可选）
                   </summary>
                   <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <GlassInput
+                    <TextInput
                       size="sm"
                       value={impProxyUrl}
                       onValueChange={setImpProxyUrl}
                       placeholder="代理地址，如 socks5://127.0.0.1:1080"
-                      className="w-full"
                     />
-                    <GlassInput
+                    <TextInput
                       size="sm"
                       value={impHeadersText}
                       onValueChange={setImpHeadersText}
                       placeholder='请求头 JSON，如 {"Authorization":"Bearer ..."}'
-                      className="w-full"
                     />
                   </div>
                 </details>
 
                 {probe && (
-                  <div className="space-y-4 rounded-2xl border border-border bg-background/50 p-4">
+                  <div className="space-y-4 rounded-xl border border-border bg-background/50 p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Pill tone="accent">
@@ -970,17 +952,15 @@ export function OverviewPanel({
                           </button>
                         )}
                       </div>
-                      <GlassButton
-                        size="sm"
-                        material="tinted"
-                        className={GLASS.subtle}
+                      <QuietButton
+                        size="xs"
                         onClick={() => {
                           setProbe(null)
                           setImpCreated(null)
                         }}
                       >
                         清空重选
-                      </GlassButton>
+                      </QuietButton>
                     </div>
 
                     {probe.discovered_feeds && probe.discovered_feeds.length > 1 && (
@@ -999,28 +979,21 @@ export function OverviewPanel({
                       </div>
                     )}
 
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
-                      <div className="space-y-2">
-                        <label className="text-sm font-medium text-foreground">订阅名称</label>
-                        <GlassInput size="lg" value={impName} onValueChange={setImpName} className="w-full" />
-                      </div>
-                      <div className="space-y-2">
-                        <label className="text-sm font-medium text-foreground">自定义路径 (Slug)</label>
-                        <GlassInput
-                          size="lg"
-                          value={impSlug}
-                          onValueChange={setImpSlug}
-                          placeholder="自动生成"
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <FieldRow label="订阅名称">
+                        <TextInput value={impName} onValueChange={setImpName} />
+                      </FieldRow>
+                      <FieldRow label="自定义路径 (Slug)">
+                        <TextInput value={impSlug} onValueChange={setImpSlug} placeholder="自动生成" />
+                      </FieldRow>
+                      <FieldRow label="刷新频率">
+                        <SelectField
+                          value={impPoll}
+                          onValueChange={setImpPoll}
+                          options={POLL_OPTIONS}
                           className="w-full"
                         />
-                      </div>
-                      <GlassSelect
-                        label="刷新频率"
-                        value={impPoll}
-                        onValueChange={(v) => v && setImpPoll(v)}
-                        options={[...POLL_OPTIONS]}
-                        className="w-full"
-                      />
+                      </FieldRow>
                     </div>
                     <div className="text-[11px] font-mono text-muted-foreground">
                       新地址：{baseUrl}/feeds/{impSlug.trim() || probe.suggested_slug || 'feed'}.xml
@@ -1050,27 +1023,30 @@ export function OverviewPanel({
                             <Switch size="sm" label="导入后立即翻译" checked={impTrNow} onChange={setImpTrNow} />
                           </div>
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                            <GlassSelect
-                              label="目标语言"
-                              value={impTrLang}
-                              onValueChange={(v) => v && setImpTrLang(v)}
-                              options={[...LANG_OPTIONS]}
-                              className="w-full"
-                            />
-                            <GlassSelect
-                              label="翻译引擎"
-                              value={impTrEngine}
-                              onValueChange={(v) => setImpTrEngine(v ?? '')}
-                              options={engineOptions}
-                              className="w-full"
-                            />
-                            <GlassSelect
-                              label="翻译范围"
-                              value={impTrScope}
-                              onValueChange={(v) => v && setImpTrScope(v)}
-                              options={[...SCOPE_OPTIONS]}
-                              className="w-full"
-                            />
+                            <FieldRow label="目标语言">
+                              <SelectField
+                                value={impTrLang}
+                                onValueChange={setImpTrLang}
+                                options={LANG_OPTIONS}
+                                className="w-full"
+                              />
+                            </FieldRow>
+                            <FieldRow label="翻译引擎">
+                              <SelectField
+                                value={impTrEngine}
+                                onValueChange={setImpTrEngine}
+                                options={engineOptions}
+                                className="w-full"
+                              />
+                            </FieldRow>
+                            <FieldRow label="翻译范围">
+                              <SelectField
+                                value={impTrScope}
+                                onValueChange={setImpTrScope}
+                                options={SCOPE_OPTIONS}
+                                className="w-full"
+                              />
+                            </FieldRow>
                           </div>
                           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                             <span>
@@ -1080,14 +1056,9 @@ export function OverviewPanel({
                             </span>
                             <div className="flex items-center gap-2">
                               {translators.length === 0 && (
-                                <GlassButton
-                                  size="sm"
-                                  material="tinted"
-                                  className={GLASS.subtle}
-                                  onClick={quickEnableGoogleTranslator}
-                                >
+                                <QuietButton size="xs" onClick={quickEnableGoogleTranslator}>
                                   一键启用 Google 免密
-                                </GlassButton>
+                                </QuietButton>
                               )}
                               <button
                                 type="button"
@@ -1104,7 +1075,8 @@ export function OverviewPanel({
 
                     <div className="flex justify-end">
                       <GlassButton
-                        size="md"
+                        aria-label="导入并生成新 RSS"
+                        size="sm"
                         material="tinted"
                         className={GLASS.accent}
                         disabled={importingSingle}
@@ -1125,7 +1097,7 @@ export function OverviewPanel({
                 )}
 
                 {impCreated && (
-                  <div className="space-y-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/5 p-4">
+                  <div className="space-y-3 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-semibold">{impCreated.source.name}</span>
@@ -1137,42 +1109,32 @@ export function OverviewPanel({
                           <Pill tone="warn">{impCreated.translation_error}</Pill>
                         )}
                       </div>
-                      <GlassButtonGroup aria-label="导入后操作" size="sm" className={GLASS.group}>
-                        <GlassButtonGroupItem onClick={() => onOpenReaderById(impCreated.source.id)}>
+                      <div className="flex items-center gap-1.5">
+                        <QuietButton size="xs" onClick={() => onOpenReaderById(impCreated.source.id)}>
                           <AppIcon icon={BookOpen01Icon} /> 阅读
-                        </GlassButtonGroupItem>
-                        <GlassButtonGroupSeparator />
-                        <GlassButtonGroupItem onClick={() => onNavigate('translate')}>翻译</GlassButtonGroupItem>
-                        <GlassButtonGroupSeparator />
-                        <GlassButtonGroupItem onClick={() => onNavigate('sources')}>管理</GlassButtonGroupItem>
-                      </GlassButtonGroup>
+                        </QuietButton>
+                        <QuietButton size="xs" onClick={() => onNavigate('translate')}>
+                          翻译
+                        </QuietButton>
+                        <QuietButton size="xs" onClick={() => onNavigate('sources')}>
+                          管理
+                        </QuietButton>
+                      </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <GlassButton
-                        size="sm"
-                        material="tinted"
-                        className={GLASS.primary}
-                        icon={<AppIcon icon={Copy01Icon} />}
+                      <QuietButton
+                        variant="solid"
+                        size="xs"
                         onClick={() => copyText(impCreated.feed_urls.rss, '已复制 RSS 2.0')}
                       >
-                        RSS 2.0
-                      </GlassButton>
-                      <GlassButton
-                        size="sm"
-                        material="tinted"
-                        className={GLASS.subtle}
-                        onClick={() => copyText(impCreated.feed_urls.atom, '已复制 Atom')}
-                      >
+                        <AppIcon icon={Copy01Icon} /> RSS 2.0
+                      </QuietButton>
+                      <QuietButton size="xs" onClick={() => copyText(impCreated.feed_urls.atom, '已复制 Atom')}>
                         Atom
-                      </GlassButton>
-                      <GlassButton
-                        size="sm"
-                        material="tinted"
-                        className={GLASS.subtle}
-                        onClick={() => copyText(impCreated.feed_urls.json, '已复制 JSON Feed')}
-                      >
+                      </QuietButton>
+                      <QuietButton size="xs" onClick={() => copyText(impCreated.feed_urls.json, '已复制 JSON Feed')}>
                         JSON
-                      </GlassButton>
+                      </QuietButton>
                       <a
                         href={impCreated.feed_urls.rss}
                         target="_blank"
@@ -1197,17 +1159,12 @@ export function OverviewPanel({
                   onChange={(e) => handleOpmlFileChange(e.target.files?.[0] || null)}
                 />
                 <div className="flex flex-wrap items-center gap-2">
+                  <QuietButton size="sm" onClick={() => fileInputRef.current?.click()}>
+                    <AppIcon icon={Upload01Icon} /> 上传 OPML
+                  </QuietButton>
                   <GlassButton
-                    size="md"
-                    material="tinted"
-                    className={GLASS.subtle}
-                    icon={<AppIcon icon={Upload01Icon} />}
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    上传 OPML
-                  </GlassButton>
-                  <GlassButton
-                    size="md"
+                    aria-label="解析列表"
+                    size="sm"
                     material="tinted"
                     className={GLASS.primary}
                     disabled={parsingBatch}
@@ -1215,10 +1172,9 @@ export function OverviewPanel({
                   >
                     {parsingBatch ? '解析中…' : '解析列表'}
                   </GlassButton>
-                  <GlassButton
-                    size="md"
-                    material="tinted"
-                    className={GLASS.subtle}
+                  <QuietButton
+                    size="sm"
+                    variant="ghost"
                     onClick={() => {
                       setBatchText('')
                       setOpmlFileInfo('')
@@ -1227,7 +1183,7 @@ export function OverviewPanel({
                     }}
                   >
                     清空
-                  </GlassButton>
+                  </QuietButton>
                   {opmlFileInfo && <span className="text-xs text-muted-foreground">{opmlFileInfo}</span>}
                 </div>
 
@@ -1240,7 +1196,7 @@ export function OverviewPanel({
                 />
 
                 {batchParsed && (
-                  <div className="space-y-4 rounded-2xl border border-border bg-background/50 p-4">
+                  <div className="space-y-4 rounded-xl border border-border bg-background/50 p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Pill tone="neutral">{batchParsed.format === 'opml' ? 'OPML' : '文本列表'}</Pill>
@@ -1249,8 +1205,9 @@ export function OverviewPanel({
                           <Pill tone="warn">已有 {batchParsed.existing_count}</Pill>
                         )}
                       </div>
-                      <GlassButtonGroup aria-label="勾选控制" size="sm" className={GLASS.group}>
-                        <GlassButtonGroupItem
+                      <div className="flex items-center gap-1.5">
+                        <QuietButton
+                          size="xs"
                           onClick={() =>
                             setSelectedBatchUrls(
                               new Set(
@@ -1262,9 +1219,9 @@ export function OverviewPanel({
                           }
                         >
                           仅未导入
-                        </GlassButtonGroupItem>
-                        <GlassButtonGroupSeparator />
-                        <GlassButtonGroupItem
+                        </QuietButton>
+                        <QuietButton
+                          size="xs"
                           onClick={() =>
                             setSelectedBatchUrls(
                               new Set(batchParsed.feeds.filter((f) => !f.self_loop).map((f) => f.url)),
@@ -1272,12 +1229,11 @@ export function OverviewPanel({
                           }
                         >
                           全选
-                        </GlassButtonGroupItem>
-                        <GlassButtonGroupSeparator />
-                        <GlassButtonGroupItem onClick={() => setSelectedBatchUrls(new Set())}>
+                        </QuietButton>
+                        <QuietButton size="xs" variant="ghost" onClick={() => setSelectedBatchUrls(new Set())}>
                           清空
-                        </GlassButtonGroupItem>
-                      </GlassButtonGroup>
+                        </QuietButton>
+                      </div>
                     </div>
 
                     <div className="max-h-64 space-y-1.5 overflow-y-auto thin-scroll pr-1">
@@ -1348,27 +1304,30 @@ export function OverviewPanel({
                             ]}
                           />
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                            <GlassSelect
-                              label="目标语言"
-                              value={batchTrLang}
-                              onValueChange={(v) => v && setBatchTrLang(v)}
-                              options={[...LANG_OPTIONS]}
-                              className="w-full"
-                            />
-                            <GlassSelect
-                              label="翻译引擎"
-                              value={batchTrEngine}
-                              onValueChange={(v) => setBatchTrEngine(v ?? '')}
-                              options={engineOptions}
-                              className="w-full"
-                            />
-                            <GlassSelect
-                              label="翻译范围"
-                              value={batchTrScope}
-                              onValueChange={(v) => v && setBatchTrScope(v)}
-                              options={[...SCOPE_OPTIONS]}
-                              className="w-full"
-                            />
+                            <FieldRow label="目标语言">
+                              <SelectField
+                                value={batchTrLang}
+                                onValueChange={setBatchTrLang}
+                                options={LANG_OPTIONS}
+                                className="w-full"
+                              />
+                            </FieldRow>
+                            <FieldRow label="翻译引擎">
+                              <SelectField
+                                value={batchTrEngine}
+                                onValueChange={setBatchTrEngine}
+                                options={engineOptions}
+                                className="w-full"
+                              />
+                            </FieldRow>
+                            <FieldRow label="翻译范围">
+                              <SelectField
+                                value={batchTrScope}
+                                onValueChange={setBatchTrScope}
+                                options={SCOPE_OPTIONS}
+                                className="w-full"
+                              />
+                            </FieldRow>
                           </div>
                         </div>
                       )}
@@ -1376,22 +1335,21 @@ export function OverviewPanel({
 
                     <div className="flex justify-end">
                       <GlassButton
-                        size="md"
+                        aria-label="批量导入"
+                        size="sm"
                         material="tinted"
                         className={GLASS.accent}
                         disabled={importingBatch || selectedBatchUrls.size === 0}
                         onClick={submitBatchImport}
                       >
-                        {importingBatch
-                          ? `导入中 ${batchProgress}`
-                          : `批量导入 (${selectedBatchUrls.size})`}
+                        {importingBatch ? `导入中 ${batchProgress}` : `批量导入 (${selectedBatchUrls.size})`}
                       </GlassButton>
                     </div>
                   </div>
                 )}
 
                 {batchResults && (
-                  <div className="space-y-3 rounded-2xl border border-border bg-surface p-4">
+                  <div className="space-y-3 rounded-xl border border-border bg-surface p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Pill tone="ok">成功 {batchResults.imported}</Pill>
@@ -1401,15 +1359,9 @@ export function OverviewPanel({
                           <Pill tone="accent">已排队翻译 {batchResults.translation_queued}</Pill>
                         )}
                       </div>
-                      <GlassButton
-                        size="sm"
-                        material="tinted"
-                        className={GLASS.subtle}
-                        icon={<AppIcon icon={Download01Icon} />}
-                        onClick={() => void downloadOPML()}
-                      >
-                        导出全部 OPML
-                      </GlassButton>
+                      <QuietButton size="xs" onClick={() => void downloadOPML()}>
+                        <AppIcon icon={Download01Icon} /> 导出 OPML
+                      </QuietButton>
                     </div>
                     <div className="max-h-56 space-y-1.5 overflow-y-auto thin-scroll">
                       {batchResults.results.map((r, i) => (
@@ -1449,36 +1401,36 @@ export function OverviewPanel({
         {workbenchMode === 'channels' && (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             {/* Newsletter */}
-            <div className="flex flex-col justify-between space-y-3 rounded-2xl border border-border bg-background/60 p-4">
+            <div className="flex flex-col justify-between space-y-3 rounded-xl border border-border bg-background/50 p-4">
               <div className="space-y-3">
                 <PanelHeader
                   title="邮件简报转 RSS"
                   subtitle="生成专属收信邮箱，自动转为订阅源"
                   action={<AppIcon icon={Mail01Icon} className="size-4 text-muted-foreground" />}
                 />
-                <GlassInput
-                  size="md"
+                <TextInput
                   value={nlName}
                   onValueChange={setNlName}
                   placeholder="简报名称，如 Ben's Bites"
-                  className="w-full"
                 />
               </div>
-              <div className="space-y-2">
-                <GlassButton
-                  aria-label="生成邮箱"
-                  size="md"
-                  material="tinted"
-                  className={`w-full ${GLASS.primary}`}
-                  disabled={nlCreating}
-                  onClick={createNewsletter}
-                >
-                  {nlCreating ? '生成中…' : '生成邮箱'}
-                </GlassButton>
+              <div className="space-y-2.5">
+                <div className="flex justify-end">
+                  <GlassButton
+                    aria-label="生成邮箱"
+                    size="sm"
+                    material="tinted"
+                    className={GLASS.primary}
+                    disabled={nlCreating}
+                    onClick={createNewsletter}
+                  >
+                    {nlCreating ? '生成中…' : '生成邮箱'}
+                  </GlassButton>
+                </div>
                 {nlCreated && (
                   <div className="space-y-2 rounded-xl border border-border bg-surface p-3 text-xs">
                     <div className="truncate font-mono text-foreground">{nlCreated.address}</div>
-                    <div className="flex flex-wrap gap-2">
+                    <div className="flex flex-wrap gap-3">
                       <button
                         type="button"
                         onClick={() => copyText(nlCreated.address, '已复制邮箱')}
@@ -1515,37 +1467,37 @@ export function OverviewPanel({
             </div>
 
             {/* Push Ingest */}
-            <div className="flex flex-col justify-between space-y-3 rounded-2xl border border-border bg-background/60 p-4">
+            <div className="flex flex-col justify-between space-y-3 rounded-xl border border-border bg-background/50 p-4">
               <div className="space-y-3">
                 <PanelHeader
                   title="推送通道"
                   subtitle="供浏览器伴侣或 Webhook 推送条目"
                   action={<AppIcon icon={Share08Icon} className="size-4 text-muted-foreground" />}
                 />
-                <GlassInput
-                  size="md"
+                <TextInput
                   value={pushName}
                   onValueChange={setPushName}
                   placeholder="通道名称，如 稍后阅读"
-                  className="w-full"
                 />
               </div>
-              <div className="space-y-2">
-                <GlassButton
-                  aria-label="创建通道"
-                  size="md"
-                  material="tinted"
-                  className={`w-full ${GLASS.primary}`}
-                  disabled={pushCreating}
-                  onClick={createPushChannel}
-                >
-                  {pushCreating ? '创建中…' : '创建通道'}
-                </GlassButton>
+              <div className="space-y-2.5">
+                <div className="flex justify-end">
+                  <GlassButton
+                    aria-label="创建通道"
+                    size="sm"
+                    material="tinted"
+                    className={GLASS.primary}
+                    disabled={pushCreating}
+                    onClick={createPushChannel}
+                  >
+                    {pushCreating ? '创建中…' : '创建通道'}
+                  </GlassButton>
+                </div>
                 {pushCreated && (
                   <div className="space-y-1.5 rounded-xl border border-border bg-surface p-3 text-xs">
                     <div className="truncate font-mono">ID: {pushCreated.id}</div>
                     <div className="truncate font-mono text-muted-foreground">Token: {pushCreated.token}</div>
-                    <div className="flex flex-wrap gap-2 pt-1">
+                    <div className="flex flex-wrap gap-3 pt-1">
                       <button
                         type="button"
                         onClick={() => copyText(pushCreated.id, '已复制 Source ID')}
@@ -1574,7 +1526,7 @@ export function OverviewPanel({
             </div>
 
             {/* Curated Presets */}
-            <div className="space-y-3 rounded-2xl border border-border bg-background/60 p-4">
+            <div className="space-y-3 rounded-xl border border-border bg-background/50 p-4">
               <PanelHeader
                 title="精选预设"
                 subtitle="一键导入内置优质源"
@@ -1592,15 +1544,13 @@ export function OverviewPanel({
                         <div className="truncate text-[11px] text-muted-foreground">{p.description}</div>
                       )}
                     </div>
-                    <GlassButton
-                      size="sm"
-                      material="tinted"
-                      className={GLASS.subtle}
+                    <QuietButton
+                      size="xs"
                       disabled={presetBusy === p.name}
                       onClick={() => void importPreset(p)}
                     >
                       {presetBusy === p.name ? '导入中' : '导入'}
-                    </GlassButton>
+                    </QuietButton>
                   </div>
                 ))}
                 {presets.length === 0 && (

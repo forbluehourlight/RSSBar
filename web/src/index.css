@@ -103,15 +103,11 @@
   display: none;
 }
 
-/* Minimalist subtle ambient backdrop under header glass so clear glass has delicate luminance to refract */
+/* Solid-feeling frosted sticky header so scrolled controls never create ghostly bleed */
 .header-ambient {
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--background) 88%, transparent) 0%,
-    color-mix(in srgb, var(--background) 74%, transparent) 100%
-  );
-  backdrop-filter: saturate(160%) blur(14px);
-  -webkit-backdrop-filter: saturate(160%) blur(14px);
+  background: color-mix(in srgb, var(--background) 96%, transparent);
+  backdrop-filter: saturate(140%) blur(12px);
+  -webkit-backdrop-filter: saturate(140%) blur(12px);
 }
 
 /* Clean reader typography */
@@ -205,5 +201,17 @@
 }
 
 details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.clean-select {
+  -webkit-appearance: none !important;
+  -moz-appearance: none !important;
+  appearance: none !important;
+  background-image: none !important;
+  white-space: nowrap;
+}
+.clean-select::-ms-expand,
+.clean-select::picker-icon {
   display: none;
 }

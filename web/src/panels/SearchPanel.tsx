@@ -1,9 +1,8 @@
 import { useMemo, useState } from 'react'
 import { GlassButton, GlassTabs } from '@/components/liquid-glass'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { toast } from '@/components/liquid-glass/glass-toast'
 import { AppIcon, RefreshIcon, Search01Icon } from '@/components/Icons'
-import { EmptyState, GLASS, Panel, PanelHeader, Pill, PreviewCard, StatusDot } from '@/components/ui'
+import { EmptyState, GLASS, Panel, PanelHeader, Pill, PreviewCard, QuietButton, StatusDot, TextInput } from '@/components/ui'
 import { api, formatRelTime } from '@/lib/api'
 import type { FetchLog, PreviewItem } from '@/lib/types'
 
@@ -59,18 +58,17 @@ export function SearchPanel({ logs, onRefreshLogs, onOpenItem }: SearchPanelProp
           }}
           className="flex items-center gap-2"
         >
-          <GlassInput
-            size="md"
+          <TextInput
             value={query}
             onValueChange={setQuery}
             start={<AppIcon icon={Search01Icon} />}
             placeholder="输入标题、正文或关键词"
-            clearLabel="清空"
-            className="min-w-0 flex-1"
+            wrapperClassName="min-w-0 flex-1 h-9"
           />
           <GlassButton
+            aria-label="搜索"
             type="submit"
-            size="md"
+            size="sm"
             material="tinted"
             className={GLASS.primary}
             disabled={searching}
@@ -101,14 +99,9 @@ export function SearchPanel({ logs, onRefreshLogs, onOpenItem }: SearchPanelProp
         <PanelHeader
           title="抓取动态"
           action={
-            <GlassButton
-              size="sm"
-              material="tinted"
-              className={GLASS.subtle}
-              aria-label="刷新日志"
-              icon={<AppIcon icon={RefreshIcon} />}
-              onClick={() => void onRefreshLogs()}
-            />
+            <QuietButton size="sm" aria-label="刷新日志" onClick={() => void onRefreshLogs()}>
+              <AppIcon icon={RefreshIcon} />
+            </QuietButton>
           }
         />
 
@@ -118,7 +111,7 @@ export function SearchPanel({ logs, onRefreshLogs, onOpenItem }: SearchPanelProp
           value={logFilter}
           onValueChange={setLogFilter}
           options={[
-            { value: 'all', label: `全部 (${logs.length})` },
+            { value: 'all', label: `全部 ${logs.length}` },
             { value: 'new', label: '有更新' },
             { value: 'err', label: '异常' },
           ]}
@@ -127,7 +120,7 @@ export function SearchPanel({ logs, onRefreshLogs, onOpenItem }: SearchPanelProp
         {filteredLogs.length === 0 ? (
           <EmptyState title="暂无记录" />
         ) : (
-          <div className="max-h-[540px] space-y-2 overflow-y-auto thin-scroll pr-1">
+          <div className="max-h-[540px] divide-y divide-border overflow-y-auto thin-scroll rounded-xl border border-border bg-background/50">
             {filteredLogs.map((l, idx) => {
               const isErr = l.status === 'error' || l.status === 'auth_expired'
               const is304 = l.status === 'not_modified'
@@ -142,10 +135,7 @@ export function SearchPanel({ logs, onRefreshLogs, onOpenItem }: SearchPanelProp
                       : '成功'
 
               return (
-                <div
-                  key={`${l.source_id}-${l.created_at}-${idx}`}
-                  className="space-y-1 rounded-xl border border-border bg-background/60 px-3.5 py-2.5 text-xs"
-                >
+                <div key={`${l.source_id}-${l.created_at}-${idx}`} className="space-y-1 px-3.5 py-2.5 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
                       <StatusDot tone={tone} />

@@ -236,7 +236,7 @@ export function App() {
 
       {/* Sticky Minimalist Header */}
       <header className="header-ambient sticky top-0 z-30 border-b border-border">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-4">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
           {/* Left: Brand + Compact Status */}
           <div className="flex min-w-0 items-center gap-2.5">
             <button
@@ -279,7 +279,7 @@ export function App() {
           </nav>
 
           {/* Right: Unified Utility GlassButtonGroup */}
-          <GlassButtonGroup aria-label="全局操作" size="md" className={GLASS.group}>
+          <GlassButtonGroup aria-label="全局操作" size="sm" className={`shrink-0 ${GLASS.group}`}>
             <GlassButtonGroupItem
               aria-label="导出 OPML"
               onClick={() =>
@@ -304,7 +304,7 @@ export function App() {
         </div>
 
         {/* Tablet & Mobile Primary Nav Strip */}
-        <div className="border-t border-border/70 px-3 py-2 xl:hidden">
+        <div className="border-t border-border/70 px-4 py-2 sm:px-6 xl:hidden">
           <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 overflow-x-auto no-scrollbar">
             <GlassTabs
               aria-label="移动主导航"
@@ -327,7 +327,7 @@ export function App() {
       </header>
 
       {/* Main Content Container */}
-      <main className="mx-auto max-w-6xl px-4 py-5 pb-12">
+      <main className="mx-auto max-w-6xl px-4 py-5 pb-12 sm:px-6">
         {activeTab === 'discover' && (
           <OverviewPanel
             health={health}

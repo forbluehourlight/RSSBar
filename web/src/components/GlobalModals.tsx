@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { GlassButton, GlassTabs } from '@/components/liquid-glass'
+import { GlassTabs } from '@/components/liquid-glass'
 import { Switch } from '@/components/liquid-glass/controls/Switch'
 import {
   GlassDialog,
@@ -9,8 +9,6 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
-import { GlassSelect } from '@/components/liquid-glass/glass-select'
 import { toast } from '@/components/liquid-glass/glass-toast'
 import {
   AppIcon,
@@ -18,7 +16,7 @@ import {
   Copy01Icon,
   Wrench01Icon,
 } from '@/components/Icons'
-import { FieldRow, GLASS, Pill, SettingToggleRow } from '@/components/ui'
+import { FieldRow, Pill, QuietButton, SelectField, SettingToggleRow, TextInput } from '@/components/ui'
 import {
   api,
   copyText,
@@ -80,11 +78,11 @@ export function DiagnosticsDialog({
       <GlassDialogContent>
         <GlassDialogTitle>引擎状态</GlassDialogTitle>
         <GlassDialogDescription>当前实例核心与抓取服务运行信息。</GlassDialogDescription>
-        <div className="min-h-0 flex-1 overflow-y-auto thin-scroll space-y-2 py-1">
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto thin-scroll py-1">
           {rows.map((r) => (
             <div
               key={r.label}
-              className="flex items-center justify-between gap-3 rounded-xl border border-border bg-background/60 px-3.5 py-2.5 text-xs"
+              className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface/80 px-3.5 py-2.5 text-xs"
             >
               <span className="text-muted-foreground">{r.label}</span>
               <span className="max-w-[60%] truncate text-right font-medium text-foreground" title={r.value}>
@@ -136,25 +134,17 @@ export function AuthDialog({
           }}
           className="space-y-4"
         >
-          <GlassInput
+          <TextInput
             type="password"
-            size="md"
             value={value}
             onValueChange={setValue}
             placeholder="输入 Admin Token"
-            clearLabel="清空"
-            className="w-full"
             autoFocus
           />
           <GlassDialogFooter>
             <GlassDialogClose>取消</GlassDialogClose>
             {initialToken && (
-              <GlassDialogClose
-                variant="destructive"
-                onClick={() => {
-                  onClear()
-                }}
-              >
+              <GlassDialogClose variant="destructive" onClick={() => onClear()}>
                 清除缓存
               </GlassDialogClose>
             )}
@@ -220,11 +210,15 @@ export function ReaderDialog({
       <GlassDialogContent className="!w-[min(48rem,calc(100%-1.5rem))]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
-            <GlassDialogTitle className="truncate">{singleItem ? singleItem.title || '文章正文' : source?.name || '在线阅读'}</GlassDialogTitle>
+            <GlassDialogTitle className="truncate">
+              {singleItem ? singleItem.title || '文章正文' : source?.name || '在线阅读'}
+            </GlassDialogTitle>
             {source && (
               <p className="mt-0.5 text-xs opacity-65">
                 最近 {items.length} 篇
-                {trEnabled && !rawMode ? ` · ${source.translation?.mode === 'translated_only' ? '仅译文' : '双语'} (${langLabel(source.translation?.target_lang)})` : ''}
+                {trEnabled && !rawMode
+                  ? ` · ${source.translation?.mode === 'translated_only' ? '仅译文' : '双语'} (${langLabel(source.translation?.target_lang)})`
+                  : ''}
               </p>
             )}
           </div>
@@ -243,7 +237,7 @@ export function ReaderDialog({
         </div>
 
         <div
-          className="min-h-0 flex-1 overflow-y-auto thin-scroll space-y-4 pr-1"
+          className="min-h-0 flex-1 space-y-4 overflow-y-auto thin-scroll pr-1"
           onErrorCapture={(e) => {
             if (e.target instanceof HTMLImageElement) hideBrokenImage(e.target)
           }}
@@ -259,7 +253,7 @@ export function ReaderDialog({
               return (
                 <article
                   key={`${it.canonical_url || it.title}-${idx}`}
-                  className="rounded-2xl border border-border bg-surface/80 p-4"
+                  className="rounded-2xl border border-border bg-surface/85 p-4"
                 >
                   <div className="flex items-start justify-between gap-3">
                     <h3 className="text-[15px] font-semibold leading-snug text-foreground">
@@ -280,12 +274,7 @@ export function ReaderDialog({
                     {it.author && <span>{it.author}</span>}
                     {it.published_at && <span>{formatRelTime(it.published_at)}</span>}
                   </div>
-                  {html && (
-                    <div
-                      className="reader-prose mt-3"
-                      dangerouslySetInnerHTML={{ __html: html }}
-                    />
-                  )}
+                  {html && <div className="reader-prose mt-3" dangerouslySetInnerHTML={{ __html: html }} />}
                 </article>
               )
             })
@@ -331,7 +320,7 @@ export function FormatsDialog({
       <GlassDialogContent className="!w-[min(34rem,calc(100%-2rem))]">
         <GlassDialogTitle>订阅格式 · {source.name}</GlassDialogTitle>
         <GlassDialogDescription>支持所有标准 RSS 阅读器与客户端直连。</GlassDialogDescription>
-        <div className="min-h-0 flex-1 overflow-y-auto thin-scroll space-y-2.5">
+        <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto thin-scroll">
           {entries.map((entry) => (
             <div key={entry.label} className="space-y-1">
               <div className="text-xs font-medium opacity-75">{entry.label}</div>
@@ -340,27 +329,18 @@ export function FormatsDialog({
                   readOnly
                   value={entry.url}
                   onFocus={(e) => e.currentTarget.select()}
-                  className="h-10 min-w-0 flex-1 rounded-full border border-border-strong bg-surface/80 px-3.5 font-mono text-xs text-foreground outline-none"
+                  className="h-9 min-w-0 flex-1 rounded-xl border border-border-strong bg-surface/85 px-3 font-mono text-xs text-foreground outline-none"
                 />
-                <GlassButton
-                  size="md"
-                  material="tinted"
-                  className={GLASS.subtle}
-                  icon={<AppIcon icon={Copy01Icon} />}
-                  onClick={() => copyText(entry.url, `已复制 ${entry.label}`)}
-                >
-                  复制
-                </GlassButton>
+                <QuietButton size="sm" onClick={() => copyText(entry.url, `已复制 ${entry.label}`)}>
+                  <AppIcon icon={Copy01Icon} /> 复制
+                </QuietButton>
               </div>
             </div>
           ))}
         </div>
         <GlassDialogFooter>
           <GlassDialogClose>关闭</GlassDialogClose>
-          <GlassDialogClose
-            variant="solid"
-            onClick={() => window.open(rss, '_blank', 'noopener,noreferrer')}
-          >
+          <GlassDialogClose variant="solid" onClick={() => window.open(rss, '_blank', 'noopener,noreferrer')}>
             查看 XML
           </GlassDialogClose>
         </GlassDialogFooter>
@@ -393,24 +373,32 @@ export function PushInfoDialog({
       <GlassDialogContent className="!w-[min(36rem,calc(100%-2rem))]">
         <GlassDialogTitle>推送通道参数</GlassDialogTitle>
         <GlassDialogDescription>{source.name}</GlassDialogDescription>
-        <div className="min-h-0 flex-1 overflow-y-auto thin-scroll space-y-3">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto thin-scroll">
           <div className="space-y-1">
             <div className="text-xs font-medium opacity-75">Source ID</div>
             <div className="flex items-center gap-2">
-              <input readOnly value={source.id} className="h-10 min-w-0 flex-1 rounded-full border border-border-strong bg-surface/80 px-3.5 font-mono text-xs text-foreground outline-none" />
-              <GlassButton size="md" material="tinted" className={GLASS.subtle} onClick={() => copyText(source.id, '已复制 ID')}>
+              <input
+                readOnly
+                value={source.id}
+                className="h-9 min-w-0 flex-1 rounded-xl border border-border-strong bg-surface/85 px-3 font-mono text-xs text-foreground outline-none"
+              />
+              <QuietButton size="sm" onClick={() => copyText(source.id, '已复制 ID')}>
                 复制
-              </GlassButton>
+              </QuietButton>
             </div>
           </div>
           {source.push_token && (
             <div className="space-y-1">
               <div className="text-xs font-medium opacity-75">Push Token</div>
               <div className="flex items-center gap-2">
-                <input readOnly value={source.push_token} className="h-10 min-w-0 flex-1 rounded-full border border-border-strong bg-surface/80 px-3.5 font-mono text-xs text-foreground outline-none" />
-                <GlassButton size="md" material="tinted" className={GLASS.subtle} onClick={() => copyText(source.push_token || '', '已复制 Token')}>
+                <input
+                  readOnly
+                  value={source.push_token}
+                  className="h-9 min-w-0 flex-1 rounded-xl border border-border-strong bg-surface/85 px-3 font-mono text-xs text-foreground outline-none"
+                />
+                <QuietButton size="sm" onClick={() => copyText(source.push_token || '', '已复制 Token')}>
                   复制
-                </GlassButton>
+                </QuietButton>
               </div>
             </div>
           )}
@@ -549,22 +537,20 @@ export function SourceSettingsDialog({
           {source.type === 'web' && source.next_fetch_at ? ` · 下次 ${formatNextFetch(source.next_fetch_at)}` : ''}
         </GlassDialogDescription>
 
-        <div className="min-h-0 flex-1 overflow-y-auto thin-scroll space-y-4 pr-1">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto thin-scroll pr-1">
           <FieldRow label="订阅名称">
-            <GlassInput size="md" value={name} onValueChange={setName} clearLabel="清空" className="w-full" />
+            <TextInput value={name} onValueChange={setName} />
           </FieldRow>
 
           {source.type === 'web' && (
             <FieldRow label="刷新间隔（分钟）" hint="1–1440 分钟">
-              <GlassInput
-                size="md"
+              <TextInput
                 type="number"
                 min={1}
                 max={1440}
                 value={pollMin}
                 onValueChange={setPollMin}
                 clearable={false}
-                className="w-full"
               />
               <div className="flex flex-wrap gap-1.5 pt-1">
                 {QUICK_POLL_MINS.map((m) => (
@@ -585,7 +571,7 @@ export function SourceSettingsDialog({
             </FieldRow>
           )}
 
-          <div className="divide-y divide-border rounded-2xl border border-border bg-surface/70 px-3.5 py-1">
+          <div className="divide-y divide-border rounded-xl border border-border bg-surface/80 px-3.5 py-1">
             <SettingToggleRow
               label="自动更新"
               control={<Switch size="sm" label="" checked={enabled} onChange={setEnabled} />}
@@ -604,7 +590,7 @@ export function SourceSettingsDialog({
             />
           </div>
 
-          <details className="rounded-2xl border border-border bg-surface/70 px-3.5 py-2.5">
+          <details className="rounded-xl border border-border bg-surface/80 px-3.5 py-2.5">
             <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-foreground">
               <span>智能翻译配置</span>
               <Pill tone={trEnabled ? 'ok' : 'neutral'}>{trEnabled ? '已启用' : '未启用'}</Pill>
@@ -632,54 +618,46 @@ export function SourceSettingsDialog({
                 />
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <GlassSelect
-                  label="目标语言"
-                  value={trLang}
-                  onValueChange={(v) => v && setTrLang(v)}
-                  options={[...LANG_OPTIONS]}
-                  className="w-full"
-                />
-                <GlassSelect
-                  label="翻译引擎"
-                  value={trEngine}
-                  onValueChange={(v) => setTrEngine(v ?? '')}
-                  options={engineOptions}
-                  className="w-full"
-                />
+                <FieldRow label="目标语言">
+                  <SelectField
+                    value={trLang}
+                    onValueChange={setTrLang}
+                    options={LANG_OPTIONS}
+                    className="w-full"
+                  />
+                </FieldRow>
+                <FieldRow label="翻译引擎">
+                  <SelectField
+                    value={trEngine}
+                    onValueChange={setTrEngine}
+                    options={engineOptions}
+                    className="w-full"
+                  />
+                </FieldRow>
               </div>
             </div>
           </details>
 
-          <details className="rounded-2xl border border-border bg-surface/70 px-3.5 py-2.5">
+          <details className="rounded-xl border border-border bg-surface/80 px-3.5 py-2.5">
             <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-foreground">
               <span>网络出口策略</span>
               <span className="text-[11px] text-muted-foreground">{egress || '默认直连'}</span>
             </summary>
-            <div className="mt-3 space-y-2 border-t border-border pt-3">
-              <GlassInput
-                size="md"
+            <div className="mt-3 border-t border-border pt-3">
+              <TextInput
                 value={egress}
                 onValueChange={setEgress}
                 placeholder="direct / residential / proxy:socks5://..."
-                clearLabel="清空"
-                className="w-full"
               />
             </div>
           </details>
 
           {source.type === 'web' && (
-            <div className="flex items-center justify-between rounded-2xl border border-border bg-surface/70 px-3.5 py-2.5">
+            <div className="flex items-center justify-between rounded-xl border border-border bg-surface/80 px-3.5 py-2.5">
               <span className="text-xs text-muted-foreground">抓取异常时可尝试重新生成规则</span>
-              <GlassButton
-                size="sm"
-                material="tinted"
-                className={GLASS.subtle}
-                icon={<AppIcon icon={Wrench01Icon} />}
-                disabled={healing}
-                onClick={handleHeal}
-              >
-                {healing ? '修复中…' : '自动修复'}
-              </GlassButton>
+              <QuietButton size="xs" disabled={healing} onClick={handleHeal}>
+                <AppIcon icon={Wrench01Icon} /> {healing ? '修复中…' : '自动修复'}
+              </QuietButton>
             </div>
           )}
         </div>
@@ -750,7 +728,7 @@ export function RecipeDialog({
         <GlassDialogTitle>规则编辑 · v{source.recipe_version || 1}</GlassDialogTitle>
         <GlassDialogDescription>{source.name}</GlassDialogDescription>
 
-        <div className="min-h-0 flex-1 overflow-y-auto thin-scroll space-y-4 pr-1">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto thin-scroll pr-1">
           <textarea
             value={yaml}
             onChange={(e) => setYaml(e.target.value)}
@@ -767,22 +745,16 @@ export function RecipeDialog({
                 {versions.map((v) => (
                   <div
                     key={v.version}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface/75 px-3 py-2 text-xs"
+                    className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface/80 px-3 py-2 text-xs"
                   >
                     <div className="min-w-0 truncate">
                       <span className="font-mono font-semibold">v{v.version}</span>
                       {v.reason && <span className="ml-2 text-muted-foreground">{v.reason}</span>}
                       {v.created_at && <span className="ml-2 text-faint">{formatRelTime(v.created_at)}</span>}
                     </div>
-                    <GlassButton
-                      size="sm"
-                      material="tinted"
-                      className={GLASS.subtle}
-                      disabled={rolling === v.version}
-                      onClick={() => rollback(v.version)}
-                    >
+                    <QuietButton size="xs" disabled={rolling === v.version} onClick={() => rollback(v.version)}>
                       {rolling === v.version ? '回滚中…' : '回滚'}
-                    </GlassButton>
+                    </QuietButton>
                   </div>
                 ))}
               </div>
