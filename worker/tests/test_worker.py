@@ -416,3 +416,65 @@ def test_discover_prefetched_html_zero_double_fetch_and_batch_fulltext() -> None
         rb = client.post("/v1/fulltext/batch", json={"urls": []})
         assert rb.status_code == 200
         assert rb.json() == {"results": []}
+
+
+def test_native_feed_extractor_json_plain_and_atom_enclosure():
+    from app.extractors.adaptive import execute_recipe
+    from app.fetchers.http_tls import FetchedPage
+
+    # JSON Feed delivered with text/plain content-type (no pre-parsed json_data)
+    jf_body = json.dumps(
+        {
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Plain JSON Feed",
+            "items": [
+                {
+                    "id": "jf-1",
+                    "url": "/posts/1",
+                    "title": "JSON Feed Item",
+                    "content_html": "<p>Hello JSON Feed</p>",
+                    "authors": [{"name": "Alice"}],
+                    "tags": ["AI", "RSS"],
+                    "attachments": [{"url": "/audio.mp3", "mime_type": "audio/mpeg"}],
+                }
+            ],
+        }
+    )
+    page_jf = FetchedPage(
+        url="https://example.com/feed.json",
+        final_url="https://example.com/feed.json",
+        status_code=200,
+        content_type="text/plain",
+        html=jf_body,
+    )
+    items_jf, _, _ = execute_recipe(page_jf, {"extract": {"strategy": "native_feed"}})
+    assert len(items_jf) == 1
+    assert items_jf[0].author == "Alice"
+    assert items_jf[0].categories == ["AI", "RSS"]
+    assert items_jf[0].enclosure_url == "https://example.com/audio.mp3"
+
+    # Atom 1.0 with rel="enclosure" and category term
+    atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Atom Test</title>
+      <entry>
+        <id>a-1</id>
+        <title>Atom Podcast</title>
+        <link rel="alternate" href="/ep/1" />
+        <link rel="enclosure" type="audio/mpeg" href="/media/ep1.mp3" />
+        <category term="Systems" />
+        <summary>Episode summary</summary>
+      </entry>
+    </feed>"""
+    page_atom = FetchedPage(
+        url="https://example.com/atom.xml",
+        final_url="https://example.com/atom.xml",
+        status_code=200,
+        content_type="application/atom+xml",
+        html=atom_xml,
+    )
+    items_atom, _, _ = execute_recipe(page_atom, {"extract": {"strategy": "native_feed"}})
+    assert len(items_atom) == 1
+    assert items_atom[0].canonical_url == "https://example.com/ep/1"
+    assert items_atom[0].enclosure_url == "https://example.com/media/ep1.mp3"
+    assert items_atom[0].categories == ["Systems"]

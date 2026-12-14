@@ -2164,6 +2164,184 @@ code {
   border: 1px solid var(--border);
 }
 
+/* ============================================================================
+   External RSS / OPML Import & Processing Pipeline Card
+   ============================================================================ */
+
+.rss-import-card {
+  padding: 20px 22px;
+  margin-bottom: 16px;
+}
+
+.rss-candidates-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.rss-cand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+.rss-cand-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.rss-cand-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.rss-url-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.rss-pipeline-box {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.rss-pipeline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.rss-tr-subpanel {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--divider);
+}
+
+.rss-created-panel {
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+  background: var(--ok-soft);
+  border: 1px solid rgba(0, 168, 107, 0.30);
+}
+
+.rss-created-link-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.rss-created-link-row code {
+  flex: 1 1 240px;
+  min-width: 0;
+  word-break: break-all;
+  font-size: 12.5px;
+}
+
+.rss-opml-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px dashed var(--border-strong);
+}
+
+.rss-batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.rss-batch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.rss-batch-row-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.rss-batch-row-left input[type="checkbox"] {
+  margin-top: 3px;
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.rss-batch-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.rss-batch-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rss-batch-url {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  word-break: break-all;
+  margin-top: 2px;
+}
+
 .hidden { display: none !important; }
 .mt-12 { margin-top: 12px; }
 .mt-16 { margin-top: 16px; }
@@ -2218,8 +2396,14 @@ code {
   }
 
   .hero-discover,
+  .rss-import-card,
+  .custom-visual-card,
   .card {
     padding: 16px;
+  }
+  .rss-batch-row {
+    flex-direction: column;
+    align-items: stretch;
   }
 
   .rail-arrow {

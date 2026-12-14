@@ -384,13 +384,14 @@ func (s *Scheduler) FetchSource(ctx context.Context, src *db.Source) FetchOutcom
 		failReason = err.Error()
 	}
 
-	// Step 3: Automatic AI Self-Healing trigger — ONLY for genuine extraction/layout anomalies,
-	// NEVER for transient 5xx/429/network timeouts or WAF challenges (avoids corrupting good recipes).
+	// Step 3: Automatic AI Self-Healing trigger — ONLY for genuine HTML/DOM layout anomalies,
+	// NEVER for explicit native_feed RSS imports or transient 5xx/429/network timeouts or WAF challenges.
 	healThreshold := 2
 	if rec != nil && rec.Health.FailThresholdToHeal > 0 {
 		healThreshold = rec.Health.FailThresholdToHeal
 	}
-	if src.AutoHeal && src.ConsecutiveErrors+1 >= healThreshold && isHealableLayoutFailure(failReason) {
+	isNativeFeed := rec != nil && rec.Extract.Strategy == "native_feed"
+	if src.AutoHeal && !isNativeFeed && src.ConsecutiveErrors+1 >= healThreshold && isHealableLayoutFailure(failReason) {
 		log.Printf("[scheduler] triggering AI auto-heal for source=%s (errors=%d, reason=%s)", src.Slug, src.ConsecutiveErrors+1, failReason)
 		healResp, hErr := s.worker.Heal(ctx, workerclient.HealRequest{
 			URL:           src.URL,
@@ -606,6 +607,11 @@ func isHealableLayoutFailure(reason string) bool {
 		}
 	}
 	return true
+}
+
+// HydrateItems exposes bounded batch full-text hydration for newly imported RSS sources.
+func (s *Scheduler) HydrateItems(ctx context.Context, src *db.Source, items []db.Item, creds *db.CredentialPayload, proxyURL string) []db.Item {
+	return s.hydrateOnlyNewItems(ctx, src, items, creds, proxyURL)
 }
 
 // hydrateOnlyNewItems checks SQLite to find genuinely unseen items first,

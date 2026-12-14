@@ -21,12 +21,23 @@ import (
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
 	"github.com/mmcdole/gofeed"
 	"golang.org/x/net/html"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/transform"
 )
 
 var (
-	relImgAttrRe  = regexp.MustCompile(`(?i)(<img\b[^>]*?\bsrc\s*=\s*["'])([^"']+)(["'])`)
-	relLinkAttrRe = regexp.MustCompile(`(?i)(<a\b[^>]*?\bhref\s*=\s*["'])([^"']+)(["'])`)
+	relImgAttrRe      = regexp.MustCompile(`(?i)(<img\b[^>]*?\bsrc\s*=\s*["'])([^"']+)(["'])`)
+	relLinkAttrRe     = regexp.MustCompile(`(?i)(<a\b[^>]*?\bhref\s*=\s*["'])([^"']+)(["'])`)
+	xmlEncodingAttrRe = regexp.MustCompile(`(?i)<\?xml[^>]*encoding\s*=\s*["']([^"']+)["']`)
+	bareAmpRe         = regexp.MustCompile(`&(?:[A-Za-z][A-Za-z0-9]{1,31}|#[0-9]{1,7}|#x[0-9A-Fa-f]{1,6});`)
 )
+
+// FeedCandidate describes an official RSS/Atom/JSON Feed discovered on a website via <link rel="alternate">.
+type FeedCandidate struct {
+	URL   string `json:"url"`
+	Title string `json:"title,omitempty"`
+	Type  string `json:"type,omitempty"` // rss | atom | json
+}
 
 // L0Result represents the output of an ultra-lightweight L0 protocol/sitemap fetch.
 type L0Result struct {
@@ -37,6 +48,9 @@ type L0Result struct {
 	Title           string
 	Description     string
 	SiteURL         string
+	IconURL         string
+	FeedType        string // rss | atom | json
+	FeedVersion     string
 	Strategy        string // native_feed | sitemap
 	HasNewsMetadata bool   // true when sitemap contains Google News <news:news> items
 	Items           []db.Item
@@ -45,15 +59,17 @@ type L0Result struct {
 // L0ProbeResult holds discovered native feeds or sitemaps on a website,
 // plus optional pre-parsed direct feed/sitemap or prefetched HTML to avoid duplicate network downloads.
 type L0ProbeResult struct {
-	Title         string    `json:"title"`
-	Description   string    `json:"description"`
-	NativeFeeds   []string  `json:"native_feeds"`
-	Sitemaps      []string  `json:"sitemaps"`
-	DirectFeed    *L0Result `json:"-"`
-	DirectSitemap *L0Result `json:"-"`
-	FetchedHTML   string    `json:"-"`
-	FinalURL      string    `json:"-"`
-	ContentType   string    `json:"-"`
+	Title           string          `json:"title"`
+	Description     string          `json:"description"`
+	NativeFeeds     []string        `json:"native_feeds"`
+	DiscoveredFeeds []FeedCandidate `json:"discovered_feeds,omitempty"`
+	Sitemaps        []string        `json:"sitemaps"`
+	DirectFeed      *L0Result       `json:"-"`
+	DirectSitemap   *L0Result       `json:"-"`
+	FetchedHTML     string          `json:"-"`
+	FinalURL        string          `json:"-"`
+	ContentType     string          `json:"-"`
+	StatusCode      int             `json:"-"`
 }
 
 // L0Fetcher performs zero-browser conditional HTTP fetches with hardened transport timeouts,
@@ -233,15 +249,78 @@ func (f *L0Fetcher) FetchNativeFeed(ctx context.Context, feedURL, etag, lastMod 
 	return parsedRes, nil
 }
 
-func (f *L0Fetcher) parseNativeFeedBytes(body []byte, feedURL string, finalURL *url.URL) (*L0Result, error) {
+func normalizeFeedEncodingAndEntities(body []byte) []byte {
 	body = bytes.TrimLeft(bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF}), " \t\r\n")
+	if len(body) == 0 {
+		return body
+	}
+	head := body[:min(len(body), 256)]
+	if m := xmlEncodingAttrRe.FindSubmatch(head); len(m) == 2 {
+		enc := strings.ToLower(strings.TrimSpace(string(m[1])))
+		if enc == "gbk" || enc == "gb2312" || enc == "gb18030" {
+			if decoded, _, err := transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), body); err == nil && len(decoded) > 0 {
+				// Replace declared charset with UTF-8 so XML parser doesn't reject converted bytes.
+				body = xmlEncodingAttrRe.ReplaceAllFunc(decoded, func(decl []byte) []byte {
+					return bytes.Replace(decl, m[1], []byte("UTF-8"), 1)
+				})
+			}
+		}
+	}
+	return body
+}
+
+// escapeBareXMLAmps fixes sloppy third-party RSS feeds containing raw '&' outside CDATA/entities.
+func escapeBareXMLAmps(body []byte) []byte {
+	s := string(body)
+	var b strings.Builder
+	b.Grow(len(s) + 64)
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], "<![CDATA[") {
+			end := strings.Index(s[i+9:], "]]>")
+			if end >= 0 {
+				chunkEnd := i + 9 + end + 3
+				b.WriteString(s[i:chunkEnd])
+				i = chunkEnd
+				continue
+			}
+			b.WriteString(s[i:])
+			break
+		}
+		if s[i] == '&' {
+			rest := s[i:]
+			if loc := bareAmpRe.FindStringIndex(rest); loc != nil && loc[0] == 0 {
+				b.WriteString(rest[:loc[1]])
+				i += loc[1]
+				continue
+			}
+			b.WriteString("&amp;")
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return []byte(b.String())
+}
+
+func (f *L0Fetcher) parseNativeFeedBytes(body []byte, feedURL string, finalURL *url.URL) (*L0Result, error) {
+	body = normalizeFeedEncodingAndEntities(body)
 	parsed, err := f.parser.Parse(bytes.NewReader(body))
+	if err != nil && bytes.HasPrefix(body, []byte("<")) {
+		// Retry once after escaping bare '&' entities (common in legacy/third-party RSS feeds).
+		fixed := escapeBareXMLAmps(body)
+		if p2, err2 := f.parser.Parse(bytes.NewReader(fixed)); err2 == nil {
+			parsed, err = p2, nil
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("parse native feed: %w", err)
 	}
 	res := &L0Result{
-		StatusCode: http.StatusOK,
-		Strategy:   "native_feed",
+		StatusCode:  http.StatusOK,
+		Strategy:    "native_feed",
+		FeedType:    strings.ToLower(strings.TrimSpace(parsed.FeedType)),
+		FeedVersion: strings.TrimSpace(parsed.FeedVersion),
 	}
 	baseURL, _ := url.Parse(feedURL)
 	if finalURL != nil {
@@ -252,6 +331,12 @@ func (f *L0Fetcher) parseNativeFeedBytes(body []byte, feedURL string, finalURL *
 	res.SiteURL = strings.TrimSpace(parsed.Link)
 	if res.SiteURL != "" && baseURL != nil {
 		res.SiteURL = resolveURL(baseURL, res.SiteURL)
+	}
+	if parsed.Image != nil && strings.TrimSpace(parsed.Image.URL) != "" {
+		res.IconURL = strings.TrimSpace(parsed.Image.URL)
+		if baseURL != nil {
+			res.IconURL = resolveURL(baseURL, res.IconURL)
+		}
 	}
 	itemBase := baseURL
 	if su, err := url.Parse(res.SiteURL); err == nil && su.Host != "" {
@@ -526,7 +611,7 @@ func (f *L0Fetcher) parseSitemapBytes(ctx context.Context, body []byte, sitemapU
 // ProbeWebsite inspects HTML <link rel="alternate"> tags, robots.txt News Sitemaps,
 // and well-known feed paths concurrently (preserving full discovery of both feeds & sitemaps).
 func (f *L0Fetcher) ProbeWebsite(ctx context.Context, targetURL string) (*L0ProbeResult, error) {
-	return f.probeWebsite(ctx, targetURL, false)
+	return f.probeWebsite(ctx, targetURL, false, nil)
 }
 
 // ProbeWebsiteFast optimizes one-click Discover latency:
@@ -535,10 +620,27 @@ func (f *L0Fetcher) ProbeWebsite(ctx context.Context, targetURL string) (*L0Prob
 // - Well-known feed probes cancel early as soon as one valid feed responds
 // - Clean HTTP 200 HTML bodies are returned as FetchedHTML so L1 Worker skips redundant re-downloads
 func (f *L0Fetcher) ProbeWebsiteFast(ctx context.Context, targetURL string) (*L0ProbeResult, error) {
-	return f.probeWebsite(ctx, targetURL, true)
+	return f.probeWebsite(ctx, targetURL, true, nil)
 }
 
-func (f *L0Fetcher) probeWebsite(ctx context.Context, targetURL string, fastMode bool) (*L0ProbeResult, error) {
+// ProbeWebsiteFastWithHeaders behaves like ProbeWebsiteFast while forwarding optional auth/custom headers.
+func (f *L0Fetcher) ProbeWebsiteFastWithHeaders(ctx context.Context, targetURL string, headers map[string]string) (*L0ProbeResult, error) {
+	return f.probeWebsite(ctx, targetURL, true, headers)
+}
+
+func feedCandidateTypeFromMIME(mimeType string) string {
+	low := strings.ToLower(mimeType)
+	switch {
+	case strings.Contains(low, "atom"):
+		return "atom"
+	case strings.Contains(low, "json"):
+		return "json"
+	default:
+		return "rss"
+	}
+}
+
+func (f *L0Fetcher) probeWebsite(ctx context.Context, targetURL string, fastMode bool, headers map[string]string) (*L0ProbeResult, error) {
 	out := &L0ProbeResult{}
 	baseURL, err := url.Parse(targetURL)
 	if err != nil {
@@ -584,30 +686,38 @@ func (f *L0Fetcher) probeWebsite(ctx context.Context, targetURL string, fastMode
 		}
 	}(robotsURL)
 
-	resp, err := f.doGet(ctx, targetURL, "", "", nil)
+	resp, err := f.doGet(ctx, targetURL, "", "", headers)
 	if err == nil {
 		defer resp.Body.Close()
+		out.StatusCode = resp.StatusCode
 		var finalURL *url.URL
 		if resp.Request != nil && resp.Request.URL != nil {
 			baseURL = resp.Request.URL
 			finalURL = resp.Request.URL
 		}
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		body, _ := readBodyMaybeGzip(resp, targetURL, 2*1024*1024)
+		body, _ := readBodyMaybeGzip(resp, targetURL, 4*1024*1024)
 		head := bytes.TrimLeft(bytes.TrimPrefix(body[:min(len(body), 512)], []byte{0xEF, 0xBB, 0xBF}), " \t\r\n")
 
 		// Fast-path A: targetURL itself is already a native RSS/Atom/JSON Feed!
 		if resp.StatusCode < 400 && (strings.Contains(ct, "rss") || strings.Contains(ct, "atom") || strings.Contains(ct, "feed+json") ||
-			bytes.Contains(head, []byte("<rss")) || bytes.Contains(head, []byte("<feed")) || bytes.Contains(head, []byte("jsonfeed.org"))) {
+			bytes.Contains(head, []byte("<rss")) || bytes.Contains(head, []byte("<rdf:RDF")) || bytes.Contains(head, []byte("<feed")) || bytes.Contains(head, []byte("jsonfeed.org"))) {
 			mu.Lock()
 			out.NativeFeeds = append(out.NativeFeeds, targetURL)
 			mu.Unlock()
-			if parsed, pErr := f.parseNativeFeedBytes(body, targetURL, finalURL); pErr == nil && len(parsed.Items) > 0 {
+			if parsed, pErr := f.parseNativeFeedBytes(body, targetURL, finalURL); pErr == nil {
 				parsed.ETag = resp.Header.Get("ETag")
 				parsed.LastModified = resp.Header.Get("Last-Modified")
 				out.DirectFeed = parsed
 				out.Title = parsed.Title
 				out.Description = parsed.Description
+				mu.Lock()
+				out.DiscoveredFeeds = append(out.DiscoveredFeeds, FeedCandidate{
+					URL:   targetURL,
+					Title: parsed.Title,
+					Type:  parsed.FeedType,
+				})
+				mu.Unlock()
 			}
 			if fastMode {
 				robotsCancel()
@@ -653,8 +763,8 @@ func (f *L0Fetcher) probeWebsite(ctx context.Context, targetURL string, fastMode
 				out.Description = strings.TrimSpace(desc)
 			}
 			seen := map[string]bool{}
-			var primaryFeeds []string
-			var secondaryFeeds []string
+			var primaryFeeds []FeedCandidate
+			var secondaryFeeds []FeedCandidate
 			doc.Find(`link[rel~="alternate"]`).Each(func(_ int, sel *goquery.Selection) {
 				t := strings.ToLower(sel.AttrOr("type", ""))
 				href := strings.TrimSpace(sel.AttrOr("href", ""))
@@ -664,20 +774,32 @@ func (f *L0Fetcher) probeWebsite(ctx context.Context, targetURL string, fastMode
 				if strings.Contains(t, "rss") || strings.Contains(t, "atom") || strings.Contains(t, "feed+json") {
 					if abs := resolveURL(baseURL, href); abs != "" && !seen[abs] {
 						seen[abs] = true
+						titleAttr := strings.TrimSpace(sel.AttrOr("title", ""))
+						cand := FeedCandidate{
+							URL:   abs,
+							Title: titleAttr,
+							Type:  feedCandidateTypeFromMIME(t),
+						}
 						lowAbs := strings.ToLower(abs)
-						lowTitle := strings.ToLower(sel.AttrOr("title", ""))
+						lowTitle := strings.ToLower(titleAttr)
 						if strings.Contains(lowAbs, "comment") || strings.Contains(lowTitle, "comment") {
-							secondaryFeeds = append(secondaryFeeds, abs)
+							secondaryFeeds = append(secondaryFeeds, cand)
 						} else {
-							primaryFeeds = append(primaryFeeds, abs)
+							primaryFeeds = append(primaryFeeds, cand)
 						}
 					}
 				}
 			})
 			if len(primaryFeeds) > 0 || len(secondaryFeeds) > 0 {
 				mu.Lock()
-				out.NativeFeeds = append(out.NativeFeeds, primaryFeeds...)
-				out.NativeFeeds = append(out.NativeFeeds, secondaryFeeds...)
+				for _, c := range primaryFeeds {
+					out.NativeFeeds = append(out.NativeFeeds, c.URL)
+					out.DiscoveredFeeds = append(out.DiscoveredFeeds, c)
+				}
+				for _, c := range secondaryFeeds {
+					out.NativeFeeds = append(out.NativeFeeds, c.URL)
+					out.DiscoveredFeeds = append(out.DiscoveredFeeds, c)
+				}
 				mu.Unlock()
 			}
 		}
@@ -736,6 +858,11 @@ func (f *L0Fetcher) probeWebsite(ctx context.Context, targetURL string, fastMode
 					bytes.Contains(buf, []byte("<rss")) || bytes.Contains(buf, []byte("<feed")) {
 					mu.Lock()
 					out.NativeFeeds = append(out.NativeFeeds, u)
+					out.DiscoveredFeeds = append(out.DiscoveredFeeds, FeedCandidate{
+						URL:   u,
+						Title: out.Title,
+						Type:  feedCandidateTypeFromMIME(ct),
+					})
 					mu.Unlock()
 					if fastMode {
 						probeCancel()

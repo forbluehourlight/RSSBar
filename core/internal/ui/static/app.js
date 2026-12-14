@@ -17,6 +17,11 @@
     trProvider: "llm",
     trSourceFilter: "all",
     trSourceQuery: "",
+    rssImportMode: "single",
+    rssProbe: null,
+    rssTrMode: "bilingual",
+    rssBatchTrMode: "bilingual",
+    rssBatchParsed: [],
     logs: [],
     logFilter: "all",
   };
@@ -1134,8 +1139,10 @@
     const f = state.sourceFilter;
     const filtered = state.sources.filter((s) => {
       const badge = detectSourceBadge(s);
+      const isImportedRSS = Array.isArray(s.tags) && s.tags.includes("imported-rss");
       if (f === "ok" && (s.last_status === "error" || s.last_status === "auth_expired")) return false;
       if (f === "attention" && s.last_status !== "error" && s.last_status !== "auth_expired" && s.enabled) return false;
+      if (f === "imported" && !isImportedRSS) return false;
       if (f === "optimized" && !badge.isOpt) return false;
       if (f === "special" && s.type !== "newsletter" && s.type !== "push") return false;
       if (q) {
@@ -1157,6 +1164,7 @@
       .map((s) => {
         const st = humanStatus(s.last_status);
         const badge = detectSourceBadge(s);
+        const isImportedRSS = Array.isArray(s.tags) && s.tags.includes("imported-rss");
         const rssUrl = `${state.publicURL}/feeds/${s.slug}.xml`;
         const pollMin = Math.round((s.poll_interval_sec || 1800) / 60);
         return `<div class="glass glass-interactive source-card">
@@ -1166,6 +1174,7 @@
               <div class="source-name">
                 <span>${esc(s.name)}</span>
                 <span class="pill ${st.cls}"><span class="dot ${st.dot}"></span>${esc(st.label)}</span>
+                ${isImportedRSS ? `<span class="pill pill-muted">导入 RSS</span>` : ""}
                 ${s.translation && s.translation.enabled ? `<span class="pill pill-info">${s.translation.mode === "translated_only" ? "仅译文" : "双语对照"} · ${esc(s.translation.target_lang || "zh-CN")}</span>` : ""}
                 ${!s.enabled ? `<span class="pill pill-warn">已暂停</span>` : ""}
               </div>
@@ -1926,6 +1935,7 @@
       updateTranslateDockBadge();
       renderTranslatorsList();
       renderTranslateSourcesList();
+      refreshRSSImportTranslatorControls();
     } catch (e) {
       if ($("tr-engines-list")) $("tr-engines-list").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`;
     }
@@ -3646,12 +3656,617 @@
   });
 
   // ============================================================================
+  // External RSS / Atom / JSON Feed & OPML Import + Processing Pipeline Studio
+  // ============================================================================
+  function makeClientSlug(raw) {
+    return String(raw || "")
+      .toLowerCase()
+      .trim()
+      .replace(/[\s_]+/g, "-")
+      .replace(/[^a-z0-9-]+/g, "")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+  }
+
+  function humanFeedFormat(ft, ver) {
+    const t = String(ft || "rss").toLowerCase();
+    if (t === "atom") return ver ? `Atom ${ver}` : "Atom 1.0";
+    if (t === "json") return ver ? `JSON Feed ${ver}` : "JSON Feed";
+    return ver ? `RSS ${ver}` : "RSS 2.0";
+  }
+
+  async function quickAddGoogleTranslatorFromImporter() {
+    try {
+      await api("/api/v1/translators", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Google 免密快速翻译",
+          provider: "google",
+          default_target_lang: "zh-CN",
+          is_default: state.translators.length === 0,
+        }),
+      });
+      await loadTranslatorsQuiet();
+      toast("已一键启用「Google 免密快速翻译」，可直接导入并生成译文 RSS！");
+    } catch (e) {
+      toast("添加失败：" + e.message);
+    }
+  }
+
+  function refreshRSSImportTranslatorControls() {
+    const langHTML = buildLangOptionsHTML("zh-CN");
+    const engHTML = [
+      `<option value="">默认引擎${state.translators.length ? "" : "（请先配置）"}</option>`,
+      ...state.translators.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}${t.is_default ? " (默认)" : ""}</option>`),
+    ].join("");
+
+    ["rss-imp-tr-lang", "rss-batch-tr-lang"].forEach((id) => {
+      const sel = $(id);
+      if (sel && !sel.options.length) sel.innerHTML = langHTML;
+    });
+    ["rss-imp-tr-engine", "rss-batch-tr-engine"].forEach((id) => {
+      const sel = $(id);
+      if (!sel) return;
+      const prev = sel.value;
+      sel.innerHTML = engHTML;
+      if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+    });
+
+    const quickHTML = state.translators.length
+      ? `<span class="pill pill-ok">已就绪 ${state.translators.length} 个翻译引擎</span>
+         <button class="btn btn-sm btn-glass" data-rss-goto-tr="1" type="button">管理 / 添加更多 API</button>`
+      : `<span class="pill pill-warn">尚未配置翻译引擎</span>
+         <button class="btn btn-sm btn-primary" data-rss-quick-google="1" type="button">一键启用 Google 免密翻译</button>
+         <button class="btn btn-sm btn-glass" data-rss-goto-tr="1" type="button">导入 DeepSeek / DeepL API</button>`;
+
+    ["rss-imp-tr-quickbar", "rss-batch-tr-quickbar"].forEach((id) => {
+      const bar = $(id);
+      if (!bar) return;
+      bar.innerHTML = quickHTML;
+      bar.querySelectorAll("[data-rss-quick-google]").forEach((b) =>
+        b.addEventListener("click", quickAddGoogleTranslatorFromImporter)
+      );
+      bar.querySelectorAll("[data-rss-goto-tr]").forEach((b) =>
+        b.addEventListener("click", () => switchTab("translate"))
+      );
+    });
+  }
+
+  async function loadTranslatorsQuiet() {
+    try {
+      const res = await api("/api/v1/translators");
+      state.translators = res.translators || [];
+      refreshRSSImportTranslatorControls();
+    } catch {
+      refreshRSSImportTranslatorControls();
+    }
+  }
+
+  function setRSSImportMode(mode) {
+    state.rssImportMode = mode === "batch" ? "batch" : "single";
+    document.querySelectorAll("[data-rss-imp-mode]").forEach((b) =>
+      b.classList.toggle("active", b.dataset.rssImpMode === state.rssImportMode)
+    );
+    if ($("rss-imp-pane-single")) $("rss-imp-pane-single").classList.toggle("hidden", state.rssImportMode !== "single");
+    if ($("rss-imp-pane-batch")) $("rss-imp-pane-batch").classList.toggle("hidden", state.rssImportMode !== "batch");
+  }
+
+  function setRSSTrMode(mode) {
+    state.rssTrMode = mode === "translated_only" ? "translated_only" : "bilingual";
+    document.querySelectorAll("[data-rss-tr-mode]").forEach((b) =>
+      b.classList.toggle("active", b.dataset.rssTrMode === state.rssTrMode)
+    );
+  }
+
+  function setRSSBatchTrMode(mode) {
+    state.rssBatchTrMode = mode === "translated_only" ? "translated_only" : "bilingual";
+    document.querySelectorAll("[data-batch-tr-mode]").forEach((b) =>
+      b.classList.toggle("active", b.dataset.batchTrMode === state.rssBatchTrMode)
+    );
+  }
+
+  function updateRSSSlugPreview() {
+    const box = $("rss-imp-slug-preview");
+    if (!box) return;
+    const rawSlug = ($("rss-imp-slug").value || "").trim() || makeClientSlug($("rss-imp-name").value) || (state.rssProbe && state.rssProbe.suggested_slug) || "my-feed";
+    const clean = makeClientSlug(rawSlug) || "my-feed";
+    const base = String(state.publicURL || window.location.origin).replace(/\/+$/, "");
+    box.innerHTML = `<span>新 RSS 订阅链接预览：</span><code>${esc(`${base}/feeds/${clean}.xml`)}</code><span class="hint-sm" style="margin:0;">（同时自动提供 .atom 与 .json 格式）</span>`;
+  }
+
+  function jumpToRSSImporter(opts = {}) {
+    switchTab("discover");
+    setRSSImportMode(opts.mode || "single");
+    if (opts.preEnableTranslate && $("rss-imp-tr-enable")) {
+      $("rss-imp-tr-enable").checked = true;
+      $("rss-imp-tr-panel").classList.remove("hidden");
+      refreshRSSImportTranslatorControls();
+    }
+    const card = $("rss-import-card");
+    if (card && typeof card.scrollIntoView === "function") {
+      card.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    setTimeout(() => {
+      const inp = opts.mode === "batch" ? $("rss-batch-text") : $("rss-imp-url");
+      if (inp) inp.focus();
+    }, 240);
+  }
+
+  function parseOptionalRSSHeaders() {
+    const raw = ($("rss-imp-headers") ? $("rss-imp-headers").value : "").trim();
+    if (!raw) return undefined;
+    try {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) return obj;
+    } catch {}
+    toast("自定义请求头必须是合法 JSON 对象");
+    return null;
+  }
+
+  async function runRSSProbe(overrideUrl) {
+    const rawUrl = (overrideUrl !== undefined ? String(overrideUrl) : $("rss-imp-url").value).trim();
+    if (!rawUrl) return toast("请先粘贴要导入的 RSS / Atom / JSON Feed 链接");
+    if (overrideUrl !== undefined) $("rss-imp-url").value = rawUrl;
+
+    const customHeaders = parseOptionalRSSHeaders();
+    if (customHeaders === null) return;
+    const customProxy = ($("rss-imp-proxy-url") ? $("rss-imp-proxy-url").value : "").trim();
+
+    const btn = $("btn-rss-probe");
+    btn.disabled = true;
+    btn.textContent = "正在解析 RSS…";
+    $("rss-imp-created").classList.add("hidden");
+
+    try {
+      const res = await api("/api/v1/rss/probe", {
+        method: "POST",
+        body: JSON.stringify({
+          url: rawUrl,
+          headers: customHeaders,
+          proxy_url: customProxy || undefined,
+        }),
+      });
+
+      if (!res.ok) {
+        toast("解析失败：" + (res.error || "无法读取该 RSS 链接"));
+        return;
+      }
+
+      state.rssProbe = res;
+      $("rss-imp-workspace").classList.remove("hidden");
+      $("rss-imp-name").value = res.title || res.feed_url || rawUrl;
+      $("rss-imp-slug").value = res.suggested_slug || makeClientSlug(res.title) || "";
+      updateRSSSlugPreview();
+
+      const noteLine = (res.notes || [])[0] || "";
+      const dupHTML = res.existing_source
+        ? `<span class="pill pill-warn">已导入过「${esc(res.existing_source.name)}」</span>
+           <button class="btn btn-sm btn-glass" id="btn-rss-copy-existing" type="button">复制已有新 RSS</button>`
+        : "";
+      $("rss-imp-meta").innerHTML = `
+        <span class="pill pill-ok">${esc(humanFeedFormat(res.feed_type, res.feed_version))}</span>
+        <span class="pill pill-info">${esc(humanLevel(res.level_used))}</span>
+        <span class="pill pill-muted">${res.item_count} 篇文章 · ${res.latency_ms || 0}ms</span>
+        ${dupHTML}
+        ${noteLine ? `<span class="hint-sm" style="margin:0;">${esc(noteLine)}</span>` : ""}
+      `;
+      if ($("btn-rss-copy-existing") && res.existing_source) {
+        $("btn-rss-copy-existing").addEventListener("click", () =>
+          copyText(res.existing_source.rss_url, " 已有 RSSBar 订阅链接")
+        );
+      }
+
+      // Render multi-feed candidate switcher when a website exposed multiple official feeds
+      const cands = res.discovered_feeds || [];
+      const candBar = $("rss-imp-candidates");
+      if (cands.length > 1) {
+        candBar.classList.remove("hidden");
+        candBar.innerHTML =
+          `<span>检测到多个官方 RSS 源，可点击切换：</span>` +
+          cands
+            .map((c, idx) => {
+              const active = c.url === res.feed_url;
+              const lbl = c.title || `${String(c.type || "RSS").toUpperCase()} #${idx + 1}`;
+              return `<button class="rss-cand-btn ${active ? "active" : ""}" data-rss-cand-url="${esc(c.url)}" type="button">${esc(lbl)} <span style="opacity:.7;">(${esc(String(c.type || "rss").toUpperCase())})</span></button>`;
+            })
+            .join("");
+        candBar.querySelectorAll("[data-rss-cand-url]").forEach((b) =>
+          b.addEventListener("click", () => runRSSProbe(b.dataset.rssCandUrl))
+        );
+      } else {
+        candBar.classList.add("hidden");
+        candBar.innerHTML = "";
+      }
+
+      $("rss-imp-preview-list").innerHTML = renderArticleCards(
+        (res.preview_items || []).slice(0, 8),
+        "该 RSS 源当前暂无历史条目（仍可正常导入，新文章发布后将自动拉取与加工）。"
+      );
+      refreshRSSImportTranslatorControls();
+      toast(`解析成功！识别到 ${res.item_count} 篇文章，可按需开启翻译后生成新 RSS`);
+    } catch (e) {
+      toast("解析失败：" + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> 解析并预览 RSS`;
+    }
+  }
+
+  async function confirmRSSImport() {
+    const p = state.rssProbe;
+    const targetUrl = (p && p.feed_url) || $("rss-imp-url").value.trim();
+    if (!targetUrl) return toast("请先解析有效的 RSS 链接");
+
+    const customHeaders = parseOptionalRSSHeaders();
+    if (customHeaders === null) return;
+
+    const trEnabled = $("rss-imp-tr-enable").checked;
+    if (trEnabled && !state.translators.length) {
+      toast("请先点击「一键启用 Google 免密翻译」或在「智能翻译」中导入翻译 API");
+      return;
+    }
+
+    const customProxy = ($("rss-imp-proxy-url") ? $("rss-imp-proxy-url").value : "").trim();
+    const btn = $("btn-rss-import-confirm");
+    btn.disabled = true;
+    btn.textContent = trEnabled && $("rss-imp-tr-now").checked ? "正在导入并实时翻译生成新 RSS…" : "正在导入并生成新 RSS…";
+
+    try {
+      const payload = {
+        url: targetUrl,
+        name: $("rss-imp-name").value.trim() || (p && p.title) || targetUrl,
+        slug: makeClientSlug($("rss-imp-slug").value),
+        description: (p && p.description) || "",
+        site_url: (p && p.site_url) || targetUrl,
+        icon_url: (p && p.icon_url) || "",
+        level_used: (p && p.level_used) || "L0",
+        full_text: $("rss-imp-fulltext").checked,
+        proxy_media: $("rss-imp-proxy").checked,
+        poll_minutes: Number($("rss-imp-poll").value || 0),
+        headers: customHeaders,
+        egress_profile: customProxy ? `proxy:${customProxy}` : "direct",
+        initial_items: (p && p.preview_items) || [],
+        translation: trEnabled
+          ? {
+              enabled: true,
+              translator_id: $("rss-imp-tr-engine").value,
+              target_lang: $("rss-imp-tr-lang").value || "zh-CN",
+              mode: state.rssTrMode,
+              translate_body: $("rss-imp-tr-scope").value === "1",
+              translate_now: $("rss-imp-tr-now").checked,
+              translate_limit: 10,
+            }
+          : { enabled: false },
+      };
+
+      const res = await api("/api/v1/rss/import", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+
+      const src = res.source;
+      const urls = res.feed_urls || {};
+      const trRes = res.translation_result;
+      let trBadge = `<span class="pill pill-muted">原文直出</span>`;
+      if (res.translation && res.translation.enabled) {
+        const modeLbl = res.translation.mode === "translated_only" ? "仅译文" : "双语对照";
+        if (trRes && trRes.translated > 0) {
+          trBadge = `<span class="pill pill-ok">✓ 已翻译 ${trRes.translated} 篇 · ${modeLbl} (${esc(res.translation.target_lang)})</span>`;
+        } else if (res.translation_error) {
+          trBadge = `<span class="pill pill-warn">已开启${modeLbl}（即时翻译提示：${esc(res.translation_error)}）</span>`;
+        } else {
+          trBadge = `<span class="pill pill-info">已开启 ${modeLbl} · ${esc(res.translation.target_lang)}</span>`;
+        }
+      }
+
+      const createdBox = $("rss-imp-created");
+      createdBox.classList.remove("hidden");
+      createdBox.innerHTML = `
+        <div class="flex-between">
+          <div class="btn-row" style="gap:8px;">
+            <strong style="color:var(--ok-text);font-size:14.5px;">✓ 已导入「${esc(src.name)}」并生成全新 RSS 链接</strong>
+            <span class="pill pill-muted">已入库 ${res.items_imported || 0} 篇</span>
+            ${trBadge}
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm btn-primary" id="btn-rss-created-read" type="button">在线阅读新订阅</button>
+            <button class="btn btn-sm btn-glass" id="btn-rss-created-tr" type="button">去智能翻译微调</button>
+            <button class="btn btn-sm btn-glass" id="btn-rss-created-sources" type="button">去我的订阅</button>
+          </div>
+        </div>
+        <div class="rss-created-link-row">
+          <span class="pill pill-info">RSS 2.0</span>
+          <code>${esc(urls.rss || "")}</code>
+          <button class="btn btn-sm btn-primary" data-copy-new-rss="${esc(urls.rss || "")}" data-copy-lbl=" 新 RSS 2.0 链接" type="button">复制新 RSS</button>
+          <button class="btn btn-sm btn-glass" data-copy-new-rss="${esc(urls.atom || "")}" data-copy-lbl=" Atom 链接" type="button">复制 Atom</button>
+          <button class="btn btn-sm btn-glass" data-copy-new-rss="${esc(urls.json || "")}" data-copy-lbl=" JSON Feed 链接" type="button">复制 JSON</button>
+          <a class="btn btn-sm btn-glass" href="${esc(safeHref(urls.rss || ""))}" target="_blank" rel="noopener noreferrer">查看 XML</a>
+        </div>
+      `;
+
+      createdBox.querySelectorAll("[data-copy-new-rss]").forEach((b) =>
+        b.addEventListener("click", () => copyText(b.dataset.copyNewRss, b.dataset.copyLbl))
+      );
+      if ($("btn-rss-created-read")) {
+        $("btn-rss-created-read").addEventListener("click", async () => {
+          await loadSources();
+          openItemsModal(src.id);
+        });
+      }
+      if ($("btn-rss-created-tr")) {
+        $("btn-rss-created-tr").addEventListener("click", () => switchTab("translate"));
+      }
+      if ($("btn-rss-created-sources")) {
+        $("btn-rss-created-sources").addEventListener("click", () => switchTab("sources"));
+      }
+
+      if (urls.rss) copyText(urls.rss, " 全新 RSS 链接");
+      toast(`导入成功！已自动复制「${src.name}」的新 RSS 链接`);
+      loadHealthAndStats();
+      loadSources();
+    } catch (e) {
+      toast("导入失败：" + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg> 确认导入并生成新 RSS 链接`;
+    }
+  }
+
+  async function parseRSSBatchInput() {
+    const content = ($("rss-batch-text").value || "").trim();
+    if (!content) return toast("请先上传 OPML 文件或粘贴至少一个 RSS 链接");
+    const btn = $("btn-rss-batch-parse");
+    btn.disabled = true;
+    btn.textContent = "解析中…";
+    $("rss-batch-results").classList.add("hidden");
+    try {
+      const res = await api("/api/v1/rss/opml/parse", {
+        method: "POST",
+        body: JSON.stringify({ content }),
+      });
+      state.rssBatchParsed = res.feeds || [];
+      $("rss-batch-preview").classList.remove("hidden");
+      $("rss-batch-summary").innerHTML = `
+        <span class="pill pill-info">${res.format === "opml" ? "OPML 订阅列表" : "纯文本 RSS 列表"}</span>
+        <span class="pill pill-ok">共识别 ${res.total} 个订阅</span>
+        ${res.existing_count ? `<span class="pill pill-warn">其中 ${res.existing_count} 个已存在</span>` : ""}
+      `;
+      $("rss-batch-checklist").innerHTML = state.rssBatchParsed
+        .map((f, idx) => {
+          const disabled = Boolean(f.self_loop);
+          const checked = !disabled && !f.already_exists;
+          return `<label class="rss-batch-row">
+            <div class="rss-batch-row-left">
+              <input type="checkbox" data-batch-idx="${idx}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""} />
+              <div class="rss-batch-meta">
+                <div class="rss-batch-title">
+                  <span>${esc(f.name || f.url)}</span>
+                  ${f.category ? `<span class="pill pill-muted">${esc(f.category)}</span>` : ""}
+                  ${f.already_exists ? `<span class="pill pill-warn">已存在</span>` : ""}
+                  ${f.self_loop ? `<span class="pill pill-err">本机循环链接已禁止</span>` : ""}
+                </div>
+                <div class="rss-batch-url">${esc(f.url)}</div>
+              </div>
+            </div>
+            ${f.existing_rss_url ? `<button class="btn btn-sm btn-glass" data-batch-copy-ex="${esc(f.existing_rss_url)}" type="button">复制已有 RSS</button>` : ""}
+          </label>`;
+        })
+        .join("");
+
+      $("rss-batch-checklist").querySelectorAll("[data-batch-copy-ex]").forEach((b) =>
+        b.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          copyText(b.dataset.batchCopyEx, " 已有 RSS 链接");
+        })
+      );
+      refreshRSSImportTranslatorControls();
+      toast(`已解析 ${res.total} 个 RSS 订阅源，勾选后点击批量导入`);
+    } catch (e) {
+      toast("解析失败：" + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "解析订阅列表";
+    }
+  }
+
+  async function submitRSSBatchImport() {
+    const selected = [];
+    $("rss-batch-checklist").querySelectorAll("[data-batch-idx]:checked").forEach((cb) => {
+      const f = state.rssBatchParsed[Number(cb.dataset.batchIdx)];
+      if (f) selected.push(f);
+    });
+    if (!selected.length) return toast("请至少勾选一个要导入的 RSS 链接");
+
+    const trEnabled = $("rss-batch-tr-enable").checked;
+    if (trEnabled && !state.translators.length) {
+      toast("请先点击「一键启用 Google 免密翻译」或在「智能翻译」中导入翻译 API");
+      return;
+    }
+
+    const btn = $("btn-rss-batch-submit");
+    btn.disabled = true;
+    btn.textContent = `正在批量导入 ${selected.length} 个 RSS 源…`;
+    try {
+      const res = await api("/api/v1/rss/import/batch", {
+        method: "POST",
+        body: JSON.stringify({
+          feeds: selected.map((f) => ({
+            url: f.url,
+            name: f.name,
+            site_url: f.site_url || "",
+            description: f.description || "",
+            category: f.category || "",
+          })),
+          skip_existing: $("rss-batch-skip-dup").checked,
+          full_text: $("rss-batch-fulltext").checked,
+          proxy_media: $("rss-batch-proxy").checked,
+          translation: trEnabled
+            ? {
+                enabled: true,
+                translator_id: $("rss-batch-tr-engine").value,
+                target_lang: $("rss-batch-tr-lang").value || "zh-CN",
+                mode: state.rssBatchTrMode,
+                translate_body: $("rss-batch-tr-scope").value === "1",
+                translate_now: true,
+              }
+            : { enabled: false },
+        }),
+      });
+
+      const box = $("rss-batch-results");
+      box.classList.remove("hidden");
+      const rowsHTML = (res.results || [])
+        .map((r) => {
+          const stPill =
+            r.status === "imported"
+              ? `<span class="pill pill-ok">导入成功 · ${r.items_imported || 0} 篇</span>`
+              : r.status === "skipped"
+              ? `<span class="pill pill-warn">已跳过</span>`
+              : `<span class="pill pill-err">失败</span>`;
+          const newUrl = r.feed_urls && r.feed_urls.rss ? r.feed_urls.rss : "";
+          return `<div class="rss-batch-row">
+            <div class="rss-batch-meta">
+              <div class="rss-batch-title"><span>${esc(r.name || r.url)}</span>${stPill}</div>
+              <div class="rss-batch-url">${newUrl ? `新链接：<code>${esc(newUrl)}</code>` : esc(r.error || r.url)}</div>
+            </div>
+            ${newUrl ? `<button class="btn btn-sm btn-primary" data-batch-new-copy="${esc(newUrl)}" type="button">复制新 RSS</button>` : ""}
+          </div>`;
+        })
+        .join("");
+
+      box.innerHTML = `
+        <div class="divider"></div>
+        <div class="flex-between mb-16">
+          <div class="btn-row">
+            <strong>批量导入完成</strong>
+            <span class="pill pill-ok">成功 ${res.imported}</span>
+            ${res.skipped ? `<span class="pill pill-warn">跳过 ${res.skipped}</span>` : ""}
+            ${res.failed ? `<span class="pill pill-err">失败 ${res.failed}</span>` : ""}
+            ${res.translation_queued ? `<span class="pill pill-info">已为 ${res.translation_queued} 个源启动后台自动翻译</span>` : ""}
+          </div>
+          <a class="btn btn-sm btn-primary" href="/opml.xml" target="_blank" rel="noopener noreferrer">导出全部新链接 OPML</a>
+        </div>
+        <div class="rss-batch-list">${rowsHTML}</div>
+      `;
+      box.querySelectorAll("[data-batch-new-copy]").forEach((b) =>
+        b.addEventListener("click", () => copyText(b.dataset.batchNewCopy, " 新 RSS 链接"))
+      );
+      toast(`批量导入完成：成功 ${res.imported} 个，跳过 ${res.skipped} 个${res.failed ? `，失败 ${res.failed} 个` : ""}`);
+      loadHealthAndStats();
+      loadSources();
+    } catch (e) {
+      toast("批量导入失败：" + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "批量导入所选并生成新 RSS";
+    }
+  }
+
+  // Wire External RSS Import Studio bindings
+  document.querySelectorAll("[data-rss-imp-mode]").forEach((b) =>
+    b.addEventListener("click", () => setRSSImportMode(b.dataset.rssImpMode))
+  );
+  document.querySelectorAll("[data-rss-tr-mode]").forEach((b) =>
+    b.addEventListener("click", () => setRSSTrMode(b.dataset.rssTrMode))
+  );
+  document.querySelectorAll("[data-batch-tr-mode]").forEach((b) =>
+    b.addEventListener("click", () => setRSSBatchTrMode(b.dataset.batchTrMode))
+  );
+  document.querySelectorAll("[data-rss-sample]").forEach((b) =>
+    b.addEventListener("click", () => runRSSProbe(b.dataset.rssSample))
+  );
+  if ($("btn-rss-probe")) $("btn-rss-probe").addEventListener("click", () => runRSSProbe());
+  if ($("rss-imp-url")) {
+    $("rss-imp-url").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") runRSSProbe();
+    });
+  }
+  if ($("rss-imp-name")) $("rss-imp-name").addEventListener("input", updateRSSSlugPreview);
+  if ($("rss-imp-slug")) $("rss-imp-slug").addEventListener("input", updateRSSSlugPreview);
+  if ($("rss-imp-tr-enable")) {
+    $("rss-imp-tr-enable").addEventListener("change", () => {
+      $("rss-imp-tr-panel").classList.toggle("hidden", !$("rss-imp-tr-enable").checked);
+      refreshRSSImportTranslatorControls();
+    });
+  }
+  if ($("rss-batch-tr-enable")) {
+    $("rss-batch-tr-enable").addEventListener("change", () => {
+      $("rss-batch-tr-panel").classList.toggle("hidden", !$("rss-batch-tr-enable").checked);
+      refreshRSSImportTranslatorControls();
+    });
+  }
+  if ($("btn-rss-import-confirm")) $("btn-rss-import-confirm").addEventListener("click", confirmRSSImport);
+  if ($("btn-rss-imp-reset")) {
+    $("btn-rss-imp-reset").addEventListener("click", () => {
+      state.rssProbe = null;
+      $("rss-imp-url").value = "";
+      $("rss-imp-workspace").classList.add("hidden");
+      $("rss-imp-created").classList.add("hidden");
+    });
+  }
+  if ($("btn-rss-pick-opml") && $("rss-opml-file")) {
+    $("btn-rss-pick-opml").addEventListener("click", () => $("rss-opml-file").click());
+    $("rss-opml-file").addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      $("rss-opml-filename").textContent = `已选择文件：${file.name}（${(file.size / 1024).toFixed(1)} KB）`;
+      const reader = new FileReader();
+      reader.onload = () => {
+        $("rss-batch-text").value = String(reader.result || "");
+        parseRSSBatchInput();
+      };
+      reader.readAsText(file, "utf-8");
+      e.target.value = "";
+    });
+  }
+  if ($("btn-rss-batch-parse")) $("btn-rss-batch-parse").addEventListener("click", parseRSSBatchInput);
+  if ($("btn-rss-batch-clear")) {
+    $("btn-rss-batch-clear").addEventListener("click", () => {
+      state.rssBatchParsed = [];
+      $("rss-batch-text").value = "";
+      $("rss-batch-preview").classList.add("hidden");
+      $("rss-batch-results").classList.add("hidden");
+    });
+  }
+  if ($("btn-batch-sel-new")) {
+    $("btn-batch-sel-new").addEventListener("click", () => {
+      $("rss-batch-checklist").querySelectorAll("[data-batch-idx]").forEach((cb) => {
+        const f = state.rssBatchParsed[Number(cb.dataset.batchIdx)];
+        if (!cb.disabled && f) cb.checked = !f.already_exists;
+      });
+    });
+  }
+  if ($("btn-batch-sel-all")) {
+    $("btn-batch-sel-all").addEventListener("click", () => {
+      $("rss-batch-checklist").querySelectorAll("[data-batch-idx]").forEach((cb) => {
+        if (!cb.disabled) cb.checked = true;
+      });
+    });
+  }
+  if ($("btn-batch-sel-none")) {
+    $("btn-batch-sel-none").addEventListener("click", () => {
+      $("rss-batch-checklist").querySelectorAll("[data-batch-idx]").forEach((cb) => {
+        cb.checked = false;
+      });
+    });
+  }
+  if ($("btn-rss-batch-submit")) $("btn-rss-batch-submit").addEventListener("click", submitRSSBatchImport);
+  if ($("btn-sources-jump-import")) {
+    $("btn-sources-jump-import").addEventListener("click", () => jumpToRSSImporter({ mode: "single" }));
+  }
+  if ($("btn-tr-jump-import")) {
+    $("btn-tr-jump-import").addEventListener("click", () => jumpToRSSImporter({ mode: "single", preEnableTranslate: true }));
+  }
+
+  // ============================================================================
   // Bootstrap
   // ============================================================================
   function bootstrap() {
     loadHealthAndStats();
     loadPresets();
     loadSources();
+    loadTranslatorsQuiet();
   }
   bootstrap();
 })();

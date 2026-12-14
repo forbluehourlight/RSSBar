@@ -432,6 +432,49 @@ func (s *Store) GetSourceByInboundAddress(ctx context.Context, addr string) (*So
 	return src, err
 }
 
+// FindSourceByURL looks up an existing source matching rawURL (tolerating trailing slash & host casing).
+func (s *Store) FindSourceByURL(ctx context.Context, rawURL string) (*Source, error) {
+	target := normalizeSourceURLKey(rawURL)
+	if target == "" {
+		return nil, nil
+	}
+	// Fast exact lookup first
+	row := s.db.QueryRowContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources s WHERE s.url = ? LIMIT 1`, strings.TrimSpace(rawURL))
+	if src, err := s.scanSource(row); err == nil && src != nil {
+		if st, trErr := s.GetSourceTranslation(ctx, src.ID); trErr == nil && st != nil {
+			src.Translation = st
+		}
+		return src, nil
+	}
+	// Fallback normalized scan across sources (fast: typically tens to hundreds of sources)
+	sources, err := s.ListSources(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range sources {
+		if normalizeSourceURLKey(sources[i].URL) == target {
+			return &sources[i], nil
+		}
+	}
+	return nil, nil
+}
+
+func normalizeSourceURLKey(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return strings.ToLower(strings.TrimRight(raw, "/"))
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Fragment = ""
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String()
+}
+
 func (s *Store) ListSources(ctx context.Context) ([]Source, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources s ORDER BY s.created_at DESC`)
 	if err != nil {

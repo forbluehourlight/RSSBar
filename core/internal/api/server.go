@@ -135,6 +135,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/visual/frame/{id}", s.panelHTTPSFunc(s.handleVisualFrame))
 	mux.HandleFunc("POST /api/v1/visual/preview", s.panelHTTPSFunc(s.requireAdmin(s.handleVisualPreview)))
 
+	// External RSS / Atom / JSON Feed & OPML Import + Processing Pipeline
+	mux.HandleFunc("POST /api/v1/rss/probe", s.panelHTTPSFunc(s.requireAdmin(s.handleRSSProbe)))
+	mux.HandleFunc("POST /api/v1/rss/import", s.panelHTTPSFunc(s.requireAdmin(s.handleRSSImport)))
+	mux.HandleFunc("POST /api/v1/rss/opml/parse", s.panelHTTPSFunc(s.requireAdmin(s.handleOPMLParse)))
+	mux.HandleFunc("POST /api/v1/rss/import/batch", s.panelHTTPSFunc(s.requireAdmin(s.handleRSSBatchImport)))
+
 	// RSS Translation Engine (LLM / DeepL / Google / Azure Providers + Per-Source Bilingual / Translated-Only Control)
 	mux.HandleFunc("GET /api/v1/translators", s.panelHTTPSFunc(s.requireAdmin(s.handleListTranslators)))
 	mux.HandleFunc("POST /api/v1/translators", s.panelHTTPSFunc(s.requireAdmin(s.handleUpsertTranslator)))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html as html_lib
+import json
 import logging
 import re
 from collections import Counter
@@ -700,10 +701,19 @@ def _parse_xml_tolerant(raw_xml: str) -> Any:
 
 def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -> list[WorkerItem]:
     """Parses RSS 2.0, Atom 1.0, or JSON Feed 1.1 in Python with fault-tolerant lxml recovery."""
-    # JSON Feed 1.1
-    if isinstance(page.json_data, dict) and isinstance(page.json_data.get("items"), list):
+    # JSON Feed 1.1 (either pre-parsed via content-type or raw JSON body sent with text/plain)
+    json_payload = page.json_data
+    if json_payload is None and page.html:
+        stripped_body = page.html.lstrip("\ufeff \t\r\n")
+        if stripped_body.startswith("{") and '"items"' in stripped_body[:2048]:
+            try:
+                json_payload = json.loads(stripped_body)
+            except Exception:
+                json_payload = None
+
+    if isinstance(json_payload, dict) and isinstance(json_payload.get("items"), list):
         out: list[WorkerItem] = []
-        for raw in page.json_data["items"][:max_items]:
+        for raw in json_payload["items"][:max_items]:
             if not isinstance(raw, dict):
                 continue
             title = str(raw.get("title") or "").strip()
@@ -712,15 +722,33 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
                 continue
             html_body = str(raw.get("content_html") or raw.get("summary") or "")
             txt_body = str(raw.get("content_text") or _strip_text(html_body))
+            author = ""
+            if isinstance(raw.get("authors"), list) and raw["authors"]:
+                first_a = raw["authors"][0]
+                if isinstance(first_a, dict):
+                    author = str(first_a.get("name") or "").strip()
+            elif isinstance(raw.get("author"), dict):
+                author = str(raw["author"].get("name") or "").strip()
+            enc_url, enc_type = "", ""
+            if isinstance(raw.get("attachments"), list) and raw["attachments"]:
+                att = raw["attachments"][0]
+                if isinstance(att, dict) and att.get("url"):
+                    enc_url = urljoin(base_url, str(att.get("url")))
+                    enc_type = str(att.get("mime_type") or "")
+            tags = [str(t).strip() for t in (raw.get("tags") or []) if str(t).strip()][:12]
             out.append(
                 WorkerItem(
                     guid=str(raw.get("id") or link or title),
                     canonical_url=link,
                     title=title or link,
+                    author=author,
                     summary=str(raw.get("summary") or txt_body[:240]),
                     content_html=html_body,
                     content_text=txt_body,
-                    image_url=str(raw.get("image") or ""),
+                    image_url=urljoin(base_url, str(raw.get("image") or "")) if raw.get("image") else "",
+                    enclosure_url=enc_url,
+                    enclosure_type=enc_type,
+                    categories=tags,
                     published_at=_normalize_date(str(raw.get("date_published") or raw.get("date_modified") or "")),
                 )
             )
@@ -747,6 +775,7 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
             author = _child_text(item_el, "creator", "author")
             pub = _normalize_date(_child_text(item_el, "pubDate", "date"))
             image_url, enc_url, enc_type = "", "", ""
+            categories: list[str] = []
             for ch in item_el:
                 lt = _local_tag(ch.tag)
                 if lt in ("thumbnail", "content") and ch.attrib.get("url") and not image_url:
@@ -754,6 +783,10 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
                 elif lt == "enclosure" and ch.attrib.get("url") and not enc_url:
                     enc_url = urljoin(base_url, ch.attrib["url"])
                     enc_type = ch.attrib.get("type", "")
+                elif lt == "category":
+                    cat_txt = "".join(ch.itertext()).strip()
+                    if cat_txt and len(categories) < 12:
+                        categories.append(cat_txt)
             out.append(
                 WorkerItem(
                     guid=guid,
@@ -766,6 +799,7 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
                     image_url=image_url,
                     enclosure_url=enc_url,
                     enclosure_type=enc_type,
+                    categories=categories,
                     published_at=pub,
                 )
             )
@@ -777,11 +811,15 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
                 continue
             title = _child_text(entry_el, "title")
             link = ""
+            enc_url, enc_type = "", ""
             for ch in entry_el:
                 if _local_tag(ch.tag) == "link":
                     href = ch.attrib.get("href", "")
                     rel = ch.attrib.get("rel", "alternate")
-                    if href and (rel == "alternate" or not link):
+                    if rel == "enclosure" and href and not enc_url:
+                        enc_url = urljoin(base_url, href)
+                        enc_type = ch.attrib.get("type", "")
+                    elif href and (rel == "alternate" or not link):
                         link = urljoin(base_url, href)
             if not title and not link:
                 continue
@@ -791,12 +829,17 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
             pub = _normalize_date(_child_text(entry_el, "published", "updated"))
             author = ""
             image_url = ""
+            categories = []
             for ch in entry_el:
                 lt = _local_tag(ch.tag)
                 if lt == "author" and not author:
                     author = _child_text(ch, "name") or "".join(ch.itertext()).strip()
                 elif lt in ("thumbnail", "content") and ch.attrib.get("url") and not image_url:
                     image_url = urljoin(base_url, ch.attrib["url"])
+                elif lt == "category":
+                    term = (ch.attrib.get("label") or ch.attrib.get("term") or "".join(ch.itertext())).strip()
+                    if term and len(categories) < 12:
+                        categories.append(term)
             out.append(
                 WorkerItem(
                     guid=guid,
@@ -807,6 +850,9 @@ def _extract_native_feed_xml(page: FetchedPage, base_url: str, max_items: int) -
                     content_html=content,
                     content_text=_strip_text(content),
                     image_url=image_url,
+                    enclosure_url=enc_url,
+                    enclosure_type=enc_type,
+                    categories=categories,
                     published_at=pub,
                 )
             )

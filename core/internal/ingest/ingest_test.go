@@ -296,3 +296,67 @@ func TestL0Transient503RetryAndMediaAbsolutization(t *testing.T) {
 		t.Fatalf("expected absolutized img src in ContentHTML, got %q", res.Items[0].ContentHTML)
 	}
 }
+
+func TestL0GBKAndDirtyAmpersandFeedAndOPMLParser(t *testing.T) {
+	// 1. GBK-encoded RSS with bare unescaped '&' in title + icon
+	rawUTF8 := `<?xml version="1.0" encoding="GBK"?>
+<rss version="2.0"><channel>
+  <title>科技 & 开源快讯</title>
+  <link>https://cn.example.com</link>
+  <image><url>https://cn.example.com/icon.png</url></image>
+  <item>
+    <title>深度解析：A & B 架构升级</title>
+    <link>https://cn.example.com/post/1</link>
+    <description>正文包含 R&D 关键进展</description>
+  </item>
+</channel></rss>`
+	gbkBytes, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(rawUTF8))
+	if err != nil {
+		t.Fatalf("encode GBK test XML: %v", err)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml; charset=gbk")
+		_, _ = w.Write(gbkBytes)
+	}))
+	defer ts.Close()
+
+	l0 := NewL0Fetcher()
+	res, err := l0.FetchNativeFeed(context.Background(), ts.URL+"/gbk.xml", "", "", nil)
+	if err != nil {
+		t.Fatalf("FetchNativeFeed GBK + bare & failed: %v", err)
+	}
+	if res.FeedType != "rss" || res.IconURL != "https://cn.example.com/icon.png" {
+		t.Fatalf("unexpected metadata: type=%q icon=%q", res.FeedType, res.IconURL)
+	}
+	if len(res.Items) != 1 || !strings.Contains(res.Items[0].Title, "A & B") {
+		t.Fatalf("expected decoded GBK Chinese title with &, got %+v", res.Items)
+	}
+
+	// 2. OPML 2.0 nested folder parsing & deduplication
+	opml := `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>My Feeds</title></head>
+  <body>
+    <outline text="Tech & AI">
+      <outline text="Cloudflare Blog" type="rss" xmlUrl="https://blog.cloudflare.com/rss/" htmlUrl="https://blog.cloudflare.com/" />
+      <outline text="Duplicate CF" type="rss" xmlUrl="https://blog.cloudflare.com/rss" />
+    </outline>
+    <outline title="Direct Atom" xmlUrl="https://example.org/atom.xml" />
+  </body>
+</opml>`
+	feeds, format, err := ParseFeedImportText(opml)
+	if err != nil || format != "opml" {
+		t.Fatalf("ParseFeedImportText OPML failed: format=%q err=%v", format, err)
+	}
+	if len(feeds) != 2 || feeds[0].Category != "Tech & AI" || feeds[0].Name != "Cloudflare Blog" || feeds[1].Name != "Direct Atom" {
+		t.Fatalf("unexpected parsed OPML feeds: %+v", feeds)
+	}
+
+	// 3. Plain-text multi-URL list (bare URL + "Title | URL" + comments)
+	urlList := "# My custom feeds\nCloudflare | https://blog.cloudflare.com/rss/\nhttps://hnrss.org/frontpage\nhttps://hnrss.org/frontpage/\n"
+	urlFeeds, uFmt, err := ParseFeedImportText(urlList)
+	if err != nil || uFmt != "urls" || len(urlFeeds) != 2 || urlFeeds[0].Name != "Cloudflare" {
+		t.Fatalf("ParseFeedImportText URL list failed: fmt=%q err=%v feeds=%+v", uFmt, err, urlFeeds)
+	}
+}

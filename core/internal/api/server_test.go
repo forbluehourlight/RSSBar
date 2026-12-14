@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -809,5 +811,263 @@ func TestTranslationEngineAPIBilingualAndTranslatedOnlyFeeds(t *testing.T) {
 	}
 	if llmCalls-callsBefore != 1 {
 		t.Fatalf("switching bilingual <-> translated_only must make 0 extra LLM calls, got %d", llmCalls-callsBefore)
+	}
+}
+
+func TestExternalRSSProbeImportTranslateAndOPMLBatch(t *testing.T) {
+	// 1. Upstream mock site exposing:
+	//    - /rss.xml (direct RSS 2.0)
+	//    - /atom.xml (Atom 1.0)
+	//    - /site (HTML homepage declaring 2 official <link rel="alternate"> feeds)
+	//    - /protected.xml (returns 403 to Go L0 -> triggers L1 Worker fallback!)
+	var upstreamBase string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rss.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Global AI Dispatch</title>
+  <link>https://ai.example.org</link>
+  <description>Official engineering feed</description>
+  <item>
+    <title>Fast Kernel Scheduling</title>
+    <link>https://ai.example.org/kernel</link>
+    <guid>kern-1</guid>
+    <pubDate>Sun, 13 Dec 2026 08:00:00 +0000</pubDate>
+    <description><![CDATA[<p>Low latency inference on edge devices.</p>]]></description>
+  </item>
+</channel></rss>`))
+		case "/atom.xml":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Global AI Atom</title>
+  <id>tag:ai.example.org,2026:atom</id>
+  <updated>2026-12-13T09:00:00Z</updated>
+  <entry>
+    <title>Atom Release Notes</title>
+    <id>atom-1</id>
+    <link href="https://ai.example.org/atom-1" />
+    <updated>2026-12-13T09:00:00Z</updated>
+    <summary>Clean Atom entry body.</summary>
+  </entry>
+</feed>`))
+		case "/site":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprintf(w, `<html><head><title>AI Org</title>
+				<link rel="alternate" type="application/rss+xml" title="Main RSS" href="%s/rss.xml" />
+				<link rel="alternate" type="application/atom+xml" title="Atom Feed" href="%s/atom.xml" />
+			</head><body>Welcome</body></html>`, upstreamBase, upstreamBase)
+		case "/protected.xml":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("blocked by TLS check"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+	upstreamBase = upstream.URL
+
+	// 2. Mock Python Worker for L1 fallback test
+	mockWorker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/fetch" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":     "ok",
+				"level_used": "L1",
+				"items": []map[string]any{{
+					"guid":          "prot-1",
+					"canonical_url": "https://protected.example/1",
+					"title":         "WAF Bypassed RSS Entry",
+					"summary":       "Fetched via L1 curl_cffi TLS impersonation",
+					"content_html":  "<p>Fetched via L1 curl_cffi TLS impersonation</p>",
+					"content_text":  "Fetched via L1 curl_cffi TLS impersonation",
+				}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer mockWorker.Close()
+
+	// 3. Mock OpenAI-compatible Translation Server
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var items []string
+		_ = json.Unmarshal([]byte(body.Messages[len(body.Messages)-1].Content), &items)
+		out := make([]string, len(items))
+		for i, s := range items {
+			out[i] = "译文：" + s
+		}
+		trJSON, _ := json.Marshal(map[string]any{"translations": out})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(trJSON)}}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	tmpDir := t.TempDir()
+	cfg := config.Load()
+	cfg.AdminToken = "test-rss-import-token"
+	cfg.SecretKey = "test-rss-import-vault-secret"
+	cfg.PublicURL = "https://rssbar.local"
+	cfg.Domain = "rssbar.local"
+	cfg.MediaCacheDir = tmpDir
+	cfg.PanelHTTPSOnly = false
+	cfg.SchedulerEnabled = false
+
+	vault := crypto.NewVault(cfg.SecretKey)
+	mp := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, 8)
+	l0 := ingest.NewL0Fetcher()
+	wc := workerclient.New(mockWorker.URL, "", 10*time.Second)
+	sched := scheduler.New(cfg, store, vault, l0, wc)
+	srv := NewServer(cfg, store, vault, mp, l0, nil, wc, sched, plugin.NewManager(tmpDir), nil)
+	handler := srv.Handler()
+
+	doAuth := func(method, path string, payload any) *httptest.ResponseRecorder {
+		var bodyReader io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			bodyReader = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, bodyReader)
+		req.Header.Set("Authorization", "Bearer test-rss-import-token")
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Register a default translator
+	trCreate := doAuth("POST", "/api/v1/translators", map[string]any{
+		"name":       "Test LLM",
+		"provider":   "llm",
+		"base_url":   mockLLM.URL + "/v1",
+		"model":      "deepseek-chat",
+		"api_key":    "sk-test-import",
+		"is_default": true,
+	})
+	if trCreate.Code != http.StatusOK {
+		t.Fatalf("create translator failed: %d %s", trCreate.Code, trCreate.Body.String())
+	}
+
+	// A. Self-loop protection: importing RSSBar's own /feeds/... URL MUST be rejected
+	loopRes := doAuth("POST", "/api/v1/rss/probe", map[string]any{
+		"url": "https://rssbar.local/feeds/anything.xml",
+	})
+	if !strings.Contains(loopRes.Body.String(), `"ok":false`) || !strings.Contains(loopRes.Body.String(), "循环抓取") {
+		t.Fatalf("expected self-loop rejection, got: %s", loopRes.Body.String())
+	}
+
+	// B. Multi-feed HTML homepage auto-discovery
+	siteProbe := doAuth("POST", "/api/v1/rss/probe", map[string]any{"url": upstreamBase + "/site"})
+	var sp struct {
+		OK              bool                   `json:"ok"`
+		FeedURL         string                 `json:"feed_url"`
+		Title           string                 `json:"title"`
+		FeedType        string                 `json:"feed_type"`
+		DiscoveredFeeds []ingest.FeedCandidate `json:"discovered_feeds"`
+	}
+	_ = json.Unmarshal(siteProbe.Body.Bytes(), &sp)
+	if !sp.OK || sp.FeedURL != upstreamBase+"/rss.xml" || sp.FeedType != "rss" || len(sp.DiscoveredFeeds) != 2 {
+		t.Fatalf("unexpected multi-feed probe outcome: %+v (%s)", sp, siteProbe.Body.String())
+	}
+
+	// C. L0 403 -> automatic L1 Worker fallback!
+	protProbe := doAuth("POST", "/api/v1/rss/probe", map[string]any{"url": upstreamBase + "/protected.xml"})
+	if !strings.Contains(protProbe.Body.String(), `"ok":true`) || !strings.Contains(protProbe.Body.String(), `"level_used":"L1"`) || !strings.Contains(protProbe.Body.String(), "WAF Bypassed RSS Entry") {
+		t.Fatalf("expected L1 Worker fallback on 403 RSS feed, got: %s", protProbe.Body.String())
+	}
+
+	// D. Single RSS Import WITH immediate Bilingual Translation -> brand-new translated RSS URL!
+	impRes := doAuth("POST", "/api/v1/rss/import", map[string]any{
+		"url":         upstreamBase + "/rss.xml",
+		"name":        "AI 工程精选",
+		"slug":        "ai-dispatch-cn",
+		"proxy_media": true,
+		"translation": map[string]any{
+			"enabled":        true,
+			"target_lang":    "zh-CN",
+			"mode":           "bilingual",
+			"translate_body": true,
+			"translate_now":  true,
+		},
+	})
+	if impRes.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/rss/import failed: %d %s", impRes.Code, impRes.Body.String())
+	}
+	if !strings.Contains(impRes.Body.String(), "https://rssbar.local/feeds/ai-dispatch-cn.xml") || !strings.Contains(impRes.Body.String(), `"translated":1`) {
+		t.Fatalf("unexpected import+translate response: %s", impRes.Body.String())
+	}
+
+	// Verify the newly created public RSS 2.0 URL serves bilingual translated XML immediately!
+	newFeedRR := httptest.NewRecorder()
+	handler.ServeHTTP(newFeedRR, httptest.NewRequest("GET", "/feeds/ai-dispatch-cn.xml", nil))
+	if newFeedRR.Code != http.StatusOK {
+		t.Fatalf("GET /feeds/ai-dispatch-cn.xml failed: %d", newFeedRR.Code)
+	}
+	newXML := newFeedRR.Body.String()
+	if !strings.Contains(newXML, "译文：Fast Kernel Scheduling | Fast Kernel Scheduling") || !strings.Contains(newXML, "译文：Low latency inference on edge devices.") {
+		t.Fatalf("newly generated RSS link did not serve bilingual translated content:\n%s", newXML)
+	}
+
+	// Verify re-probing the same RSS URL detects existing_source!
+	dupProbe := doAuth("POST", "/api/v1/rss/probe", map[string]any{"url": upstreamBase + "/rss.xml"})
+	if !strings.Contains(dupProbe.Body.String(), `"slug":"ai-dispatch-cn"`) {
+		t.Fatalf("expected existing_source detection on re-probe, got: %s", dupProbe.Body.String())
+	}
+
+	// E. OPML Parse & Batch Import (1 duplicate skipped + 1 new Atom imported!)
+	opmlBody := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><body>
+  <outline text="AI">
+    <outline text="Existing RSS" xmlUrl="%s/rss.xml" />
+    <outline text="Brand New Atom" xmlUrl="%s/atom.xml" />
+  </outline>
+</body></opml>`, upstreamBase, upstreamBase)
+
+	parseRes := doAuth("POST", "/api/v1/rss/opml/parse", map[string]any{"content": opmlBody})
+	if parseRes.Code != http.StatusOK || !strings.Contains(parseRes.Body.String(), `"existing_count":1`) || !strings.Contains(parseRes.Body.String(), `"total":2`) {
+		t.Fatalf("POST /api/v1/rss/opml/parse unexpected response: %d %s", parseRes.Code, parseRes.Body.String())
+	}
+
+	batchRes := doAuth("POST", "/api/v1/rss/import/batch", map[string]any{
+		"skip_existing": true,
+		"feeds": []map[string]any{
+			{"name": "Existing RSS", "url": upstreamBase + "/rss.xml"},
+			{"name": "Brand New Atom", "url": upstreamBase + "/atom.xml", "category": "AI"},
+		},
+		"translation": map[string]any{
+			"enabled":       true,
+			"target_lang":   "zh-CN",
+			"mode":          "translated_only",
+			"translate_now": false,
+		},
+	})
+	if batchRes.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/rss/import/batch failed: %d %s", batchRes.Code, batchRes.Body.String())
+	}
+	var bResp struct {
+		Imported int `json:"imported"`
+		Skipped  int `json:"skipped"`
+		Failed   int `json:"failed"`
+	}
+	_ = json.Unmarshal(batchRes.Body.Bytes(), &bResp)
+	if bResp.Imported != 1 || bResp.Skipped != 1 || bResp.Failed != 0 {
+		t.Fatalf("expected imported=1 skipped=1 failed=0, got %+v (%s)", bResp, batchRes.Body.String())
 	}
 }

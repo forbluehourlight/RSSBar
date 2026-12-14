@@ -225,6 +225,215 @@
         </div>
       </div>
 
+      <!-- External RSS / Atom / JSON Feed & OPML Import + Processing Pipeline -->
+      <div id="rss-import-card" class="glass rss-import-card">
+        <div class="hero-header">
+          <div class="card-title-group">
+            <span class="plat-icon" style="background:#ea580c;" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 11a9 9 0 0 1 9 9" />
+                <path d="M4 4a16 16 0 0 1 16 16" />
+                <circle cx="5" cy="19" r="1.4" fill="currentColor" stroke="none" />
+                <path d="M16 4h4v4" />
+                <path d="M20 4l-6 6" />
+              </svg>
+            </span>
+            <div>
+              <h2 class="hero-title" style="font-size:17px;">导入已有 RSS 链接 · 加工转为新 RSS</h2>
+              <p class="hero-desc">导入网站官方 RSS / Atom / JSON Feed 或其他平台的 RSS 链接与 OPML，一站式开启双语/纯译文翻译、全文抓取与图片中转，输出全新 RSS 链接。</p>
+            </div>
+          </div>
+          <span class="pill pill-ok">RSS 2.0 · Atom · JSON · OPML</span>
+        </div>
+
+        <div class="segmented-control" id="rss-imp-mode-tabs" role="tablist" aria-label="RSS 导入方式">
+          <button class="seg-btn active" data-rss-imp-mode="single" type="button">单条 RSS 链接导入</button>
+          <button class="seg-btn" data-rss-imp-mode="batch" type="button">批量链接 / 上传 OPML</button>
+        </div>
+
+        <!-- Mode A: Single External RSS URL Import & Live Processing -->
+        <div id="rss-imp-pane-single">
+          <div class="spotlight-form">
+            <div class="spotlight-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg>
+            </div>
+            <input id="rss-imp-url" type="url" placeholder="粘贴任意 RSS / Atom / JSON Feed 链接（或官网首页自动探测），如 https://blog.cloudflare.com/rss/" />
+            <button id="btn-rss-probe" class="btn btn-primary btn-lg" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              解析并预览 RSS
+            </button>
+          </div>
+
+          <div class="quick-examples">
+            <span>示例 RSS：</span>
+            <button class="chip-btn" data-rss-sample="https://blog.cloudflare.com/rss/" type="button">Cloudflare Blog RSS</button>
+            <button class="chip-btn" data-rss-sample="https://hnrss.org/frontpage" type="button">Hacker News RSS</button>
+            <button class="chip-btn" data-rss-sample="https://www.ruanyifeng.com/blog/atom.xml" type="button">阮一峰 Atom</button>
+            <button class="chip-btn" data-rss-sample="https://github.blog/feed/" type="button">GitHub Blog RSS</button>
+          </div>
+
+          <details class="glass-disclosure mt-12">
+            <summary>高级接入选项（自定义代理或请求头，公开 RSS 无需展开）</summary>
+            <div class="tr-form-grid" style="margin-top:8px;">
+              <div class="form-row">
+                <label for="rss-imp-proxy-url">专用代理地址（选填，留空自动使用「账号与安全」配置）</label>
+                <input id="rss-imp-proxy-url" type="text" placeholder="例如：http://127.0.0.1:7890 或 socks5://..." />
+              </div>
+              <div class="form-row">
+                <label for="rss-imp-headers">自定义请求头 JSON（选填，例如私有 Token）</label>
+                <input id="rss-imp-headers" type="text" class="code-area" placeholder='{"Authorization": "Bearer ..."}' />
+              </div>
+            </div>
+          </details>
+
+          <!-- Live Probed Preview & Processing Pipeline -->
+          <div id="rss-imp-workspace" class="hidden mt-16">
+            <div class="divider"></div>
+            <div class="flex-between mb-16">
+              <div id="rss-imp-meta" class="btn-row"></div>
+              <button id="btn-rss-imp-reset" class="btn btn-sm btn-glass" type="button">清空重选</button>
+            </div>
+
+            <div id="rss-imp-candidates" class="rss-candidates-bar hidden mb-16"></div>
+
+            <div class="tr-form-grid">
+              <div class="form-row">
+                <label for="rss-imp-name">新订阅名称</label>
+                <input id="rss-imp-name" type="text" placeholder="自动识别原 RSS 标题，可自定义" />
+              </div>
+              <div class="form-row">
+                <label for="rss-imp-slug">自定义新 RSS 别名 Slug（选填）</label>
+                <input id="rss-imp-slug" type="text" class="code-area" placeholder="自动生成英文别名，如 cloudflare-blog" />
+              </div>
+            </div>
+            <div id="rss-imp-slug-preview" class="rss-url-preview mb-16"></div>
+
+            <!-- One-Stop Processing Pipeline -->
+            <div class="rss-pipeline-box mb-16">
+              <div class="rss-pipeline-head">
+                <strong>新 RSS 加工流水线</strong>
+                <span class="hint-sm" style="margin:0;">导入后自动按此配置加工，输出为你专属的新 RSS 链接</span>
+              </div>
+
+              <div class="options-bar" style="margin-top:10px;">
+                <div class="switch-group">
+                  <label class="toggle-pill"><input id="rss-imp-tr-enable" type="checkbox" /> 启用智能翻译</label>
+                  <label class="toggle-pill"><input id="rss-imp-fulltext" type="checkbox" /> 自动抓取全文</label>
+                  <label class="toggle-pill"><input id="rss-imp-proxy" type="checkbox" checked /> 防盗链图片中转</label>
+                </div>
+                <select id="rss-imp-poll" class="tr-inline-select" title="自动轮询频率">
+                  <option value="0">更新频率：默认自适应</option>
+                  <option value="15">每 15 分钟检查</option>
+                  <option value="30">每 30 分钟检查</option>
+                  <option value="60">每 60 分钟检查</option>
+                  <option value="180">每 3 小时检查</option>
+                </select>
+              </div>
+
+              <!-- Inline Translation Controls (revealed when 启用智能翻译 is checked) -->
+              <div id="rss-imp-tr-panel" class="rss-tr-subpanel hidden">
+                <div class="tr-source-controls">
+                  <div class="tr-mode-switch" role="group" aria-label="导入翻译模式">
+                    <button class="tr-mode-btn active" data-rss-tr-mode="bilingual" type="button">双语对照</button>
+                    <button class="tr-mode-btn" data-rss-tr-mode="translated_only" type="button">仅译文</button>
+                  </div>
+                  <select id="rss-imp-tr-lang" class="tr-inline-select" title="目标翻译语言"></select>
+                  <select id="rss-imp-tr-engine" class="tr-inline-select" title="指定翻译引擎"></select>
+                  <select id="rss-imp-tr-scope" class="tr-inline-select" title="翻译范围">
+                    <option value="1" selected>标题 + 正文/摘要</option>
+                    <option value="0">仅翻译标题</option>
+                  </select>
+                </div>
+                <div class="flex-between mt-12">
+                  <label class="toggle-pill"><input id="rss-imp-tr-now" type="checkbox" checked /> 导入时立即翻译最新条目（优先直出前 5 篇，其余后台补齐）</label>
+                  <div id="rss-imp-tr-quickbar" class="btn-row"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="flex-between mb-16">
+              <h4 style="margin:0;">原 RSS 内容预览</h4>
+              <button id="btn-rss-import-confirm" class="btn btn-success btn-lg" type="button">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                确认导入并生成新 RSS 链接
+              </button>
+            </div>
+            <div id="rss-imp-preview-list" class="preview-grid"></div>
+          </div>
+
+          <!-- Newly Created RSS Link Result Banner -->
+          <div id="rss-imp-created" class="rss-created-panel hidden mt-16"></div>
+        </div>
+
+        <!-- Mode B: Batch RSS URLs & OPML File Import -->
+        <div id="rss-imp-pane-batch" class="hidden">
+          <div class="rss-opml-bar">
+            <input id="rss-opml-file" type="file" accept=".opml,.xml,.txt" class="hidden" />
+            <button id="btn-rss-pick-opml" class="btn btn-glass" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              上传 OPML / XML 文件
+            </button>
+            <span id="rss-opml-filename" class="hint-sm" style="margin:0;">支持从 Reeder、Follow、NetNewsWire、Feedly、Inoreader 导出的 OPML 文件，或直接在下方每行粘贴一个 RSS 链接</span>
+          </div>
+
+          <div class="form-row mt-12">
+            <textarea id="rss-batch-text" rows="5" class="code-area" placeholder="每行粘贴一个 RSS 链接，也支持「自定义名称 | RSS 链接」格式，或直接粘贴 OPML XML 内容：&#10;Cloudflare Blog | https://blog.cloudflare.com/rss/&#10;https://hnrss.org/frontpage"></textarea>
+          </div>
+
+          <div class="btn-row">
+            <button id="btn-rss-batch-parse" class="btn btn-primary" type="button">解析订阅列表</button>
+            <button id="btn-rss-batch-clear" class="btn btn-glass" type="button">清空</button>
+          </div>
+
+          <!-- Parsed Batch Checklist & Unified Processing -->
+          <div id="rss-batch-preview" class="hidden mt-16">
+            <div class="divider"></div>
+            <div class="flex-between mb-16">
+              <div id="rss-batch-summary" class="btn-row"></div>
+              <div class="btn-row">
+                <button id="btn-batch-sel-new" class="btn btn-sm btn-glass" type="button">仅选未导入</button>
+                <button id="btn-batch-sel-all" class="btn btn-sm btn-glass" type="button">全选</button>
+                <button id="btn-batch-sel-none" class="btn btn-sm btn-glass" type="button">清空勾选</button>
+              </div>
+            </div>
+
+            <div id="rss-batch-checklist" class="rss-batch-list mb-16"></div>
+
+            <div class="rss-pipeline-box mb-16">
+              <div class="rss-pipeline-head">
+                <strong>批量统一加工配置</strong>
+                <span class="hint-sm" style="margin:0;">将应用到本次批量导入的所有新 RSS 订阅源</span>
+              </div>
+              <div class="switch-group mt-12">
+                <label class="toggle-pill"><input id="rss-batch-skip-dup" type="checkbox" checked /> 跳过已导入重复链接</label>
+                <label class="toggle-pill"><input id="rss-batch-tr-enable" type="checkbox" /> 统一开启智能翻译</label>
+                <label class="toggle-pill"><input id="rss-batch-fulltext" type="checkbox" /> 自动抓取全文</label>
+                <label class="toggle-pill"><input id="rss-batch-proxy" type="checkbox" checked /> 防盗链图片中转</label>
+              </div>
+              <div id="rss-batch-tr-panel" class="rss-tr-subpanel hidden">
+                <div class="tr-source-controls">
+                  <div class="tr-mode-switch" role="group" aria-label="批量翻译模式">
+                    <button class="tr-mode-btn active" data-batch-tr-mode="bilingual" type="button">双语对照</button>
+                    <button class="tr-mode-btn" data-batch-tr-mode="translated_only" type="button">仅译文</button>
+                  </div>
+                  <select id="rss-batch-tr-lang" class="tr-inline-select" title="批量目标语言"></select>
+                  <select id="rss-batch-tr-engine" class="tr-inline-select" title="批量翻译引擎"></select>
+                  <select id="rss-batch-tr-scope" class="tr-inline-select" title="批量翻译范围">
+                    <option value="1" selected>标题 + 正文/摘要</option>
+                    <option value="0">仅翻译标题</option>
+                  </select>
+                </div>
+                <div id="rss-batch-tr-quickbar" class="btn-row mt-12"></div>
+              </div>
+            </div>
+
+            <button id="btn-rss-batch-submit" class="btn btn-success btn-lg" type="button">批量导入所选并生成新 RSS</button>
+          </div>
+
+          <div id="rss-batch-results" class="hidden mt-16"></div>
+        </div>
+      </div>
+
       <!-- Visual Custom Subscription Builder Section (主页自定义订阅板块) -->
       <div class="glass custom-visual-card">
         <div class="hero-header">
@@ -544,6 +753,7 @@
           </div>
           <div class="btn-row sources-toolbar-right">
             <input id="sources-search" class="sources-search-input" type="text" placeholder="搜索订阅名称或网址…" />
+            <button id="btn-sources-jump-import" class="btn btn-sm btn-primary" type="button">+ 导入 RSS / OPML</button>
             <button id="btn-refresh-sources" class="btn btn-sm btn-glass" type="button">刷新列表</button>
           </div>
         </div>
@@ -552,6 +762,7 @@
           <button class="filter-chip active" data-sfilter="all" type="button">全部</button>
           <button class="filter-chip" data-sfilter="ok" type="button">运行正常</button>
           <button class="filter-chip" data-sfilter="attention" type="button">需要关注</button>
+          <button class="filter-chip" data-sfilter="imported" type="button">导入 RSS</button>
           <button class="filter-chip" data-sfilter="optimized" type="button">优化平台</button>
           <button class="filter-chip" data-sfilter="special" type="button">邮件 / 推送</button>
         </div>
@@ -683,6 +894,7 @@
           </div>
           <div class="btn-row sources-toolbar-right">
             <input id="tr-sources-search" class="sources-search-input" type="text" placeholder="搜索订阅源名称或网址…" />
+            <button id="btn-tr-jump-import" class="btn btn-sm btn-primary" type="button">+ 导入外部 RSS 翻译</button>
             <button id="btn-refresh-tr-sources" class="btn btn-sm btn-glass" type="button">刷新列表</button>
           </div>
         </div>
