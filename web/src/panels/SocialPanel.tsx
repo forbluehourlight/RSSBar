@@ -427,7 +427,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
           />
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <Pill tone={xc?.ssr_relay_ready !== false ? 'ok' : 'neutral'}>零登录主通道</Pill>
+            <Pill tone={(xc?.zero_login_ready ?? xc?.ssr_relay_ready) !== false ? 'ok' : 'neutral'}>零登录主通道</Pill>
             <Pill tone={xc?.syndication_list_ready !== false ? 'ok' : 'neutral'}>公开列表通道</Pill>
             <Pill tone={xc?.byoc_graphql_ready ? 'ok' : 'neutral'}>登录态 GraphQL</Pill>
             <Pill tone={xc?.api_v2_ready ? 'ok' : 'neutral'}>官方 API v2</Pill>

@@ -112,6 +112,9 @@ services:
       X_BEARER_TOKEN: ${X_BEARER_TOKEN:-}
       TWITTERAPI_IO_KEY: ${TWITTERAPI_IO_KEY:-}
       X_BRIDGE_BASE_URL: ${X_BRIDGE_BASE_URL:-}
+      X_GRAPHQL_QUERY_IDS: ${X_GRAPHQL_QUERY_IDS:-}
+      X_GRAPHQL_MANIFEST_URL: ${X_GRAPHQL_MANIFEST_URL:-}
+      X_HYDRATE_LIMIT: ${X_HYDRATE_LIMIT:-8}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
       interval: 30s
@@ -154,6 +157,9 @@ services:
       X_BEARER_TOKEN: ${X_BEARER_TOKEN:-}
       TWITTERAPI_IO_KEY: ${TWITTERAPI_IO_KEY:-}
       X_BRIDGE_BASE_URL: ${X_BRIDGE_BASE_URL:-}
+      X_GRAPHQL_QUERY_IDS: ${X_GRAPHQL_QUERY_IDS:-}
+      X_GRAPHQL_MANIFEST_URL: ${X_GRAPHQL_MANIFEST_URL:-}
+      X_HYDRATE_LIMIT: ${X_HYDRATE_LIMIT:-8}
     depends_on:
       - lightpanda
 

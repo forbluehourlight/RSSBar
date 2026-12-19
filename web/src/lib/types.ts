@@ -131,6 +131,9 @@ export interface SocialPlatformStatus {
 
 export interface XChannelsStatus {
   ssr_relay_ready?: boolean
+  zero_login_ready?: boolean
+  fx_timeline_ready?: boolean
+  ssr_relay_state?: string
   syndication_list_ready?: boolean
   byoc_graphql_ready?: boolean
   api_v2_ready?: boolean
