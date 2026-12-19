@@ -1,9 +1,34 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { GlassButton, GlassTabs } from '@/components/liquid-glass'
 import { toast } from '@/components/liquid-glass/glass-toast'
-import { AppIcon, Delete02Icon, LockIcon, RefreshIcon } from '@/components/Icons'
+import {
+  AppIcon,
+  Clock01Icon,
+  Delete02Icon,
+  Edit02Icon,
+  Globe02Icon,
+  Key01Icon,
+  LockIcon,
+  LockKeyIcon,
+  RefreshIcon,
+  Shield01Icon,
+} from '@/components/Icons'
 import { ConfirmDialog } from '@/components/GlobalModals'
-import { EmptyState, FieldRow, GLASS, Panel, PanelHeader, Pill, QuietButton, TextInput } from '@/components/ui'
+import {
+  Collapse,
+  EmptyState,
+  FieldRow,
+  GLASS,
+  IconButton,
+  InlineAlert,
+  PageHeader,
+  Pill,
+  QuietButton,
+  Section,
+  SectionLabel,
+  StatTile,
+  TextInput,
+} from '@/components/ui'
 import { api, formatRelTime } from '@/lib/api'
 import type { CredentialItem } from '@/lib/types'
 
@@ -15,6 +40,29 @@ const VAULT_GUIDES: Record<VaultPlat, string> = {
   'xiaohongshu.com': '填入浏览器 Cookie（含 a1 / web_session），建议配合住宅代理使用。',
   'zhihu.com': '填入浏览器 Cookie（含 z_c0），用于稳定拉取专栏与答主动态。',
   custom: '为任意需登录网站保存加密 Cookie、自定义请求头与代理出口。',
+}
+
+const KNOWN_PLATS: Record<string, string> = {
+  'x.com': 'X',
+  'mp.weixin.qq.com': '公众号',
+  'xiaohongshu.com': '小红书',
+  'zhihu.com': '知乎',
+}
+
+/** Credentials untouched for this long are flagged as possibly expired. */
+const STALE_DAYS = 30
+const DAY_MS = 86_400_000
+
+const ageDays = (iso?: string) => {
+  if (!iso) return null
+  const t = new Date(iso).getTime()
+  if (!Number.isFinite(t)) return null
+  return Math.max(0, (Date.now() - t) / DAY_MS)
+}
+
+const initialOf = (domain: string) => {
+  const d = domain.replace(/^www\./i, '').trim()
+  return (d[0] || '?').toUpperCase()
 }
 
 interface VaultPanelProps {
@@ -43,7 +91,20 @@ export function VaultPanel({
   const [customHeaders, setCustomHeaders] = useState('')
 
   const [saving, setSaving] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<CredentialItem | null>(null)
+
+  /** Point the form at a domain (same routing as an incoming presetDomain). */
+  const targetDomain = (dom: string) => {
+    if (dom === 'x.com' || dom === 'mp.weixin.qq.com' || dom === 'xiaohongshu.com' || dom === 'zhihu.com') {
+      setPlat(dom)
+      setDomain(dom)
+    } else {
+      setPlat('custom')
+      setDomain(dom)
+    }
+    document.getElementById('vault-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
 
   useEffect(() => {
     if (!presetDomain) return
@@ -130,148 +191,320 @@ export function VaultPanel({
     await onRefresh()
   }
 
+  const refresh = async () => {
+    setRefreshing(true)
+    try {
+      await onRefresh()
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  /* ── Derived summary ── */
+  const stats = useMemo(() => {
+    let stale = 0
+    let platforms = 0
+    let latest: string | undefined
+    let latestT = -Infinity
+    for (const c of credentials) {
+      const age = ageDays(c.updated_at)
+      if (age !== null && age > STALE_DAYS) stale += 1
+      if (KNOWN_PLATS[c.domain]) platforms += 1
+      const t = c.updated_at ? new Date(c.updated_at).getTime() : NaN
+      if (Number.isFinite(t) && t > latestT) {
+        latestT = t
+        latest = c.updated_at
+      }
+    }
+    return { stale, platforms, custom: credentials.length - platforms, latest }
+  }, [credentials])
+
+  const sorted = useMemo(
+    () =>
+      [...credentials].sort((a, b) => {
+        const ta = a.updated_at ? new Date(a.updated_at).getTime() : 0
+        const tb = b.updated_at ? new Date(b.updated_at).getTime() : 0
+        return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0)
+      }),
+    [credentials],
+  )
+
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-      {/* Left: Save Credential */}
-      <Panel className="space-y-4 lg:col-span-7">
-        <PanelHeader title="平台凭据与加速" subtitle="本地 AES-256-GCM 加密，永不明文回显" />
+    <div className="space-y-5">
+      <PageHeader
+        icon={<AppIcon icon={LockIcon} />}
+        title="凭据"
+        description="为需登录的平台保存加密 Cookie、请求头与专属出口代理"
+        meta={
+          <Pill tone="ok" dot>
+            AES-256-GCM
+          </Pill>
+        }
+        actions={
+          <QuietButton size="sm" aria-label="刷新凭据" onClick={() => void refresh()} disabled={refreshing}>
+            <AppIcon icon={RefreshIcon} className={refreshing ? 'spin' : undefined} />
+            刷新
+          </QuietButton>
+        }
+      />
 
-        <div className="max-w-full overflow-x-auto no-scrollbar py-0.5">
-          <GlassTabs
-            aria-label="凭据平台"
-            size="md"
-            value={plat}
-            onValueChange={switchPlat}
-            options={[
-              { value: 'x.com', label: 'X' },
-              { value: 'mp.weixin.qq.com', label: '公众号' },
-              { value: 'xiaohongshu.com', label: '小红书' },
-              { value: 'zhihu.com', label: '知乎' },
-              { value: 'custom', label: '自定义' },
-            ]}
-          />
-        </div>
-
-        <p className="rounded-xl border border-border bg-background/60 px-3.5 py-2.5 text-xs text-muted-foreground">
-          {VAULT_GUIDES[plat]}
-        </p>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <FieldRow label="目标域名">
-            <TextInput
-              value={domain}
-              onValueChange={setDomain}
-              disabled={plat !== 'custom'}
-              placeholder="如 example.com"
-            />
-          </FieldRow>
-          <FieldRow label="备注名称">
-            <TextInput value={label} onValueChange={setLabel} placeholder="如 主账号" />
-          </FieldRow>
-        </div>
-
-        <FieldRow label="Cookie">
-          <textarea
-            value={cookies}
-            onChange={(e) => setCookies(e.target.value)}
-            rows={3}
-            className="plain-textarea font-mono text-xs"
-            placeholder="粘贴浏览器 Cookie 字符串（支持伴侣扩展自动同步）"
-          />
-        </FieldRow>
-
-        {plat === 'x.com' && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <FieldRow label="X API v2 Bearer">
-              <TextInput type="password" value={xBearer} onValueChange={setXBearer} placeholder="可选" />
-            </FieldRow>
-            <FieldRow label="镜像池地址" hint="逗号分隔">
-              <TextInput value={xBridge} onValueChange={setXBridge} placeholder="https://nitter..." />
-            </FieldRow>
-            <FieldRow label="托管网关 Key">
-              <TextInput type="password" value={xTapi} onValueChange={setXTapi} placeholder="可选" />
-            </FieldRow>
-          </div>
-        )}
-
-        {plat === 'mp.weixin.qq.com' && (
-          <FieldRow label="公众平台 Token">
-            <TextInput value={wxToken} onValueChange={setWxToken} placeholder="后台 URL 中的 token 数字串" />
-          </FieldRow>
-        )}
-
-        {plat === 'custom' && (
-          <FieldRow label="自定义请求头 (JSON)">
-            <textarea
-              value={customHeaders}
-              onChange={(e) => setCustomHeaders(e.target.value)}
-              rows={2}
-              className="plain-textarea font-mono text-xs"
-              placeholder='{"Authorization": "Bearer ..."}'
-            />
-          </FieldRow>
-        )}
-
-        <FieldRow label="专属出口代理" hint="可选">
-          <TextInput value={proxyUrl} onValueChange={setProxyUrl} placeholder="如 socks5://100.x.x.x:1080 或 http://..." />
-        </FieldRow>
-
-        <div className="flex justify-end pt-1">
-          <GlassButton
-            aria-label="加密保存"
-            size="sm"
-            material="tinted"
-            className={GLASS.primary}
-            icon={<AppIcon icon={LockIcon} />}
-            iconPosition="start"
-            disabled={saving}
-            onClick={saveCredential}
-          >
-            {saving ? '保存中…' : '加密保存'}
-          </GlassButton>
-        </div>
-      </Panel>
-
-      {/* Right: Saved Credentials */}
-      <Panel className="space-y-4 lg:col-span-5">
-        <PanelHeader
-          title={`已保存凭据 (${credentials.length})`}
-          action={
-            <QuietButton size="sm" aria-label="刷新凭据" onClick={() => void onRefresh()}>
-              <AppIcon icon={RefreshIcon} />
-            </QuietButton>
-          }
+      {/* KPI strip */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <StatTile i={0} label="已存凭据" icon={<AppIcon icon={Key01Icon} />} value={credentials.length} unit="个" hint="本地加密，永不明文回显" />
+        <StatTile
+          i={1}
+          label="内置平台"
+          icon={<AppIcon icon={Shield01Icon} />}
+          value={stats.platforms}
+          unit="/ 4"
+          hint={stats.custom > 0 ? `另有 ${stats.custom} 个自定义域名` : 'X · 公众号 · 小红书 · 知乎'}
         />
+        <StatTile
+          i={2}
+          label="可能过期"
+          icon={<AppIcon icon={Clock01Icon} />}
+          tone={stats.stale > 0 ? 'warn' : undefined}
+          value={stats.stale}
+          unit="个"
+          hint={`超过 ${STALE_DAYS} 天未更新`}
+        />
+        <StatTile
+          i={3}
+          label="最近更新"
+          icon={<AppIcon icon={RefreshIcon} />}
+          value={stats.latest ? formatRelTime(stats.latest) : '—'}
+          hint={stats.latest ? new Date(stats.latest).toLocaleString() : '尚无记录'}
+        />
+      </div>
 
-        {credentials.length === 0 ? (
-          <EmptyState title="暂无已存凭据" hint="公开网站与大部分平台零登录即可抓取，按需在此补充。" />
-        ) : (
-          <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-background/50">
-            {credentials.map((c) => (
-              <div key={c.id} className="flex items-center justify-between gap-3 px-3.5 py-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate font-mono text-xs font-semibold text-foreground">{c.domain}</span>
-                    <Pill tone="ok">已加密</Pill>
-                  </div>
-                  <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                    {c.label || c.domain}
-                    {c.updated_at ? ` · ${formatRelTime(c.updated_at)}` : ''}
-                  </div>
-                </div>
-                <QuietButton
-                  variant="danger"
-                  size="xs"
-                  aria-label={`移除 ${c.domain}`}
-                  onClick={() => setDeleteTarget(c)}
-                >
-                  <AppIcon icon={Delete02Icon} />
-                </QuietButton>
-              </div>
-            ))}
+      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
+        {/* ── Add credential ── */}
+        <div id="vault-form" className="min-w-0 scroll-mt-6">
+        <Section
+          i={4}
+          icon={<AppIcon icon={LockKeyIcon} />}
+          title="添加凭据"
+          subtitle="同域名再次保存即覆盖旧凭据"
+          bodyClassName="space-y-5"
+        >
+          <div className="max-w-full overflow-x-auto no-scrollbar py-0.5">
+            <GlassTabs
+              aria-label="凭据平台"
+              size="md"
+              value={plat}
+              onValueChange={switchPlat}
+              options={[
+                { value: 'x.com', label: 'X' },
+                { value: 'mp.weixin.qq.com', label: '公众号' },
+                { value: 'xiaohongshu.com', label: '小红书' },
+                { value: 'zhihu.com', label: '知乎' },
+                { value: 'custom', label: '自定义' },
+              ]}
+            />
           </div>
-        )}
-      </Panel>
+
+          <InlineAlert key={plat} tone="accent">
+            {VAULT_GUIDES[plat]}
+          </InlineAlert>
+
+          {/* Target */}
+          <div className="space-y-3">
+            <SectionLabel>目标</SectionLabel>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <FieldRow label="目标域名" hint={plat !== 'custom' ? '由平台决定' : undefined}>
+                <TextInput
+                  value={domain}
+                  onValueChange={setDomain}
+                  disabled={plat !== 'custom'}
+                  start={<AppIcon icon={Globe02Icon} />}
+                  placeholder="如 example.com"
+                  className="font-mono text-xs"
+                />
+              </FieldRow>
+              <FieldRow label="备注名称">
+                <TextInput value={label} onValueChange={setLabel} placeholder="如 主账号" />
+              </FieldRow>
+            </div>
+          </div>
+
+          {/* Secrets */}
+          <div className="space-y-3 hairline-t pt-5">
+            <SectionLabel>认证材料</SectionLabel>
+            <FieldRow label="Cookie" hint="保存后清空输入框">
+              <textarea
+                value={cookies}
+                onChange={(e) => setCookies(e.target.value)}
+                rows={3}
+                className="plain-textarea font-mono text-xs"
+                placeholder="粘贴浏览器 Cookie 字符串（支持伴侣扩展自动同步）"
+              />
+            </FieldRow>
+
+            <div>
+            <Collapse open={plat === 'x.com'}>
+              <div className="-mx-1 grid grid-cols-1 gap-3 px-1 pt-1 pb-1 sm:grid-cols-3">
+                <FieldRow label="X API v2 Bearer">
+                  <TextInput type="password" value={xBearer} onValueChange={setXBearer} placeholder="可选" />
+                </FieldRow>
+                <FieldRow label="镜像池地址" hint="逗号分隔">
+                  <TextInput value={xBridge} onValueChange={setXBridge} placeholder="https://nitter..." />
+                </FieldRow>
+                <FieldRow label="托管网关 Key">
+                  <TextInput type="password" value={xTapi} onValueChange={setXTapi} placeholder="可选" />
+                </FieldRow>
+              </div>
+            </Collapse>
+
+            <Collapse open={plat === 'mp.weixin.qq.com'}>
+              <div className="-mx-1 px-1 pt-1 pb-1">
+                <FieldRow label="公众平台 Token">
+                  <TextInput value={wxToken} onValueChange={setWxToken} placeholder="后台 URL 中的 token 数字串" />
+                </FieldRow>
+              </div>
+            </Collapse>
+
+            <Collapse open={plat === 'custom'}>
+              <div className="-mx-1 px-1 pt-1 pb-1">
+                <FieldRow label="自定义请求头 (JSON)">
+                  <textarea
+                    value={customHeaders}
+                    onChange={(e) => setCustomHeaders(e.target.value)}
+                    rows={2}
+                    className="plain-textarea font-mono text-xs"
+                    placeholder='{"Authorization": "Bearer ..."}'
+                  />
+                </FieldRow>
+              </div>
+            </Collapse>
+            </div>
+          </div>
+
+          {/* Network */}
+          <div className="space-y-3 hairline-t pt-5">
+            <SectionLabel>网络</SectionLabel>
+            <FieldRow label="专属出口代理" hint="可选">
+              <TextInput
+                value={proxyUrl}
+                onValueChange={setProxyUrl}
+                placeholder="如 socks5://100.x.x.x:1080 或 http://..."
+                className="font-mono text-xs"
+              />
+            </FieldRow>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 hairline-t pt-4">
+            <span className="flex items-center gap-1.5 text-[11px] text-faint [&_svg]:size-3.5">
+              <AppIcon icon={Shield01Icon} />
+              本地 AES-256-GCM 加密存储
+            </span>
+            <GlassButton
+              aria-label="加密保存"
+              size="md"
+              material="tinted"
+              className={GLASS.primary}
+              icon={<AppIcon icon={LockIcon} />}
+              iconPosition="start"
+              disabled={saving}
+              onClick={saveCredential}
+            >
+              {saving ? '保存中…' : '加密保存'}
+            </GlassButton>
+          </div>
+        </Section>
+        </div>
+
+        {/* ── Saved credentials ── */}
+        <Section
+          i={5}
+          icon={<AppIcon icon={Key01Icon} />}
+          title="已保存凭据"
+          subtitle="密钥仅用于抓取请求，不会回显"
+          action={<Pill>{credentials.length} 个</Pill>}
+          className="lg:sticky lg:top-6"
+          flush
+        >
+          {credentials.length === 0 ? (
+            <div className="p-4 sm:p-5">
+              <EmptyState
+                icon={<AppIcon icon={LockKeyIcon} />}
+                title="暂无已存凭据"
+                hint="公开网站与大部分平台零登录即可抓取，按需在此补充。"
+              />
+            </div>
+          ) : (
+            <ul className="stagger max-h-[720px] divide-y divide-border overflow-y-auto thin-scroll">
+              {sorted.map((c) => {
+                const age = ageDays(c.updated_at)
+                const stale = age !== null && age > STALE_DAYS
+                const platName = KNOWN_PLATS[c.domain]
+                return (
+                  <li
+                    key={c.id}
+                    className="group flex min-h-[60px] items-center gap-3 px-4 py-3 transition-colors hover:bg-muted sm:px-5"
+                  >
+                    <span
+                      aria-hidden
+                      className={
+                        'flex size-9 shrink-0 items-center justify-center rounded-[11px] text-[13px] font-semibold ' +
+                        (platName ? 'bg-accent-soft text-accent' : 'bg-muted-strong text-muted-foreground')
+                      }
+                    >
+                      {initialOf(c.domain)}
+                    </span>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="truncate font-mono text-xs font-semibold text-foreground">{c.domain}</span>
+                        {platName && <span className="hidden shrink-0 text-[11px] text-faint sm:inline">{platName}</span>}
+                      </div>
+                      <div className="mt-1 flex min-w-0 items-center gap-2 text-[11px] text-muted-foreground">
+                        <span className="truncate">{c.label || c.domain}</span>
+                        <span className="text-faint">·</span>
+                        <span className="shrink-0 font-mono tracking-[0.18em] text-faint select-none" aria-label="已隐藏的密钥">
+                          ••••••••
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 flex-col items-end gap-1">
+                      {stale ? (
+                        <Pill tone="warn" dot>
+                          可能过期
+                        </Pill>
+                      ) : (
+                        <Pill tone="ok" dot>
+                          已加密
+                        </Pill>
+                      )}
+                      <span className="text-[11px] text-faint tabular">
+                        {c.updated_at ? formatRelTime(c.updated_at) : '—'}
+                      </span>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <IconButton
+                        size="xs"
+                        aria-label={`更新 ${c.domain}`}
+                        onClick={() => targetDomain(c.domain)}
+                      >
+                        <AppIcon icon={Edit02Icon} />
+                      </IconButton>
+                      <IconButton
+                        size="xs"
+                        variant="danger"
+                        aria-label={`移除 ${c.domain}`}
+                        onClick={() => setDeleteTarget(c)}
+                      >
+                        <AppIcon icon={Delete02Icon} />
+                      </IconButton>
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </Section>
+      </div>
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

@@ -2,39 +2,79 @@
 
 @custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
 
+/* ───────────────────────────── Design tokens ─────────────────────────────
+ * One neutral ramp + one interactive accent (system blue) + brand warmth
+ * (RSS orange) that only lives in the logo and the ambient backdrop.
+ * Panels are translucent frost over an aurora so the liquid-glass controls
+ * always have colour and light to bend.
+ */
 :root {
-  --background: #f5f5f7;
-  --foreground: #111113;
-  --muted: #ececef;
-  --muted-foreground: #66666e;
-  --faint: #84848d;
-  --border: rgba(17, 17, 19, 0.08);
-  --border-strong: rgba(17, 17, 19, 0.14);
-  --stage: #e9e9ed;
+  --background: #eef0f4;
+  --foreground: #0c0d10;
+  --muted: rgba(15, 18, 28, 0.045);
+  --muted-strong: rgba(15, 18, 28, 0.08);
+  --muted-foreground: #5f6270;
+  --faint: #9497a3;
+  --border: rgba(15, 18, 28, 0.075);
+  --border-strong: rgba(15, 18, 28, 0.13);
+  --stage: #e6e8ee;
   --surface: #ffffff;
-  --code: #f4f4f6;
-  --ring: #0071e3;
-  --status-ok: #0d7d56;
-  --status-warn: #b45309;
-  --status-err: #c81e42;
+  --panel: rgba(255, 255, 255, 0.62);
+  --panel-strong: rgba(255, 255, 255, 0.82);
+  --panel-highlight: rgba(255, 255, 255, 0.9);
+  --code: rgba(15, 18, 28, 0.035);
+  --ring: #0a7cff;
+  --accent: #0a7cff;
+  --accent-soft: rgba(10, 124, 255, 0.1);
+  --brand: #ff6a1a;
+  --status-ok: #12a26b;
+  --status-warn: #d97706;
+  --status-err: #e11d48;
+  --chart-ok: #0a7cff;
+  --chart-cache: rgba(12, 13, 16, 0.18);
+  --chart-err: #f43f5e;
+  --aurora-1: rgba(255, 140, 66, 0.32);
+  --aurora-2: rgba(64, 136, 255, 0.3);
+  --aurora-3: rgba(160, 110, 255, 0.26);
+  --aurora-4: rgba(36, 200, 180, 0.2);
+  --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.7) inset, 0 1px 2px rgba(15, 18, 28, 0.04),
+    0 8px 24px -12px rgba(15, 18, 28, 0.12);
   --glass-surface: var(--stage);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 [data-theme='dark'] {
-  --background: #09090b;
-  --foreground: #f4f4f6;
-  --muted: #16161a;
-  --muted-foreground: #8f8f99;
-  --faint: #676770;
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.15);
-  --stage: #141418;
-  --surface: #101013;
-  --code: #141418;
-  --ring: #2997ff;
+  --background: #060709;
+  --foreground: #f3f4f7;
+  --muted: rgba(255, 255, 255, 0.045);
+  --muted-strong: rgba(255, 255, 255, 0.085);
+  --muted-foreground: #9599a6;
+  --faint: #636773;
+  --border: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --stage: #121318;
+  --surface: #121318;
+  --panel: rgba(20, 21, 27, 0.6);
+  --panel-strong: rgba(24, 25, 32, 0.84);
+  --panel-highlight: rgba(255, 255, 255, 0.06);
+  --code: rgba(255, 255, 255, 0.04);
+  --ring: #3b9bff;
+  --accent: #3b9bff;
+  --accent-soft: rgba(59, 155, 255, 0.14);
+  --brand: #ff7a2e;
   --status-ok: #34d399;
-  --status-warn: #f59e0b;
-  --status-err: #f87171;
+  --status-warn: #fbbf24;
+  --status-err: #fb7185;
+  --chart-ok: #3b9bff;
+  --chart-cache: rgba(243, 244, 247, 0.22);
+  --chart-err: #fb7185;
+  --aurora-1: rgba(255, 110, 40, 0.2);
+  --aurora-2: rgba(50, 110, 255, 0.3);
+  --aurora-3: rgba(140, 80, 255, 0.24);
+  --aurora-4: rgba(20, 184, 166, 0.15);
+  --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 1px 2px rgba(0, 0, 0, 0.3),
+    0 12px 32px -16px rgba(0, 0, 0, 0.6);
   --glass-surface: var(--stage);
 }
 
@@ -42,14 +82,24 @@
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-muted: var(--muted);
+  --color-muted-strong: var(--muted-strong);
   --color-muted-foreground: var(--muted-foreground);
   --color-faint: var(--faint);
   --color-border: var(--border);
   --color-border-strong: var(--border-strong);
   --color-stage: var(--stage);
   --color-surface: var(--surface);
+  --color-panel: var(--panel);
+  --color-panel-strong: var(--panel-strong);
   --color-code: var(--code);
   --color-ring: var(--ring);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-brand: var(--brand);
+  --color-ok: var(--status-ok);
+  --color-warn: var(--status-warn);
+  --color-err: var(--status-err);
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
 }
 
 @layer base {
@@ -57,11 +107,17 @@
   body {
     background: var(--background);
     color: var(--foreground);
-    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', system-ui, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI',
+      system-ui, sans-serif;
+    font-feature-settings: 'cv11', 'ss01';
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
     overflow-x: clip;
+  }
+
+  html {
+    transition: background-color 400ms var(--ease-out);
   }
 
   button,
@@ -75,11 +131,257 @@
   }
 
   ::selection {
-    background: color-mix(in srgb, var(--ring) 22%, transparent);
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--ring) 70%, transparent);
+    outline-offset: 2px;
   }
 }
 
-/* Minimal scrollbar */
+/* ───────────────────────────── Ambient backdrop ─────────────────────────────
+ * Plain radial gradients on real elements (the glass engine paints its backdrop
+ * from the DOM and sees gradients, not filters or pseudo-elements).
+ */
+.app-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(42% 38% at 8% 4%, var(--aurora-1), transparent 70%),
+    radial-gradient(38% 42% at 92% 0%, var(--aurora-2), transparent 72%),
+    radial-gradient(46% 40% at 78% 96%, var(--aurora-3), transparent 72%),
+    radial-gradient(36% 34% at 20% 88%, var(--aurora-4), transparent 70%),
+    var(--background);
+}
+
+/* Frosted plain panel: the containers. Glass belongs to the controls inside. */
+.surface {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-panel);
+  backdrop-filter: blur(28px) saturate(170%);
+  -webkit-backdrop-filter: blur(28px) saturate(170%);
+}
+.surface-strong {
+  background: var(--panel-strong);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-panel);
+  backdrop-filter: blur(32px) saturate(180%);
+  -webkit-backdrop-filter: blur(32px) saturate(180%);
+}
+.surface-inset {
+  background: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.hairline-b {
+  border-bottom: 1px solid var(--border);
+}
+.hairline-t {
+  border-top: 1px solid var(--border);
+}
+
+/* ───────────────────────────── Motion ───────────────────────────── */
+@keyframes rb-rise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.995);
+    filter: blur(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+}
+@keyframes rb-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes rb-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes rb-grow-y {
+  from {
+    transform: scaleY(0);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+@keyframes rb-grow-x {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+@keyframes rb-draw {
+  from {
+    stroke-dashoffset: var(--rb-len, 1000);
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes rb-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 6px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+@keyframes rb-shimmer {
+  from {
+    background-position: -200% 0;
+  }
+  to {
+    background-position: 200% 0;
+  }
+}
+@keyframes rb-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Page / section entrance. Use style={{ '--i': n }} to stagger. */
+.anim-rise {
+  animation: rb-rise 560ms var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * 45ms);
+}
+.anim-fade {
+  animation: rb-fade 360ms var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * 35ms);
+}
+.anim-pop {
+  animation: rb-pop 320ms var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * 30ms);
+}
+/* Children enter one after another (max 12 steps, then together). */
+.stagger > * {
+  animation: rb-rise 520ms var(--ease-out) backwards;
+}
+.stagger > *:nth-child(1) { animation-delay: 0ms; }
+.stagger > *:nth-child(2) { animation-delay: 35ms; }
+.stagger > *:nth-child(3) { animation-delay: 70ms; }
+.stagger > *:nth-child(4) { animation-delay: 105ms; }
+.stagger > *:nth-child(5) { animation-delay: 140ms; }
+.stagger > *:nth-child(6) { animation-delay: 175ms; }
+.stagger > *:nth-child(7) { animation-delay: 210ms; }
+.stagger > *:nth-child(8) { animation-delay: 245ms; }
+.stagger > *:nth-child(9) { animation-delay: 280ms; }
+.stagger > *:nth-child(10) { animation-delay: 315ms; }
+.stagger > *:nth-child(11) { animation-delay: 350ms; }
+.stagger > *:nth-child(n + 12) { animation-delay: 385ms; }
+
+.anim-bar {
+  transform-origin: bottom;
+  animation: rb-grow-y 700ms var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * 28ms);
+}
+.anim-meter {
+  transform-origin: left;
+  animation: rb-grow-x 800ms var(--ease-out) backwards;
+}
+.anim-draw {
+  stroke-dasharray: var(--rb-len, 1000);
+  animation: rb-draw 1100ms var(--ease-out) backwards;
+}
+.pulse-dot {
+  animation: rb-pulse 2.2s ease-out infinite;
+}
+.spin {
+  animation: rb-spin 0.9s linear infinite;
+}
+.skeleton {
+  background: linear-gradient(90deg, var(--muted) 25%, var(--muted-strong) 50%, var(--muted) 75%);
+  background-size: 200% 100%;
+  animation: rb-shimmer 1.6s ease-in-out infinite;
+}
+
+/* Smooth interactive surfaces (rows, tiles, chips). */
+.lift {
+  transition:
+    transform 260ms var(--ease-out),
+    background-color 200ms ease,
+    border-color 200ms ease,
+    box-shadow 260ms var(--ease-out);
+}
+.lift:hover {
+  transform: translateY(-1px);
+}
+.lift:active {
+  transform: translateY(0) scale(0.995);
+}
+
+/* Collapsible region animated with grid rows (no measuring). */
+.rb-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 380ms var(--ease-out),
+    opacity 260ms ease;
+}
+.rb-collapse[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.rb-collapse > * {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Inside a liquid-glass dialog the pane owns the motion: its WebGL surface repaints from a
+ * DOM picture, and content still mid-animation would be pictured half-faded. Content there
+ * appears with the pane instead of animating on its own. */
+[role='dialog'] :is(.anim-rise, .anim-fade, .anim-pop, .anim-bar, .anim-meter, .anim-draw),
+[role='dialog'] .stagger > * {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-rise,
+  .anim-fade,
+  .anim-pop,
+  .stagger > *,
+  .anim-bar,
+  .anim-meter,
+  .anim-draw,
+  .pulse-dot,
+  .skeleton {
+    animation: none !important;
+  }
+  .lift,
+  .rb-collapse {
+    transition: none !important;
+  }
+  .lift:hover {
+    transform: none;
+  }
+}
+
+/* ───────────────────────────── Scrollbars ───────────────────────────── */
 .thin-scroll {
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
@@ -95,7 +397,6 @@
   background: var(--border-strong);
   border-radius: 9999px;
 }
-
 .no-scrollbar {
   scrollbar-width: none;
 }
@@ -103,73 +404,73 @@
   display: none;
 }
 
-/* Solid-feeling frosted sticky header so scrolled controls never create ghostly bleed */
-.header-ambient {
-  background: color-mix(in srgb, var(--background) 96%, transparent);
-  backdrop-filter: saturate(140%) blur(12px);
-  -webkit-backdrop-filter: saturate(140%) blur(12px);
+/* Soft fade at the edges of a horizontal scroller (single gradient mask — glass sees it). */
+.fade-x {
+  mask-image: linear-gradient(90deg, transparent 0, #000 12px, #000 calc(100% - 12px), transparent 100%);
 }
 
-/* Clean reader typography */
+/* ───────────────────────────── Reader typography ───────────────────────────── */
 .reader-prose {
-  font-size: 0.9375rem;
-  line-height: 1.75;
+  font-size: 0.96875rem;
+  line-height: 1.8;
   color: var(--foreground);
   word-break: break-word;
 }
 .reader-prose p {
-  margin: 0 0 0.9rem;
+  margin: 0 0 1rem;
 }
 .reader-prose h1,
 .reader-prose h2,
 .reader-prose h3,
 .reader-prose h4 {
-  font-weight: 600;
+  font-weight: 650;
+  letter-spacing: -0.01em;
   line-height: 1.35;
-  margin: 1.25rem 0 0.5rem;
+  margin: 1.5rem 0 0.6rem;
 }
 .reader-prose a {
-  color: var(--ring);
+  color: var(--accent);
   text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
   text-underline-offset: 3px;
 }
 .reader-prose img,
 .reader-prose video {
   max-width: 100%;
   height: auto;
-  border-radius: 12px;
-  margin: 0.75rem 0;
+  border-radius: 14px;
+  margin: 1rem 0;
   border: 1px solid var(--border);
 }
 .reader-prose blockquote {
-  margin: 0.9rem 0;
-  padding: 0.5rem 0.9rem;
-  border-left: 2px solid var(--border-strong);
+  margin: 1rem 0;
+  padding: 0.6rem 1rem;
+  border-left: 2px solid var(--accent);
   color: var(--muted-foreground);
   background: var(--muted);
-  border-radius: 0 8px 8px 0;
+  border-radius: 0 10px 10px 0;
 }
 .reader-prose pre {
-  padding: 0.75rem 1rem;
-  border-radius: 10px;
+  padding: 0.85rem 1rem;
+  border-radius: 12px;
   background: var(--code);
   border: 1px solid var(--border);
   overflow-x: auto;
   font-size: 0.8125rem;
 }
 .reader-prose code {
-  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 0.85em;
 }
 .reader-prose ul,
 .reader-prose ol {
   padding-left: 1.25rem;
-  margin: 0 0 0.9rem;
+  margin: 0 0 1rem;
 }
 .reader-prose .rssbar-tr-bi {
-  margin: 0.75rem 0;
-  padding: 0.65rem 0.85rem;
-  border-radius: 10px;
+  margin: 0.85rem 0;
+  padding: 0.7rem 0.9rem;
+  border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--muted);
 }
@@ -179,22 +480,29 @@
   margin-top: 0.35rem;
 }
 
-/* Native compact textareas & code editors */
+/* ───────────────────────────── Native fields ───────────────────────────── */
 .plain-textarea {
   width: 100%;
   border-radius: 14px;
   border: 1px solid var(--border-strong);
-  background: var(--surface);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
   color: var(--foreground);
   padding: 10px 14px;
-  font-size: 0.875rem;
-  line-height: 1.55;
+  font-size: 0.8125rem;
+  line-height: 1.6;
   outline: none;
-  transition: border-color 150ms ease, box-shadow 150ms ease;
+  transition:
+    border-color 180ms ease,
+    box-shadow 220ms var(--ease-out),
+    background-color 180ms ease;
+}
+.plain-textarea:hover {
+  border-color: color-mix(in srgb, var(--foreground) 22%, transparent);
 }
 .plain-textarea:focus {
   border-color: var(--ring);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 16%, transparent);
+  background: var(--surface);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--ring) 14%, transparent);
 }
 .plain-textarea::placeholder {
   color: var(--faint);
@@ -214,4 +522,8 @@ details > summary::-webkit-details-marker {
 .clean-select::-ms-expand,
 .clean-select::picker-icon {
   display: none;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
 }
