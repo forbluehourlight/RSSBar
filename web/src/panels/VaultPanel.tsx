@@ -32,10 +32,11 @@ import {
 import { api, formatRelTime } from '@/lib/api'
 import type { CredentialItem } from '@/lib/types'
 
-type VaultPlat = 'x.com' | 'mp.weixin.qq.com' | 'xiaohongshu.com' | 'zhihu.com' | 'custom'
+type VaultPlat = 'x.com' | 't.me' | 'mp.weixin.qq.com' | 'xiaohongshu.com' | 'zhihu.com' | 'custom'
 
 const VAULT_GUIDES: Record<VaultPlat, string> = {
   'x.com': '可填浏览器 Cookie（含 auth_token 与 ct0），或补充官方 API Bearer、自建镜像地址。',
+  't.me': '公开频道免登录直连；仅当 VPS 无法直连 t.me 或频道关闭网页预览时，在此配置自建镜像或代理出口。',
   'mp.weixin.qq.com': '登录 mp.weixin.qq.com 后填入 Cookie 与 URL 中的 token 参数，或通过伴侣扩展一键同步。',
   'xiaohongshu.com': '填入浏览器 Cookie（含 a1 / web_session），建议配合住宅代理使用。',
   'zhihu.com': '填入浏览器 Cookie（含 z_c0），用于稳定拉取专栏与答主动态。',
@@ -44,6 +45,7 @@ const VAULT_GUIDES: Record<VaultPlat, string> = {
 
 const KNOWN_PLATS: Record<string, string> = {
   'x.com': 'X',
+  't.me': 'Telegram',
   'mp.weixin.qq.com': '公众号',
   'xiaohongshu.com': '小红书',
   'zhihu.com': '知乎',
@@ -87,6 +89,7 @@ export function VaultPanel({
   const [xBearer, setXBearer] = useState('')
   const [xBridge, setXBridge] = useState('')
   const [xTapi, setXTapi] = useState('')
+  const [tgBridge, setTgBridge] = useState('')
   const [wxToken, setWxToken] = useState('')
   const [customHeaders, setCustomHeaders] = useState('')
 
@@ -96,7 +99,13 @@ export function VaultPanel({
 
   /** Point the form at a domain (same routing as an incoming presetDomain). */
   const targetDomain = (dom: string) => {
-    if (dom === 'x.com' || dom === 'mp.weixin.qq.com' || dom === 'xiaohongshu.com' || dom === 'zhihu.com') {
+    if (
+      dom === 'x.com' ||
+      dom === 't.me' ||
+      dom === 'mp.weixin.qq.com' ||
+      dom === 'xiaohongshu.com' ||
+      dom === 'zhihu.com'
+    ) {
       setPlat(dom)
       setDomain(dom)
     } else {
@@ -110,6 +119,7 @@ export function VaultPanel({
     if (!presetDomain) return
     if (
       presetDomain === 'x.com' ||
+      presetDomain === 't.me' ||
       presetDomain === 'mp.weixin.qq.com' ||
       presetDomain === 'xiaohongshu.com' ||
       presetDomain === 'zhihu.com'
@@ -141,6 +151,12 @@ export function VaultPanel({
       if (xBridge.trim()) h['X-Bridge-URL'] = xBridge.trim()
       if (xTapi.trim()) h['X-API-Key'] = xTapi.trim()
       if (Object.keys(h).length) headers = h
+    } else if (plat === 't.me') {
+      if (tgBridge.trim()) headers = { 'X-Telegram-Bridge-URL': tgBridge.trim() }
+      if (!cookies.trim() && !tgBridge.trim() && !proxyUrl.trim()) {
+        toast.warning('请至少填写自建镜像地址、出口代理或 Cookie')
+        return
+      }
     } else if (plat === 'mp.weixin.qq.com') {
       if (wxToken.trim()) headers = { 'X-WeChat-Token': wxToken.trim() }
     } else if (plat === 'custom' && customHeaders.trim()) {
@@ -174,6 +190,7 @@ export function VaultPanel({
       setCookies('')
       setXBearer('')
       setXTapi('')
+      setTgBridge('')
       setWxToken('')
       await onRefresh()
     } catch (err) {
@@ -295,6 +312,7 @@ export function VaultPanel({
               onValueChange={switchPlat}
               options={[
                 { value: 'x.com', label: 'X' },
+                { value: 't.me', label: 'Telegram' },
                 { value: 'mp.weixin.qq.com', label: '公众号' },
                 { value: 'xiaohongshu.com', label: '小红书' },
                 { value: 'zhihu.com', label: '知乎' },
@@ -330,13 +348,20 @@ export function VaultPanel({
           {/* Secrets */}
           <div className="space-y-3 hairline-t pt-5">
             <SectionLabel>认证材料</SectionLabel>
-            <FieldRow label="Cookie" hint="保存后清空输入框">
+            <FieldRow
+              label="Cookie"
+              hint={plat === 't.me' ? '公开频道免登录，可留空' : '保存后清空输入框'}
+            >
               <textarea
                 value={cookies}
                 onChange={(e) => setCookies(e.target.value)}
                 rows={3}
                 className="plain-textarea font-mono text-xs"
-                placeholder="粘贴浏览器 Cookie 字符串（支持伴侣扩展自动同步）"
+                placeholder={
+                  plat === 't.me'
+                    ? '公开频道无需填写；仅自建私有镜像需鉴权时选填'
+                    : '粘贴浏览器 Cookie 字符串（支持伴侣扩展自动同步）'
+                }
               />
             </FieldRow>
 
@@ -351,6 +376,14 @@ export function VaultPanel({
                 </FieldRow>
                 <FieldRow label="托管网关 Key">
                   <TextInput type="password" value={xTapi} onValueChange={setXTapi} placeholder="可选" />
+                </FieldRow>
+              </div>
+            </Collapse>
+
+            <Collapse open={plat === 't.me'}>
+              <div className="-mx-1 px-1 pt-1 pb-1">
+                <FieldRow label="自建镜像地址" hint="可选，逗号分隔（如 https://tg-mirror.example.com）">
+                  <TextInput value={tgBridge} onValueChange={setTgBridge} placeholder="留空则直连 t.me/s/ 零登录预览" className="font-mono text-xs" />
                 </FieldRow>
               </div>
             </Collapse>

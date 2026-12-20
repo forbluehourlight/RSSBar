@@ -709,10 +709,14 @@ func (s *Scheduler) pruneDomainHits() {
 	}
 }
 
-// extractDomainForAuth maps target URLs (including wechat:// scheme) to Vault credential domains.
+// extractDomainForAuth maps target URLs (including wechat:// and telegram:// schemes) to Vault credential domains.
 func extractDomainForAuth(rawURL string) string {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "wechat://") {
+	low := strings.ToLower(strings.TrimSpace(rawURL))
+	if strings.HasPrefix(low, "wechat://") {
 		return "mp.weixin.qq.com"
+	}
+	if strings.HasPrefix(low, "telegram://") || strings.HasPrefix(low, "tg://") {
+		return "t.me"
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
@@ -721,6 +725,9 @@ func extractDomainForAuth(rawURL string) string {
 	host := strings.ToLower(u.Hostname())
 	if host == "twitter.com" || host == "www.twitter.com" || host == "mobile.twitter.com" || host == "www.x.com" {
 		return "x.com"
+	}
+	if host == "www.t.me" || host == "telegram.me" || host == "www.telegram.me" || host == "telegram.dog" || host == "www.telegram.dog" {
+		return "t.me"
 	}
 	return host
 }
@@ -738,6 +745,9 @@ func (s *Scheduler) ResolveCredentials(ctx context.Context, targetURL string) *d
 	}
 	if host == "x.com" {
 		candidates = append(candidates, "twitter.com")
+	}
+	if host == "t.me" {
+		candidates = append(candidates, "telegram.me")
 	}
 	for _, dom := range candidates {
 		cred, err := s.store.GetCredentialByDomain(ctx, dom)

@@ -60,7 +60,7 @@ import { api, LANG_OPTIONS, langLabel, LLM_PRESETS, SCOPE_OPTIONS } from '@/lib/
 import { hostOf } from '@/lib/sanitize'
 import type { Source, Translator, TranslatorTestResult } from '@/lib/types'
 
-const OPTIMIZED_RE = /(x\.com|twitter\.com|wechat:\/\/|mp\.weixin\.qq\.com|xiaohongshu\.com|zhihu\.com|bsky\.app)/i
+const OPTIMIZED_RE = /(x\.com|twitter\.com|telegram\.me|telegram\.dog|telegram:\/\/|tg:\/\/|\/\/(?:www\.)?t\.me(?:\/|$)|wechat:\/\/|mp\.weixin\.qq\.com|xiaohongshu\.com|zhihu\.com|bsky\.app)/i
 
 const PROVIDER_LABELS: Record<Translator['provider'], string> = {
   llm: '大模型',

@@ -20,7 +20,7 @@ class SessionExpiredError(RuntimeError):
 
 @dataclass
 class SocialTarget:
-    platform: str  # x | xiaohongshu | zhihu | wechat_mp | bluesky
+    platform: str  # x | xiaohongshu | zhihu | wechat_mp | bluesky | telegram
     target_type: str  # profile | column | hot | account | search | article
     target_id: str
     url: str
@@ -339,5 +339,167 @@ def parse_social_url(raw_url: str) -> Optional[SocialTarget]:
             url=f"https://bsky.app/profile/{parts[1]}",
             domain="bsky.app",
         )
+
+    # 6. Telegram (public channels, channel search, single posts, and private-link diagnostics)
+    raw_stripped = raw_url.strip()
+    if raw_stripped.lower().startswith("telegram://") or raw_stripped.lower().startswith("tg://"):
+        from urllib.parse import urlencode
+
+        tg_u = urlparse(raw_stripped)
+        tg_qs = parse_qs(tg_u.query)
+        tg_opts: dict[str, str] = {}
+        q_vals = tg_qs.get("q")
+        if q_vals and q_vals[0].strip():
+            tg_opts["q"] = q_vals[0].strip()
+        for opt_key in ("media_only", "exclude_forwarded", "include_service"):
+            vals = tg_qs.get(opt_key)
+            if vals and vals[0].strip().lower() in {"1", "true", "yes", "on"}:
+                tg_opts[opt_key] = "1"
+
+        if raw_stripped.lower().startswith("telegram://"):
+            tg_rest = f"{tg_u.netloc}{tg_u.path}".strip("/")
+            tg_parts = [p for p in tg_rest.split("/") if p]
+            if tg_parts:
+                first_low = tg_parts[0].lower()
+                if first_low in {"c", "joinchat"} or tg_parts[0].startswith("+"):
+                    return SocialTarget(
+                        platform="telegram",
+                        target_type="private",
+                        target_id=tg_parts[1] if len(tg_parts) >= 2 else tg_parts[0],
+                        url=raw_stripped,
+                        domain="t.me",
+                        extra=tg_opts,
+                    )
+                ch = tg_parts[0].lstrip("@")
+                if len(tg_parts) >= 2 and tg_parts[1].isdigit():
+                    pid = tg_parts[1]
+                    return SocialTarget(
+                        platform="telegram",
+                        target_type="post",
+                        target_id=pid,
+                        url=f"https://t.me/{ch}/{pid}",
+                        domain="t.me",
+                        extra={**tg_opts, "channel": ch},
+                    )
+                clean_url = f"https://t.me/s/{ch}"
+                if tg_opts:
+                    clean_url += "?" + urlencode(sorted(tg_opts.items()))
+                return SocialTarget(
+                    platform="telegram",
+                    target_type="search" if tg_opts.get("q") else "channel",
+                    target_id=ch,
+                    url=clean_url,
+                    domain="t.me",
+                    extra=tg_opts,
+                )
+        else:
+            dom_arg = (tg_qs.get("domain") or [""])[0].strip().lstrip("@")
+            post_arg = (tg_qs.get("post") or [""])[0].strip()
+            if (tg_qs.get("invite") or [""])[0].strip() or (tg_qs.get("channel") or [""])[0].strip():
+                return SocialTarget(
+                    platform="telegram",
+                    target_type="private",
+                    target_id=(tg_qs.get("invite") or tg_qs.get("channel") or [""])[0].strip(),
+                    url=raw_stripped,
+                    domain="t.me",
+                    extra=tg_opts,
+                )
+            if dom_arg:
+                if post_arg.isdigit():
+                    return SocialTarget(
+                        platform="telegram",
+                        target_type="post",
+                        target_id=post_arg,
+                        url=f"https://t.me/{dom_arg}/{post_arg}",
+                        domain="t.me",
+                        extra={**tg_opts, "channel": dom_arg},
+                    )
+                clean_url = f"https://t.me/s/{dom_arg}"
+                if tg_opts:
+                    clean_url += "?" + urlencode(sorted(tg_opts.items()))
+                return SocialTarget(
+                    platform="telegram",
+                    target_type="search" if tg_opts.get("q") else "channel",
+                    target_id=dom_arg,
+                    url=clean_url,
+                    domain="t.me",
+                    extra=tg_opts,
+                )
+
+    if host in {"t.me", "www.t.me", "telegram.me", "www.telegram.me", "telegram.dog", "www.telegram.dog"} and parts:
+        tg_opts: dict[str, str] = {}
+        q_vals = qs.get("q")
+        if q_vals and q_vals[0].strip():
+            tg_opts["q"] = q_vals[0].strip()
+        for opt_key in ("media_only", "exclude_forwarded", "include_service"):
+            vals = qs.get(opt_key)
+            if vals and vals[0].strip().lower() in {"1", "true", "yes", "on"}:
+                tg_opts[opt_key] = "1"
+
+        first_low = parts[0].lower()
+        # Private channels / invite links -> recognized cleanly so worker returns actionable Chinese hint
+        if first_low == "c" or first_low == "joinchat" or parts[0].startswith("+"):
+            return SocialTarget(
+                platform="telegram",
+                target_type="private",
+                target_id=parts[1] if len(parts) >= 2 else parts[0],
+                url=raw_stripped,
+                domain="t.me",
+                extra=tg_opts,
+            )
+
+        tg_reserved = {
+            "s",
+            "addstickers",
+            "addemoji",
+            "addtheme",
+            "share",
+            "proxy",
+            "socks",
+            "iv",
+            "login",
+            "boost",
+            "confirmphone",
+            "setlanguage",
+            "bg",
+            "nft",
+            "giftcode",
+            "invoice",
+            "addlist",
+        }
+        tg_ch = ""
+        tg_post = ""
+        if first_low == "s" and len(parts) >= 2:
+            tg_ch = parts[1].lstrip("@")
+            if len(parts) >= 3 and parts[2].isdigit():
+                tg_post = parts[2]
+        elif first_low not in tg_reserved:
+            tg_ch = parts[0].lstrip("@")
+            if len(parts) >= 2 and parts[1].isdigit():
+                tg_post = parts[1]
+
+        if tg_ch:
+            if tg_post:
+                return SocialTarget(
+                    platform="telegram",
+                    target_type="post",
+                    target_id=tg_post,
+                    url=f"https://t.me/{tg_ch}/{tg_post}",
+                    domain="t.me",
+                    extra={**tg_opts, "channel": tg_ch},
+                )
+            from urllib.parse import urlencode
+
+            clean_url = f"https://t.me/s/{tg_ch}"
+            if tg_opts:
+                clean_url += "?" + urlencode(sorted(tg_opts.items()))
+            return SocialTarget(
+                platform="telegram",
+                target_type="search" if tg_opts.get("q") else "channel",
+                target_id=tg_ch,
+                url=clean_url,
+                domain="t.me",
+                extra=tg_opts,
+            )
 
     return None

@@ -45,6 +45,7 @@ from app.models.schemas import (
 from app.social import (
     SocialTarget,
     dispatch_social_fetch,
+    get_telegram_channel_diagnostics,
     get_x_channel_diagnostics,
     parse_social_url,
     search_wechat_accounts,
@@ -88,6 +89,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 "curl_cffi": HAS_CURL_CFFI,
                 "browser_enabled": settings.browser_enabled,
                 "x_channels": get_x_channel_diagnostics(settings),
+                "telegram_channels": get_telegram_channel_diagnostics(settings),
             },
         )
 
@@ -584,6 +586,7 @@ def _build_social_target(url: str, extract_cfg: dict[str, Any]) -> Optional[Soci
                 "zhihu": "zhihu.com",
                 "wechat_mp": "mp.weixin.qq.com",
                 "bluesky": "bsky.app",
+                "telegram": "t.me",
             }
             return SocialTarget(
                 platform=platform,

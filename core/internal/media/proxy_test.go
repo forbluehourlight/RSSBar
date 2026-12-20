@@ -116,6 +116,8 @@ func TestSmartSocialCDNAntiHotlinkReferers(t *testing.T) {
 		"sns-webpic-qc.xhscdn.com": "https://www.xiaohongshu.com/",
 		"picx.zhimg.com":           "https://www.zhihu.com/",
 		"pbs.twimg.com":            "https://x.com/",
+		"cdn4.telesco.pe":          "https://t.me/",
+		"cdn1.cdn-telegram.org":    "https://t.me/",
 		"wx1.sinaimg.cn":           "https://weibo.com/",
 		"cdnfile.sspai.com":        "https://sspai.com/",
 	}

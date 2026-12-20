@@ -111,6 +111,8 @@ func resolveSmartReferer(host, fallback string) string {
 		return "https://www.zhihu.com/"
 	case strings.HasSuffix(h, "twimg.com"):
 		return "https://x.com/"
+	case strings.HasSuffix(h, "telesco.pe") || strings.HasSuffix(h, "telegram.org") || strings.HasSuffix(h, "cdn-telegram.org") || h == "t.me":
+		return "https://t.me/"
 	case strings.HasSuffix(h, "sinaimg.cn"):
 		return "https://weibo.com/"
 	case strings.HasSuffix(h, "sspai.com"):

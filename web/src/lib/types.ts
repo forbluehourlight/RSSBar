@@ -142,9 +142,19 @@ export interface XChannelsStatus {
   twitterapi_io_ready?: boolean
 }
 
+export interface TelegramChannelsStatus {
+  zero_login_ready?: boolean
+  web_preview_ready?: boolean
+  embed_ready?: boolean
+  bridge_ready?: boolean
+  bridge_count?: number
+  proxy_ready?: boolean
+}
+
 export interface SocialStatusResponse {
   platforms?: SocialPlatformStatus[]
   x_channels?: XChannelsStatus
+  telegram_channels?: TelegramChannelsStatus
   default_proxy_set?: boolean
   alert_webhook_enabled?: boolean
 }

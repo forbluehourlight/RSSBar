@@ -15,6 +15,7 @@ import {
   RssIcon,
   Search01Icon,
   Shield01Icon,
+  TelegramIcon,
   UserGroupIcon,
 } from '@/components/Icons'
 import { SocialRecoveryDialog } from '@/components/GlobalModals'
@@ -48,6 +49,7 @@ import type { DiscoverResponse, SocialPlatformStatus, SocialStatusResponse, WeCh
 
 const DEFAULT_PLATFORMS: SocialPlatformStatus[] = [
   { id: 'x', name: 'X (Twitter)', has_credential: false, auth_expired_count: 0, source_count: 0 },
+  { id: 'telegram', name: 'Telegram', has_credential: false, auth_expired_count: 0, source_count: 0 },
   { id: 'wechat_mp', name: '微信公众号', has_credential: false, auth_expired_count: 0, source_count: 0 },
   { id: 'xiaohongshu', name: '小红书', has_credential: false, auth_expired_count: 0, source_count: 0 },
   { id: 'zhihu', name: '知乎', has_credential: false, auth_expired_count: 0, source_count: 0 },
@@ -56,6 +58,7 @@ const DEFAULT_PLATFORMS: SocialPlatformStatus[] = [
 
 const PLAT_BADGE: Record<string, string> = {
   x: '𝕏',
+  telegram: 'TG',
   wechat_mp: '微',
   xiaohongshu: '红',
   zhihu: '知',
@@ -65,6 +68,7 @@ const PLAT_BADGE: Record<string, string> = {
 /** Brand-ish tint for each platform's badge. */
 const PLAT_TINT: Record<string, string> = {
   x: 'bg-foreground text-background',
+  telegram: 'bg-[#229ED9] text-white',
   wechat_mp: 'bg-emerald-500 text-white',
   xiaohongshu: 'bg-rose-500 text-white',
   zhihu: 'bg-blue-600 text-white',
@@ -84,6 +88,12 @@ const PLAT_META: Record<string, PlatMeta> = {
     domain: 'x.com',
     tagline: '零登录实时流 · 支持主页、公开列表、关键词与单条长文',
     credHint: '零登录即可订阅；配置 Cookie、API Bearer 或自建镜像池可解锁增强通道。',
+    features: [],
+  },
+  telegram: {
+    domain: 't.me',
+    tagline: '零登录直连公开频道 · 支持频道内搜索、单条消息、多图相册、视频与投票',
+    credHint: '公开频道无需登录；仅当 VPS 无法直连 t.me 或频道关闭网页预览时，可在此配置自建镜像或代理出口。',
     features: [],
   },
   wechat_mp: {
@@ -139,7 +149,13 @@ function PlatBadge({ id, name, size = 'sm' }: { id: string; name: string; size?:
         PLAT_TINT[id] || 'bg-muted-strong text-foreground',
       )}
     >
-      {id === 'x' ? <AppIcon icon={NewTwitterIcon} strokeWidth={2} /> : PLAT_BADGE[id] || name.slice(0, 1)}
+      {id === 'x' ? (
+        <AppIcon icon={NewTwitterIcon} strokeWidth={2} />
+      ) : id === 'telegram' ? (
+        <AppIcon icon={TelegramIcon} strokeWidth={2} />
+      ) : (
+        PLAT_BADGE[id] || name.slice(0, 1)
+      )}
     </span>
   )
 }
@@ -179,6 +195,17 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
   const [xBusy, setXBusy] = useState(false)
   const [xPreview, setXPreview] = useState<DiscoverResponse | null>(null)
   const [xPreviewUrl, setXPreviewUrl] = useState('')
+
+  // Telegram state
+  const [tgMode, setTgMode] = useState<'channel' | 'search' | 'post'>('channel')
+  const [tgInput, setTgInput] = useState('')
+  const [tgQuery, setTgQuery] = useState('')
+  const [tgNoFwd, setTgNoFwd] = useState(false)
+  const [tgMedia, setTgMedia] = useState(false)
+  const [tgService, setTgService] = useState(false)
+  const [tgBusy, setTgBusy] = useState(false)
+  const [tgPreview, setTgPreview] = useState<DiscoverResponse | null>(null)
+  const [tgPreviewUrl, setTgPreviewUrl] = useState('')
 
   // WeChat state
   const [wxQuery, setWxQuery] = useState('')
@@ -463,15 +490,176 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
     }
   }
 
+  const buildTelegramUrl = (rawVal?: string, rawQuery?: string, modeOverride?: typeof tgMode): string => {
+    let raw = (rawVal ?? tgInput).trim()
+    const q = (rawQuery ?? tgQuery).trim()
+    const mode = modeOverride || tgMode
+    if (!raw) return ''
+
+    // Accept bare links without scheme (e.g. `t.me/durov`, `telegram.me/durov/584`).
+    if (/^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\//i.test(raw)) {
+      raw = `https://${raw}`
+    }
+
+    const attachOpts = (base: string, forceQuery = ''): string => {
+      try {
+        const u = new URL(base)
+        if (forceQuery) u.searchParams.set('q', forceQuery)
+        if (tgNoFwd && !u.searchParams.has('exclude_forwarded')) u.searchParams.set('exclude_forwarded', '1')
+        if (tgMedia && !u.searchParams.has('media_only')) u.searchParams.set('media_only', '1')
+        if (tgService && !u.searchParams.has('include_service')) u.searchParams.set('include_service', '1')
+        return u.toString()
+      } catch {
+        return ''
+      }
+    }
+
+    if (/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\//i.test(raw)) {
+      if (mode === 'post') return raw
+      try {
+        const u = new URL(raw)
+        if (mode === 'search' && !u.pathname.toLowerCase().startsWith('/s/')) {
+          const seg = u.pathname.replace(/^\/+/, '').split('/')[0]
+          if (seg && seg.toLowerCase() !== 'c' && seg.toLowerCase() !== 'joinchat' && !seg.startsWith('+')) {
+            u.pathname = `/s/${seg}`
+          }
+        }
+        return attachOpts(u.toString(), mode === 'search' ? q : '')
+      } catch {
+        return ''
+      }
+    }
+    if (/^(telegram|tg):\/\//i.test(raw)) {
+      if (mode === 'post') return raw
+      return attachOpts(raw, mode === 'search' ? q : '')
+    }
+
+    const cleaned = raw.replace(/^@/, '').replace(/^s\//i, '').replace(/\/+$/, '')
+    if (mode === 'post') {
+      const m = cleaned.match(/^([A-Za-z][A-Za-z0-9_]{3,31})\/(\d+)$/)
+      if (!m) return ''
+      return `https://t.me/${m[1]}/${m[2]}`
+    }
+    const ch = cleaned.split('/')[0]
+    if (!ch) return ''
+    return attachOpts(`https://t.me/s/${ch}`, mode === 'search' ? q : '')
+  }
+
+  const handleTelegramAction = async (
+    previewOnly: boolean,
+    sampleVal?: string,
+    sampleMode?: typeof tgMode,
+    sampleQuery?: string,
+  ) => {
+    if (sampleMode) setTgMode(sampleMode)
+    if (sampleVal !== undefined) setTgInput(sampleVal)
+    if (sampleQuery !== undefined) setTgQuery(sampleQuery)
+    const mode = sampleMode || tgMode
+    const target = sampleVal !== undefined ? sampleVal : tgInput
+    const q = sampleQuery !== undefined ? sampleQuery : tgQuery
+    const url = buildTelegramUrl(target, q, mode)
+    if (!url) {
+      toast.warning(
+        mode === 'post'
+          ? '请输入单条消息链接或 频道名/消息ID（如 durov/584）'
+          : mode === 'search'
+            ? '请输入频道 @用户名 及搜索关键词'
+            : '请输入公开频道 @用户名 或链接',
+      )
+      return
+    }
+    if (mode === 'search' && !q.trim() && !/[?&]q=/.test(url)) {
+      toast.warning('请输入要搜索的关键词或 #话题')
+      return
+    }
+    setTgBusy(true)
+    try {
+      const d = await api<DiscoverResponse>('/api/v1/discover', {
+        method: 'POST',
+        body: JSON.stringify({ url, full_text: false, proxy_media: true }),
+      })
+      if (previewOnly) {
+        setTgPreview(d)
+        setTgPreviewUrl(url)
+        if (d.error && !(d.preview_items && d.preview_items.length)) {
+          toast.error(d.error)
+        } else {
+          toast.success(`预览完成 · ${(d.preview_items || []).length} 条`)
+        }
+        return
+      }
+      if (d.error && !(d.preview_items && d.preview_items.length)) {
+        toast.error(d.error)
+        return
+      }
+      const res = await api<{ feed_urls?: { rss?: string } }>('/api/v1/sources', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: d.name || target.trim() || 'Telegram 订阅',
+          description: d.description || '',
+          url: d.resolved_url || url,
+          site_url: d.site_url || d.resolved_url || url,
+          current_level: d.level_used || 'L1',
+          recipe_yaml: d.recipe_yaml || '',
+          full_text: false,
+          proxy_media: true,
+          initial_items: d.preview_items || [],
+        }),
+      })
+      if (res.feed_urls?.rss) await copyText(res.feed_urls.rss, '订阅成功，已复制 RSS')
+      else toast.success('订阅成功')
+      await onDataChanged()
+    } catch (err) {
+      toast.error((err as Error).message || '请求失败')
+    } finally {
+      setTgBusy(false)
+    }
+  }
+
+  const saveTelegramPreview = async () => {
+    if (!tgPreview) return
+    setTgBusy(true)
+    try {
+      const res = await api<{ feed_urls?: { rss?: string } }>('/api/v1/sources', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: tgPreview.name || tgInput.trim() || 'Telegram 订阅',
+          description: tgPreview.description || '',
+          url: tgPreview.resolved_url || tgPreviewUrl,
+          site_url: tgPreview.site_url || tgPreview.resolved_url || tgPreviewUrl,
+          current_level: tgPreview.level_used || 'L1',
+          recipe_yaml: tgPreview.recipe_yaml || '',
+          full_text: false,
+          proxy_media: true,
+          initial_items: tgPreview.preview_items || [],
+        }),
+      })
+      if (res.feed_urls?.rss) await copyText(res.feed_urls.rss, '订阅成功，已复制 RSS')
+      else toast.success('订阅成功')
+      await onDataChanged()
+    } catch (err) {
+      toast.error((err as Error).message || '保存失败')
+    } finally {
+      setTgBusy(false)
+    }
+  }
+
   const platStatusText = (p: SocialPlatformStatus): { text: string; tone: 'ok' | 'warn' | 'neutral' } => {
     if (p.auth_expired_count > 0) return { text: `需重登 (${p.auth_expired_count})`, tone: 'warn' }
     if (p.id === 'bluesky') return { text: '免登录', tone: 'ok' }
     if (p.id === 'x') return { text: p.has_credential ? '已增强' : '零登录', tone: 'ok' }
+    if (p.id === 'telegram') {
+      if (p.has_credential) return { text: '已增强', tone: 'ok' }
+      return status?.telegram_channels?.zero_login_ready === false
+        ? { text: '冷却中', tone: 'warn' }
+        : { text: '零登录', tone: 'ok' }
+    }
     if (p.has_credential) return { text: '已就绪', tone: 'ok' }
     return { text: '未配置', tone: 'neutral' }
   }
 
   const xc = status?.x_channels
+  const tgc = status?.telegram_channels
 
   /* ───────────────────────── Derived presentation ───────────────────────── */
 
@@ -603,18 +791,78 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
     return list
   }
 
-  const checks = activePlat === 'x' ? xChecks : genericChecks(current)
+  const tgPrimaryReady = (tgc?.zero_login_ready ?? tgc?.web_preview_ready) !== false
+  const tgChecks: ReadyCheck[] = [
+    {
+      key: 'tg_web',
+      group: '免登录通道',
+      label: '网页预览通道',
+      hint: 't.me/s/ 公开频道 · 自动翻页',
+      ready: tgPrimaryReady,
+      tone: tgPrimaryReady ? 'ok' : 'warn',
+      state: tgPrimaryReady ? '可用' : '冷却中',
+    },
+    {
+      key: 'tg_embed',
+      group: '免登录通道',
+      label: '单条嵌入通道',
+      hint: '?embed=1 富媒体消息预览',
+      ready: tgc?.embed_ready !== false,
+      tone: tgc?.embed_ready !== false ? 'ok' : 'warn',
+      state: tgc?.embed_ready !== false ? '可用' : '冷却中',
+    },
+    {
+      key: 'tg_bridge',
+      group: '增强通道',
+      label: '自建镜像池',
+      hint: tgc?.bridge_count
+        ? `镜像池 · ${tgc.bridge_count} 个实例`
+        : tgc?.bridge_ready
+          ? '凭据库已配置镜像'
+          : '可选故障切换',
+      ready: !!tgc?.bridge_ready,
+      tone: tgc?.bridge_ready ? 'ok' : 'neutral',
+      state: tgc?.bridge_ready ? `可用${tgc?.bridge_count ? ` (${tgc.bridge_count})` : ''}` : '未启用',
+    },
+    {
+      key: 'tg_proxy',
+      group: '增强通道',
+      label: '出口代理',
+      hint: '受限网络 VPS 专用',
+      ready: !!(tgc?.proxy_ready || status?.default_proxy_set),
+      tone: tgc?.proxy_ready || status?.default_proxy_set ? 'ok' : 'neutral',
+      state: tgc?.proxy_ready || status?.default_proxy_set ? '已配置' : '直连',
+    },
+    {
+      key: 'tg_sources',
+      group: '增强通道',
+      label: '已有订阅源',
+      hint: '该平台下的订阅',
+      ready: current.source_count > 0,
+      tone: current.source_count > 0 ? 'ok' : 'neutral',
+      state: current.source_count > 0 ? `${current.source_count} 个` : '暂无',
+    },
+  ]
+
+  const tgReadyCount = tgChecks.filter((c) => c.key !== 'tg_sources' && c.ready).length
+  const tgTotalChannels = tgChecks.filter((c) => c.key !== 'tg_sources').length
+  const kpiIsTg = activePlat === 'telegram'
+  const checks = activePlat === 'x' ? xChecks : activePlat === 'telegram' ? tgChecks : genericChecks(current)
   const checksReady = checks.filter((c) => c.ready).length
   const ringTone: Tone =
     activePlat === 'x'
       ? xPrimaryReady
         ? 'ok'
         : 'warn'
-      : current.auth_expired_count > 0
-        ? 'warn'
-        : current.has_credential || current.id === 'bluesky'
+      : activePlat === 'telegram'
+        ? tgPrimaryReady
           ? 'ok'
-          : 'accent'
+          : 'warn'
+        : current.auth_expired_count > 0
+          ? 'warn'
+          : current.has_credential || current.id === 'bluesky'
+            ? 'ok'
+            : 'accent'
 
   const railMask: CSSProperties | undefined = railOverflow
     ? (() => {
@@ -762,12 +1010,31 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
         />
         <StatTile
           i={3}
-          label="X 可用通道"
-          icon={<AppIcon icon={NewTwitterIcon} />}
-          value={xReadyCount}
-          unit={`/ ${xChecks.length}`}
-          hint={xPrimaryReady ? '零登录主通道在线' : '主通道暂不可用'}
-          visual={<Ring value={(xReadyCount / xChecks.length) * 100} size={40} stroke={5} tone={xPrimaryReady ? 'ok' : 'warn'} />}
+          label={kpiIsTg ? 'Telegram 可用通道' : 'X 可用通道'}
+          icon={<AppIcon icon={kpiIsTg ? TelegramIcon : NewTwitterIcon} />}
+          value={kpiIsTg ? tgReadyCount : xReadyCount}
+          unit={`/ ${kpiIsTg ? tgTotalChannels : xChecks.length}`}
+          hint={
+            kpiIsTg
+              ? tgPrimaryReady
+                ? '零登录预览通道在线'
+                : '预览通道暂时冷却中'
+              : xPrimaryReady
+                ? '零登录主通道在线'
+                : '主通道暂不可用'
+          }
+          visual={
+            <Ring
+              value={
+                kpiIsTg
+                  ? (tgReadyCount / Math.max(1, tgTotalChannels)) * 100
+                  : (xReadyCount / xChecks.length) * 100
+              }
+              size={40}
+              stroke={5}
+              tone={kpiIsTg ? (tgPrimaryReady ? 'ok' : 'warn') : xPrimaryReady ? 'ok' : 'warn'}
+            />
+          }
         />
       </div>
 
@@ -927,6 +1194,183 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                       icon={<AppIcon icon={EyeIcon} />}
                       title="预览时间线"
                       hint="输入账号、列表或关键词后点「预览」，最近的动态会出现在这里，确认后再订阅。"
+                      className="py-10"
+                    />
+                  )}
+                </Panel>
+              )}
+            </>
+          )}
+
+          {activePlat === 'telegram' && (
+            <>
+              <Section {...creationHeader} i={0} action={<Pill tone="ok">免登录直连</Pill>} bodyClassName="space-y-4">
+                <div className="max-w-full overflow-x-auto no-scrollbar py-0.5">
+                  <GlassTabs
+                    aria-label="Telegram 订阅模式"
+                    size="md"
+                    value={tgMode}
+                    onValueChange={setTgMode}
+                    options={[
+                      { value: 'channel', label: '公开频道' },
+                      { value: 'search', label: '频道内搜索' },
+                      { value: 'post', label: '单条消息' },
+                    ]}
+                  />
+                </div>
+
+                {subscribeRow(
+                  tgMode === 'search' ? (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <TextInput
+                        size="lg"
+                        value={tgInput}
+                        onValueChange={setTgInput}
+                        start={<AppIcon icon={TelegramIcon} />}
+                        placeholder="频道 @用户名 或链接"
+                        wrapperClassName="w-full"
+                      />
+                      <TextInput
+                        size="lg"
+                        value={tgQuery}
+                        onValueChange={setTgQuery}
+                        start={<AppIcon icon={Search01Icon} />}
+                        placeholder="关键词或 #话题"
+                        wrapperClassName="w-full"
+                      />
+                    </div>
+                  ) : (
+                    <TextInput
+                      size="lg"
+                      value={tgInput}
+                      onValueChange={setTgInput}
+                      start={<AppIcon icon={TelegramIcon} />}
+                      placeholder={
+                        tgMode === 'post'
+                          ? '粘贴消息链接或 频道名/消息ID（如 durov/584）'
+                          : '输入公开频道 @用户名 或 t.me/链接'
+                      }
+                      wrapperClassName="w-full"
+                    />
+                  ),
+                  <>
+                    <QuietButton type="submit" size="md" className="!h-10" disabled={tgBusy}>
+                      <AppIcon icon={EyeIcon} />
+                      {tgBusy ? '处理中…' : '预览'}
+                    </QuietButton>
+                    <GlassButton
+                      aria-label="一键订阅 Telegram"
+                      type="button"
+                      size="md"
+                      material="tinted"
+                      className={GLASS.primary}
+                      disabled={tgBusy}
+                      onClick={() => void handleTelegramAction(false)}
+                    >
+                      一键订阅
+                    </GlassButton>
+                  </>,
+                  (e) => {
+                    e.preventDefault()
+                    void handleTelegramAction(true)
+                  },
+                )}
+
+                <Collapse open={tgMode === 'channel' || tgMode === 'search'}>
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-0.5">
+                    <Switch size="sm" label="排除转发" checked={tgNoFwd} onChange={setTgNoFwd} />
+                    <Switch size="sm" label="仅媒体" checked={tgMedia} onChange={setTgMedia} />
+                    <Switch size="sm" label="含系统消息" checked={tgService} onChange={setTgService} />
+                  </div>
+                </Collapse>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <SectionLabel className="mr-1">快速预览</SectionLabel>
+                  {[
+                    { label: '@durov', val: '@durov', mode: 'channel' as const, q: '' },
+                    { label: '@telegram', val: '@telegram', mode: 'channel' as const, q: '' },
+                    { label: '@durov · Apple', val: '@durov', mode: 'search' as const, q: 'Apple' },
+                    { label: '单条 durov/394', val: 'durov/394', mode: 'post' as const, q: '' },
+                  ].map((s) => (
+                    <Chip
+                      key={s.label}
+                      disabled={tgBusy}
+                      onClick={() => void handleTelegramAction(true, s.val, s.mode, s.q)}
+                    >
+                      {s.label}
+                    </Chip>
+                  ))}
+                </div>
+
+                <Disclosure title="特性与使用说明" icon={<AppIcon icon={InformationCircleIcon} />}>
+                  <ol className="grid grid-cols-1 gap-2 text-xs leading-relaxed text-muted-foreground sm:grid-cols-3">
+                    <li>1. 公开频道免登录直连，自动翻页并完整保留相册、视频、语音、文件、投票与引用回复。</li>
+                    <li>2. 私有频道或邀请链接无法公开预览，可改用「总览 → 推送通道」接入自建 Bot。</li>
+                    <li>3. 若 VPS 无法直连 t.me，可在「凭据 → Telegram」填入出口代理或自建镜像地址。</li>
+                  </ol>
+                </Disclosure>
+              </Section>
+
+              {tgPreview ? (
+                <Section
+                  i={1}
+                  icon={<AppIcon icon={EyeIcon} />}
+                  title={
+                    <span className="flex items-center gap-2">
+                      <span className="truncate">{tgPreview.name || tgInput}</span>
+                      <Pill tone="ok">{(tgPreview.preview_items || []).length} 条</Pill>
+                    </span>
+                  }
+                  subtitle={<span className="font-mono">{tgPreview.resolved_url || tgPreviewUrl}</span>}
+                  action={
+                    tgPreview.preview_items && tgPreview.preview_items.length > 0 ? (
+                      <GlassButton
+                        aria-label="确认订阅 Telegram 并复制"
+                        size="sm"
+                        material="tinted"
+                        className={GLASS.accent}
+                        disabled={tgBusy}
+                        onClick={saveTelegramPreview}
+                      >
+                        确认订阅并复制
+                      </GlassButton>
+                    ) : undefined
+                  }
+                >
+                  {tgPreview.preview_items && tgPreview.preview_items.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      {tgPreview.preview_items.slice(0, 6).map((it, idx) => (
+                        <PreviewCard key={`${it.canonical_url}-${idx}`} item={it} i={idx} />
+                      ))}
+                    </div>
+                  ) : (
+                    <EmptyState
+                      icon={<AppIcon icon={EyeIcon} />}
+                      title="预览没有返回内容"
+                      hint={tgPreview.error || '请确认该频道为公开广播频道且未关闭网页预览。'}
+                    />
+                  )}
+                </Section>
+              ) : (
+                <Panel i={1} padding="sm">
+                  {tgBusy ? (
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      {[0, 1, 2, 3].map((k) => (
+                        <div key={k} className="flex gap-3 rounded-[14px] border border-border p-3">
+                          <div className="flex-1 space-y-2">
+                            <Skeleton className="h-3.5 w-4/5" />
+                            <Skeleton className="h-3 w-full" />
+                            <Skeleton className="h-3 w-2/5" />
+                          </div>
+                          <Skeleton className="size-[68px] shrink-0" />
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <EmptyState
+                      icon={<AppIcon icon={EyeIcon} />}
+                      title="预览频道消息"
+                      hint="输入公开频道 @用户名、搜索词或单条消息链接后点「预览」，最新消息会显示在这里。"
                       className="py-10"
                     />
                   )}
@@ -1193,7 +1637,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
           <Section
             i={1}
             icon={<AppIcon icon={Shield01Icon} />}
-            title={activePlat === 'x' ? '通道就绪度' : '就绪检查'}
+            title={activePlat === 'x' || activePlat === 'telegram' ? '通道就绪度' : '就绪检查'}
             subtitle={`${checksReady} / ${checks.length} 项就绪`}
           >
             <div className="flex items-center gap-4">
@@ -1213,7 +1657,11 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                     ? xPrimaryReady
                       ? '免登录通道在线，可直接订阅；增强通道按需启用。'
                       : '零登录主通道暂不可用，建议在凭据库启用增强通道。'
-                    : `${current.source_count} 个订阅源 · ${current.auth_expired_count > 0 ? `${current.auth_expired_count} 个需重登` : '登录态无异常'}`}
+                    : activePlat === 'telegram'
+                      ? tgPrimaryReady
+                        ? '零登录预览通道在线，输入 @频道名 即可订阅。'
+                        : '预览通道暂时冷却中，可配置代理出口或自建镜像。'
+                      : `${current.source_count} 个订阅源 · ${current.auth_expired_count > 0 ? `${current.auth_expired_count} 个需重登` : '登录态无异常'}`}
                 </p>
               </div>
             </div>
@@ -1278,7 +1726,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
             )}
 
             {meta?.domain &&
-              (current.auth_expired_count > 0 || (!current.has_credential && current.id !== 'x') ? (
+              (current.auth_expired_count > 0 || (!current.has_credential && current.id !== 'x' && current.id !== 'telegram') ? (
                 <GlassButton
                   aria-label="前往凭据库配置"
                   size="md"

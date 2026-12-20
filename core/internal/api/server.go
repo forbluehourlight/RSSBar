@@ -685,7 +685,10 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url is required"})
 		return
 	}
-	if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") && !strings.HasPrefix(in.URL, "wechat://") && !strings.HasPrefix(in.URL, "x://") {
+	lowURL := strings.ToLower(in.URL)
+	if !strings.HasPrefix(lowURL, "http://") && !strings.HasPrefix(lowURL, "https://") &&
+		!strings.HasPrefix(lowURL, "wechat://") && !strings.HasPrefix(lowURL, "x://") &&
+		!strings.HasPrefix(lowURL, "telegram://") && !strings.HasPrefix(lowURL, "tg://") {
 		in.URL = "https://" + in.URL
 	}
 
@@ -1669,7 +1672,8 @@ func (s *Server) handleUpsertCredential(w http.ResponseWriter, r *http.Request) 
 
 func isSocialAdapterURL(rawURL string) bool {
 	low := strings.ToLower(strings.TrimSpace(rawURL))
-	if strings.HasPrefix(low, "wechat://") || strings.HasPrefix(low, "x://") {
+	if strings.HasPrefix(low, "wechat://") || strings.HasPrefix(low, "x://") ||
+		strings.HasPrefix(low, "telegram://") || strings.HasPrefix(low, "tg://") {
 		return true
 	}
 	u, err := url.Parse(low)
@@ -1682,7 +1686,8 @@ func isSocialAdapterURL(rawURL string) bool {
 		strings.HasSuffix(h, "xiaohongshu.com") ||
 		h == "zhihu.com" || h == "www.zhihu.com" || h == "zhuanlan.zhihu.com" ||
 		h == "mp.weixin.qq.com" ||
-		h == "bsky.app" || h == "www.bsky.app"
+		h == "bsky.app" || h == "www.bsky.app" ||
+		h == "t.me" || h == "www.t.me" || h == "telegram.me" || h == "www.telegram.me" || h == "telegram.dog" || h == "www.telegram.dog"
 }
 
 func sourceMatchesPlatform(src db.Source, platID, dom string) bool {
@@ -1695,6 +1700,9 @@ func sourceMatchesPlatform(src db.Source, platID, dom string) bool {
 			return true
 		}
 		if platID == "x" && strings.HasPrefix(low, "x://") {
+			return true
+		}
+		if platID == "telegram" && (strings.HasPrefix(low, "telegram://") || strings.HasPrefix(low, "tg://")) {
 			return true
 		}
 		if !strings.Contains(low, "://") {
@@ -1716,6 +1724,10 @@ func sourceMatchesPlatform(src db.Source, platID, dom string) bool {
 			h == "vxtwitter.com" || h == "fixupx.com") {
 			return true
 		}
+		if platID == "telegram" && (h == "telegram.me" || strings.HasSuffix(h, ".telegram.me") ||
+			h == "telegram.dog" || strings.HasSuffix(h, ".telegram.dog")) {
+			return true
+		}
 		return false
 	}
 	if checkURL(src.URL) || checkURL(src.SiteURL) {
@@ -1723,6 +1735,14 @@ func sourceMatchesPlatform(src db.Source, platID, dom string) bool {
 	}
 	if platID == "wechat_mp" && strings.Contains(strings.ToLower(src.RecipeYAML), "wechat://") {
 		return true
+	}
+	if platID == "telegram" {
+		lowYAML := strings.ToLower(src.RecipeYAML)
+		if strings.Contains(lowYAML, "source: telegram:") ||
+			strings.Contains(lowYAML, "source: 'telegram:") ||
+			strings.Contains(lowYAML, `source: "telegram:`) {
+			return true
+		}
 	}
 	return false
 }
@@ -1746,6 +1766,7 @@ func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	defs := []struct{ id, name, dom string }{
 		{"x", "X (Twitter)", "x.com"},
+		{"telegram", "Telegram", "t.me"},
 		{"xiaohongshu", "小红书", "xiaohongshu.com"},
 		{"zhihu", "知乎", "zhihu.com"},
 		{"wechat_mp", "微信公众号", "mp.weixin.qq.com"},
@@ -1759,6 +1780,11 @@ func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
 			ps.CredentialNote = c.Label
 		} else if d.id == "x" {
 			if c, ok := credMap["twitter.com"]; ok {
+				ps.HasCredential = true
+				ps.CredentialNote = c.Label
+			}
+		} else if d.id == "telegram" {
+			if c, ok := credMap["telegram.me"]; ok {
 				ps.HasCredential = true
 				ps.CredentialNote = c.Label
 			}
@@ -1806,6 +1832,42 @@ func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
 		"browser_enabled":        false,
 		"cached_users":           0,
 	}
+	// Build safe, non-secret Telegram multi-channel readiness snapshot.
+	tgVault := s.sched.ResolveCredentials(r.Context(), "https://t.me")
+	tgVaultBridge := false
+	tgVaultBridgeCount := 0
+	tgVaultProxy := false
+	if tgVault != nil {
+		if tgVault.ProxyURL != "" {
+			tgVaultProxy = true
+		}
+		if tgVault.Headers != nil {
+			rawB := strings.TrimSpace(tgVault.Headers["X-Telegram-Bridge-URL"])
+			if rawB != "" {
+				tgVaultBridge = true
+				seenB := map[string]bool{}
+				for _, part := range strings.FieldsFunc(rawB, func(r rune) bool { return r == ',' || r == ';' || r == ' ' || r == '\n' || r == '\t' }) {
+					p := strings.TrimRight(part, "/")
+					lowP := strings.ToLower(p)
+					if (strings.HasPrefix(lowP, "http://") || strings.HasPrefix(lowP, "https://")) && !seenB[lowP] {
+						seenB[lowP] = true
+						tgVaultBridgeCount++
+					}
+				}
+			}
+		}
+	}
+	tgChannels := map[string]any{
+		"zero_login_ready":  true,
+		"web_preview_ready": true,
+		"embed_ready":       true,
+		"bridge_ready":      tgVaultBridge,
+		"proxy_ready":       tgVaultProxy || s.cfg.DefaultProxy != "",
+	}
+	if tgVaultBridgeCount > 0 {
+		tgChannels["bridge_count"] = tgVaultBridgeCount
+	}
+
 	if s.worker != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
@@ -1849,12 +1911,33 @@ func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
 					xChannels["cooldowns"] = v
 				}
 			}
+			if rawTG, ok := wh.Extra["telegram_channels"].(map[string]any); ok {
+				if v, ok := rawTG["zero_login_ready"].(bool); ok {
+					tgChannels["zero_login_ready"] = v
+				}
+				if v, ok := rawTG["web_preview_ready"].(bool); ok {
+					tgChannels["web_preview_ready"] = v
+				}
+				if v, ok := rawTG["embed_ready"].(bool); ok {
+					tgChannels["embed_ready"] = v
+				}
+				if v, ok := rawTG["bridge_count"].(float64); ok && v > 0 {
+					tgChannels["bridge_ready"] = true
+					if tgVaultBridgeCount == 0 {
+						tgChannels["bridge_count"] = int(v)
+					}
+				}
+				if v, ok := rawTG["cooldowns"]; ok {
+					tgChannels["cooldowns"] = v
+				}
+			}
 		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"platforms":             out,
 		"x_channels":            xChannels,
+		"telegram_channels":     tgChannels,
 		"default_proxy_set":     s.cfg.DefaultProxy != "",
 		"alert_webhook_enabled": s.cfg.AlertWebhookURL != "",
 	})

@@ -115,6 +115,7 @@ services:
       X_GRAPHQL_QUERY_IDS: ${X_GRAPHQL_QUERY_IDS:-}
       X_GRAPHQL_MANIFEST_URL: ${X_GRAPHQL_MANIFEST_URL:-}
       X_HYDRATE_LIMIT: ${X_HYDRATE_LIMIT:-8}
+      TELEGRAM_BRIDGE_URL: ${TELEGRAM_BRIDGE_URL:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
       interval: 30s
@@ -160,6 +161,7 @@ services:
       X_GRAPHQL_QUERY_IDS: ${X_GRAPHQL_QUERY_IDS:-}
       X_GRAPHQL_MANIFEST_URL: ${X_GRAPHQL_MANIFEST_URL:-}
       X_HYDRATE_LIMIT: ${X_HYDRATE_LIMIT:-8}
+      TELEGRAM_BRIDGE_URL: ${TELEGRAM_BRIDGE_URL:-}
     depends_on:
       - lightpanda
 

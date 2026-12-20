@@ -59,7 +59,7 @@ import type { Source, Translator } from '@/lib/types'
 
 type SourceFilter = 'all' | 'ok' | 'attention' | 'imported' | 'optimized' | 'special'
 
-const OPTIMIZED_RE = /(x\.com|twitter\.com|wechat:\/\/|mp\.weixin\.qq\.com|xiaohongshu\.com|zhihu\.com|bsky\.app)/i
+const OPTIMIZED_RE = /(x\.com|twitter\.com|telegram\.me|telegram\.dog|telegram:\/\/|tg:\/\/|\/\/(?:www\.)?t\.me(?:\/|$)|wechat:\/\/|mp\.weixin\.qq\.com|xiaohongshu\.com|zhihu\.com|bsky\.app)/i
 
 const FILTERS: { value: SourceFilter; label: string }[] = [
   { value: 'all', label: '全部' },

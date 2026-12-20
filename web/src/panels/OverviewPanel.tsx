@@ -165,6 +165,7 @@ const DISCOVER_SAMPLES = [
   { label: 'HF 论文', url: 'https://huggingface.co/papers' },
   { label: '阮一峰博客', url: 'https://www.ruanyifeng.com/blog/' },
   { label: 'X · @op7418', url: 'https://x.com/op7418' },
+  { label: 'TG · @durov', url: 'https://t.me/s/durov' },
   { label: 'Bluesky', url: 'https://bsky.app/profile/bsky.app' },
 ]
 

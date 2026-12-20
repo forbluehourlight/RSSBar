@@ -477,8 +477,8 @@ func TestPanelHTTPSOnlyAndProxySecretEnforcement(t *testing.T) {
 	reqSocial.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
 	rrSocial := httptest.NewRecorder()
 	handler.ServeHTTP(rrSocial, reqSocial)
-	if rrSocial.Code != http.StatusOK || !strings.Contains(rrSocial.Body.String(), `"x_channels"`) {
-		t.Fatalf("expected 200 with x_channels on /api/v1/social/status, got %d (%s)", rrSocial.Code, rrSocial.Body.String())
+	if rrSocial.Code != http.StatusOK || !strings.Contains(rrSocial.Body.String(), `"x_channels"`) || !strings.Contains(rrSocial.Body.String(), `"telegram_channels"`) || !strings.Contains(rrSocial.Body.String(), `"id":"telegram"`) {
+		t.Fatalf("expected 200 with x_channels and telegram_channels on /api/v1/social/status, got %d (%s)", rrSocial.Code, rrSocial.Body.String())
 	}
 
 	reqStats := httptest.NewRequest("GET", "https://rss.secure-example.org/api/v1/stats", nil)
