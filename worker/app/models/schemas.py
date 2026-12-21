@@ -95,6 +95,8 @@ class HealResponse(BaseModel):
 
 class FullTextRequest(BaseModel):
     url: str = Field(..., max_length=4096)
+    # Subscription site URL: BYOC credentials are only attached to same-site article URLs.
+    source_url: str = Field(default="", max_length=4096)
     credentials: Optional[CredentialPayload] = None
     proxy_url: str = Field(default="", max_length=1024)
 
@@ -113,6 +115,8 @@ class FullTextResponse(BaseModel):
 
 class BatchFullTextRequest(BaseModel):
     urls: list[str] = Field(..., max_length=15)
+    # Subscription site URL: BYOC credentials are only attached to same-site article URLs.
+    source_url: str = Field(default="", max_length=4096)
     credentials: Optional[CredentialPayload] = None
     proxy_url: str = Field(default="", max_length=1024)
     max_concurrency: int = 5

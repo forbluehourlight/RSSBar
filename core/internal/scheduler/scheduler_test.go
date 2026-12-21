@@ -15,6 +15,7 @@ import (
 	"github.com/forbluehourlight/RSSBar/core/internal/db"
 	"github.com/forbluehourlight/RSSBar/core/internal/ingest"
 	"github.com/forbluehourlight/RSSBar/core/internal/notify"
+	"github.com/forbluehourlight/RSSBar/core/internal/recipe"
 	"github.com/forbluehourlight/RSSBar/core/internal/workerclient"
 )
 
@@ -460,5 +461,48 @@ func TestTransientL0ErrorDoesNotPermanentlyLockToL1(t *testing.T) {
 	out2 := sched.FetchSource(context.Background(), after1)
 	if out2.Status != "ok" || out2.Level != "L0" {
 		t.Fatalf("expected recovery directly on L0, got %+v", out2)
+	}
+}
+
+func TestGenericHealGuardsAndCooldown(t *testing.T) {
+	social := &recipe.Recipe{Extract: recipe.ExtractSpec{Strategy: "social_adapter"}}
+	native := &recipe.Recipe{Extract: recipe.ExtractSpec{Strategy: "native_feed"}}
+	css := &recipe.Recipe{Extract: recipe.ExtractSpec{Strategy: "css"}}
+	if IsHealableRecipe("https://x.com/elonmusk", social) {
+		t.Fatal("social_adapter recipes must never be replaced by generic self-heal")
+	}
+	if IsHealableRecipe("https://example.com/feed.xml", native) {
+		t.Fatal("native_feed recipes must never be replaced by generic self-heal")
+	}
+	if IsHealableRecipe("wechat://biz/abc", css) || IsHealableRecipe("x://search/golang", nil) {
+		t.Fatal("pseudo-URL sources must never be healed")
+	}
+	if !IsHealableRecipe("https://example.com/news", css) {
+		t.Fatal("ordinary DOM recipes should remain healable")
+	}
+
+	s := &Scheduler{}
+	if !s.claimHealAttempt("src-1") {
+		t.Fatal("first heal attempt should be allowed")
+	}
+	if s.claimHealAttempt("src-1") {
+		t.Fatal("second heal attempt within the cooldown must be rejected")
+	}
+	if !s.claimHealAttempt("src-2") {
+		t.Fatal("cooldown must be per source")
+	}
+}
+
+func TestPseudoURLDomainMapping(t *testing.T) {
+	cases := map[string]string{
+		"x://user/golang":     "x.com",
+		"wechat://biz/abc":    "mp.weixin.qq.com",
+		"tg://channel/durov":  "t.me",
+		"https://Example.com": "example.com",
+	}
+	for in, want := range cases {
+		if got := rateLimitKey(in); got != want {
+			t.Fatalf("rateLimitKey(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

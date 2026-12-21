@@ -734,6 +734,32 @@ func CleanItemsImagesStatic(items []db.Item, p *Proxy) []db.Item {
 // CleanItemsImages inspects item images (static placeholder + batch duplicates + optional bounded live HTTP probe)
 // and automatically strips unreachable, broken, non-image, tiny, or blank placeholder images so readers never display empty boxes.
 func (p *Proxy) CleanItemsImages(ctx context.Context, items []db.Item, liveProbe bool) ([]db.Item, int) {
+	return p.cleanItemsImagesSeeded(ctx, items, liveProbe, nil)
+}
+
+// CleanSubsetImages validates and strips images ONLY on subset (typically the not-yet-stored items of a poll)
+// while still detecting batch-duplicate placeholder images (site logos reused on every entry) across the
+// full upstream batch, so steady-state polls of unchanged feeds trigger zero live image probes.
+func (p *Proxy) CleanSubsetImages(ctx context.Context, batch, subset []db.Item, liveProbe bool) ([]db.Item, int) {
+	return p.cleanItemsImagesSeeded(ctx, subset, liveProbe, detectBatchDuplicateImages(batch))
+}
+
+// CleanSubsetImagesStatic is the zero-network counterpart of CleanSubsetImages (no media proxy configured).
+func CleanSubsetImagesStatic(batch, subset []db.Item) []db.Item {
+	if len(subset) == 0 {
+		return subset
+	}
+	badURLs := detectBatchDuplicateImages(subset)
+	for k := range detectBatchDuplicateImages(batch) {
+		badURLs[k] = true
+	}
+	out := make([]db.Item, len(subset))
+	copy(out, subset)
+	applyBadImageStrip(out, badURLs, false)
+	return out
+}
+
+func (p *Proxy) cleanItemsImagesSeeded(ctx context.Context, items []db.Item, liveProbe bool, seedBad map[string]bool) ([]db.Item, int) {
 	if len(items) == 0 {
 		return items, 0
 	}
@@ -741,6 +767,9 @@ func (p *Proxy) CleanItemsImages(ctx context.Context, items []db.Item, liveProbe
 	copy(out, items)
 
 	badURLs := detectBatchDuplicateImages(out)
+	for k := range seedBad {
+		badURLs[k] = true
+	}
 
 	type probeTarget struct {
 		url     string

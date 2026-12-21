@@ -107,6 +107,24 @@ def extract_initial_state_from_html(html: str) -> Any:
     """Extracts window.__INITIAL_STATE__ = {...} from SSR HTML (Xiaohongshu / Zhihu / Vue SSR)."""
     if not html:
         return None
+    start_m = re.search(r"window\.__INITIAL_STATE__\s*=\s*(?=\{)", html)
+    if start_m:
+        # Take the whole script body up to </script>: a lazy `{.*?};` match truncates at the first `};`
+        # that appears INSIDE a JSON string value (titles, descriptions), yielding None.
+        end = html.find("</script>", start_m.end())
+        blob = html[start_m.end(): end if end >= 0 else len(html)].strip()
+        blob = blob.rstrip(";").rstrip()
+        parsed = sanitize_js_initial_state(blob)
+        if parsed is not None:
+            return parsed
+        # Trailing statements after the object (`...};window.foo=1`): decode just the leading JSON value.
+        cleaned = re.sub(r'(?<=[:\[,\s])undefined(?=[,\]\}\s])', "null", blob)
+        cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+        try:
+            obj, _end = json.JSONDecoder().raw_decode(cleaned)
+            return obj
+        except Exception:
+            pass
     m = re.search(r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*(?:;|</script>)", html, re.S)
     if not m:
         return None

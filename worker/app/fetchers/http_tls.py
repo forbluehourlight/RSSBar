@@ -217,6 +217,24 @@ class FetchedPage:
     needs_js: bool = False
 
 
+_LENIENT_SINGLE_BYTE = {"latin-1", "latin1", "iso-8859-1", "iso8859-1", "ascii", "us-ascii", "cp1252", "windows-1252"}
+
+
+def _is_lenient_single_byte(enc: str) -> bool:
+    return (enc or "").strip().lower().replace("_", "-") in _LENIENT_SINGLE_BYTE
+
+
+def _is_valid_utf8_with_multibyte(raw: bytes) -> bool:
+    """True when raw contains non-ASCII bytes that form valid UTF-8 (a strong signal of a mislabeled charset)."""
+    if raw.isascii():
+        return False
+    try:
+        raw.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
 def decode_response_bytes(raw: bytes, content_type: str = "") -> str:
     """
     Accurately decodes raw HTTP bytes into UTF-8 text without mojibake:
@@ -235,6 +253,9 @@ def decode_response_bytes(raw: bytes, content_type: str = "") -> str:
     m_ct = CT_CHARSET_RE.search(content_type or "")
     if m_ct:
         enc = _normalize_encoding_name(m_ct.group(1))
+        if _is_lenient_single_byte(enc) and _is_valid_utf8_with_multibyte(raw):
+            # latin-1/ascii can decode ANY byte string, so a mislabeled UTF-8 page would silently become mojibake.
+            return raw.decode("utf-8")
         try:
             return raw.decode(enc)
         except Exception:
@@ -246,6 +267,8 @@ def decode_response_bytes(raw: bytes, content_type: str = "") -> str:
         m = pat.search(head)
         if m:
             enc = _normalize_encoding_name(m.group(1).decode("ascii", errors="ignore"))
+            if _is_lenient_single_byte(enc) and _is_valid_utf8_with_multibyte(raw):
+                return raw.decode("utf-8")
             try:
                 return raw.decode(enc)
             except Exception:
@@ -468,6 +491,7 @@ async def fetch_l1_tls(
     last_modified: str = "",
     proxy_url: str = "",
     timeout: float = 20.0,
+    max_attempts: int = 3,
 ) -> FetchedPage:
     """
     L1 Browser TLS/HTTP2 fingerprint impersonation fetcher with:
@@ -488,8 +512,15 @@ async def fetch_l1_tls(
     if last_modified:
         req_headers["If-Modified-Since"] = last_modified
 
-    max_attempts = 3
+    max_attempts = max(1, int(max_attempts or 1))
     curl_failed_hard = False
+    # Hard wall-clock budget for the WHOLE call (all retries, redirect hops, and the httpx fallback) so a
+    # black-holed upstream costs ~1.5x `timeout` instead of 3 full curl attempts + httpx (> 4x timeout).
+    loop = asyncio.get_running_loop()
+    hard_deadline = loop.time() + max(timeout * 1.5, timeout + 2.0)
+
+    def _remaining() -> float:
+        return hard_deadline - loop.time()
 
     if HAS_CURL_CFFI and CurlAsyncSession is not None:
         profiles = [tls_profile or "chrome124", "safari17_0", "chrome124"]
@@ -497,13 +528,22 @@ async def fetch_l1_tls(
 
         for attempt in range(1, max_attempts + 1):
             prof = profiles[min(attempt - 1, len(profiles) - 1)]
+            rem = _remaining()
+            if rem < 1.0:
+                if last_page is not None:
+                    return last_page
+                curl_failed_hard = True
+                break
             try:
-                final_u, status_code, resp_headers, raw_bytes = await _fetch_curl_with_safe_redirects(
-                    url,
-                    prof=prof,
-                    req_headers=req_headers,
-                    proxy_url=proxy_url,
-                    timeout=timeout,
+                final_u, status_code, resp_headers, raw_bytes = await asyncio.wait_for(
+                    _fetch_curl_with_safe_redirects(
+                        url,
+                        prof=prof,
+                        req_headers=req_headers,
+                        proxy_url=proxy_url,
+                        timeout=min(timeout, rem),
+                    ),
+                    timeout=rem,
                 )
                 ct = {k.lower(): v for k, v in resp_headers.items()}.get("content-type", "")
                 if len(raw_bytes) > 65536:
@@ -523,15 +563,18 @@ async def fetch_l1_tls(
                     return page
                 if attempt < max_attempts:
                     delay = _retry_delay_from_headers(resp_headers, attempt)
-                    if delay is None:
+                    if delay is None or delay > _remaining() - 1.0:
                         return page
                     await asyncio.sleep(delay)
             except ValueError:
                 # SSRF block, size cap, or disallowed MIME: fail immediately without retrying!
                 raise
             except Exception as exc:
-                logger.warning("curl_cffi attempt %d/%d failed for %s (%s)", attempt, max_attempts, redact_url_secrets(url), exc)
-                if attempt < max_attempts:
+                logger.warning(
+                    "curl_cffi attempt %d/%d failed for %s (%s)",
+                    attempt, max_attempts, redact_url_secrets(url), exc or type(exc).__name__,
+                )
+                if attempt < max_attempts and _remaining() > 1.6 + 0.6 * attempt:
                     await asyncio.sleep(0.6 * attempt)
                 elif last_page is not None:
                     return last_page
@@ -548,12 +591,18 @@ async def fetch_l1_tls(
     }
     httpx_attempts = 1 if curl_failed_hard else max_attempts
     for attempt in range(1, httpx_attempts + 1):
+        rem = _remaining()
+        if rem < 1.0:
+            raise TimeoutError(f"L1 fetch timeout: {timeout:.0f}s budget exhausted for {redact_url_secrets(url)}")
         try:
-            final_u, status_code, resp_headers, raw_bytes = await _fetch_httpx_with_safe_redirects(
-                url,
-                req_headers=httpx_headers,
-                proxy_url=proxy_url,
-                timeout=timeout,
+            final_u, status_code, resp_headers, raw_bytes = await asyncio.wait_for(
+                _fetch_httpx_with_safe_redirects(
+                    url,
+                    req_headers=httpx_headers,
+                    proxy_url=proxy_url,
+                    timeout=min(timeout, rem),
+                ),
+                timeout=rem,
             )
             ct = {k.lower(): v for k, v in resp_headers.items()}.get("content-type", "")
             if len(raw_bytes) > 65536:
@@ -571,13 +620,16 @@ async def fetch_l1_tls(
             if page.status_code not in TRANSIENT_STATUSES or attempt == httpx_attempts:
                 return page
             delay = _retry_delay_from_headers(resp_headers, attempt)
-            if delay is None:
+            if delay is None or delay > _remaining() - 1.0:
                 return page
             await asyncio.sleep(delay)
         except ValueError:
             raise
+        except asyncio.TimeoutError as exc:
+            if attempt == httpx_attempts or _remaining() < 1.0:
+                raise TimeoutError(f"L1 fetch timeout after {timeout:.0f}s for {redact_url_secrets(url)}") from exc
         except Exception:
-            if attempt == httpx_attempts:
+            if attempt == httpx_attempts or _remaining() < 1.6 + 0.6 * attempt:
                 raise
             await asyncio.sleep(0.6 * attempt)
 

@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -152,6 +154,11 @@ func (s *Server) spawnBG(fn func(ctx context.Context)) {
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[api][PANIC] background task: %v\n%s", rec, debug.Stack())
+			}
+		}()
 		fn(s.bgCtx)
 	}()
 }
@@ -1016,7 +1023,8 @@ func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 		// Trigger immediate tracked background fetch.
 		srcCopy := *src
 		s.spawnBG(func(bgCtx context.Context) {
-			ctx, cancel := context.WithTimeout(bgCtx, s.cfg.WorkerTimeout+10*time.Second)
+			// FetchSource bounds each phase itself; this outer cap only covers the domain wait + optional heal.
+			ctx, cancel := context.WithTimeout(bgCtx, 3*(s.cfg.WorkerTimeout+15*time.Second))
 			defer cancel()
 			s.sched.FetchSource(ctx, &srcCopy)
 		})
@@ -1405,6 +1413,10 @@ func (s *Server) handleTriggerFetch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
 		return
 	}
+	if s.sched == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scheduler unavailable"})
+		return
+	}
 	out := s.sched.FetchSource(r.Context(), src)
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1415,8 +1427,14 @@ func (s *Server) handleTriggerHeal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
 		return
 	}
-	if s.worker == nil {
+	if s.worker == nil || s.sched == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker unavailable"})
+		return
+	}
+	// A generic DOM heal would silently replace a native feed or a dedicated social adapter recipe.
+	parsedRec, _ := recipe.ParseYAML(src.RecipeYAML)
+	if !scheduler.IsHealableRecipe(src.URL, parsedRec) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "该订阅源使用原生 RSS 或平台专用适配器，不支持通用 AI 自愈；请在订阅详情中检查凭据或重新抓取"})
 		return
 	}
 	creds := s.sched.ResolveCredentials(r.Context(), src.URL)

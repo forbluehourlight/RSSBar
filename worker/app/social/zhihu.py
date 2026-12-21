@@ -119,7 +119,11 @@ async def _fetch_zhihu_user(
                 notes=[f"Extracted {len(items)} items from Zhihu SSR #js-initialData"],
             )
 
-    return _zhihu_auth_expired_result(f"https://www.zhihu.com/people/{url_token}", has_byoc)
+    return _zhihu_fetch_failed_result(
+        f"https://www.zhihu.com/people/{url_token}",
+        has_byoc,
+        f"API HTTP {page.status_code}, SSR HTTP {ssr_page.status_code}",
+    )
 
 
 async def _fetch_zhihu_hot(
@@ -151,17 +155,38 @@ async def _fetch_zhihu_hot(
                 items=ssr_items,
                 notes=[f"Extracted {len(ssr_items)} items from Zhihu Hot SSR #js-initialData"],
             )
-    return _zhihu_auth_expired_result("https://www.zhihu.com/hot", has_byoc)
+    return _zhihu_fetch_failed_result(
+        "https://www.zhihu.com/hot",
+        has_byoc,
+        f"API HTTP {page.status_code}, SSR HTTP {ssr_page.status_code}",
+    )
 
 
 def _is_zhihu_auth_error(status_code: int, json_data: Any) -> bool:
-    if status_code in (401, 403):
+    """Only unambiguous session rejections count: 40362/40352 and bare 403s are risk-control / captcha
+    throttling, which must not pause the subscription as `auth_expired` (the control plane stops polling)."""
+    if status_code == 401:
         return True
     if isinstance(json_data, dict) and isinstance(json_data.get("error"), dict):
         code = json_data["error"].get("code")
-        if code in (10002, 40362, 40352, 401):
+        if code in (10002, 401):
             return True
     return False
+
+
+def _zhihu_fetch_failed_result(site_url: str, has_byoc: bool, detail: str) -> SocialFetchResult:
+    """Zero items without an explicit auth rejection: report a normal, retryable error (never auth_expired)."""
+    hint = (
+        "可能触发了知乎风控/验证码、页面结构变化或目标不存在，稍后将自动重试"
+        if has_byoc
+        else "知乎部分接口受登录墙限制：可在浏览器登录 zhihu.com 后用 Edge Companion 扩展同步 z_c0 Cookie 到凭据保险箱"
+    )
+    return SocialFetchResult(
+        platform="zhihu",
+        level_used="L1",
+        site_url=site_url,
+        error=f"知乎未获取到内容（{detail}）：{hint}。",
+    )
 
 
 def _zhihu_auth_expired_result(site_url: str, has_byoc: bool) -> SocialFetchResult:

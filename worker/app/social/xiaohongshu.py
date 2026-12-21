@@ -50,9 +50,20 @@ async def fetch_xiaohongshu(
         xhr_pat = r"/api/sns/web/v1/user_posted"
 
     # Layer 1: Fast L1 TLS SSR `window.__INITIAL_STATE__` (works cleanly on 1C1G lite VPS!)
+    l1_note = ""
     if target.target_type != "search":
-        page = await fetch_l1_tls(page_url, cookies=cookies, headers=req_headers, proxy_url=eff_proxy)
-        if page.status_code < 400 and page.html:
+        try:
+            page = await fetch_l1_tls(page_url, cookies=cookies, headers=req_headers, proxy_url=eff_proxy, timeout=15.0, max_attempts=2)
+        except ValueError:
+            raise
+        except Exception as exc:
+            # Network hiccup on L1 must not skip the L3 fallback below.
+            logger.warning("Xiaohongshu L1 fetch failed: %s", exc)
+            l1_note = f"L1: {type(exc).__name__}: {exc}"
+            page = None
+        if page is not None and page.status_code >= 400:
+            l1_note = f"L1: HTTP {page.status_code}"
+        if page is not None and page.status_code < 400 and page.html:
             if _looks_like_xhs_login_wall(page.html, page.final_url):
                 if has_byoc or not settings.browser_enabled:
                     return SocialFetchResult(
@@ -124,16 +135,23 @@ async def fetch_xiaohongshu(
         except Exception as exc:
             logger.warning("Xiaohongshu L3 fetch failed: %s", exc)
 
+    # Reaching here is NOT proof of an expired session (search needs L3 on lite, 461/5xx, empty profile, parse
+    # drift, L3 timeout...). Only an explicit login wall / -100/-101 above flags auth_expired, because the
+    # control plane pauses auth_expired sources until the user re-syncs cookies.
+    if target.target_type == "search" and not settings.browser_enabled:
+        err = "小红书关键词搜索依赖 L3 浏览器渲染：请切换至 standard/stealth 档位，或使用浏览器伴侣扩展模式 B 边缘采集推送。"
+    elif has_byoc:
+        err = "小红书已配置凭据但本次未能提取笔记（可能是机房 IP 风控、页面结构变化或登录态失效），建议搭配住宅出口或 L5 边缘扩展，必要时同步最新 Cookie。"
+    else:
+        err = "小红书需登录态：请在浏览器登录 xiaohongshu.com 后用 Edge Companion 扩展一键同步 Cookie，或直接使用扩展模式 B 边缘采集推送。"
+    if l1_note:
+        err = f"{err}（诊断：{l1_note}）"
     return SocialFetchResult(
         platform="xiaohongshu",
         level_used="L1",
         site_url=page_url,
-        auth_expired=has_byoc,
-        error=(
-            "SESSION_EXPIRED: 小红书已配置凭据但未能提取笔记（可能登录态失效或机房 IP 受限），建议同步最新 Cookie 并搭配 Tailscale 住宅出口或 L5 边缘扩展。"
-            if has_byoc
-            else "小红书需登录态：请在浏览器登录 xiaohongshu.com 后用 Edge Companion 扩展一键同步 Cookie，或直接使用扩展模式 B 边缘采集推送。"
-        ),
+        auth_expired=False,
+        error=err,
     )
 
 

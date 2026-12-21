@@ -204,6 +204,27 @@ def same_origin(url_a: str, url_b: str) -> bool:
     return ha == hb and port_a == port_b
 
 
+# Common multi-label public suffixes (and shared-hosting suffixes) where the last two labels are NOT one site.
+_MULTI_LABEL_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+    "com.hk", "com.tw", "org.tw", "idv.tw", "com.sg", "com.my",
+    "co.jp", "ne.jp", "or.jp", "co.kr", "or.kr",
+    "com.au", "net.au", "org.au", "co.nz", "co.in", "co.id", "co.th",
+    "com.br", "com.mx", "com.ar", "com.tr", "co.za",
+    "github.io", "gitlab.io", "pages.dev", "netlify.app", "vercel.app",
+    "herokuapp.com", "blogspot.com", "wordpress.com", "substack.com", "medium.com",
+    "appspot.com", "web.app", "firebaseapp.com", "cloudfront.net", "azurewebsites.net",
+}
+
+
+def _registrable_domain(host: str) -> str:
+    labels = host.split(".")
+    if len(labels) >= 3 and ".".join(labels[-2:]) in _MULTI_LABEL_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
 def same_site_domain(url_a: str, url_b: str) -> bool:
     ha = (urlparse(url_a or "").hostname or "").lower().rstrip(".")
     hb = (urlparse(url_b or "").hostname or "").lower().rstrip(".")
@@ -211,11 +232,9 @@ def same_site_domain(url_a: str, url_b: str) -> bool:
         return False
     if ha == hb:
         return True
-    pa = ha.split(".")
-    pb = hb.split(".")
-    if len(pa) >= 2 and len(pb) >= 2:
-        return pa[-2:] == pb[-2:]
-    return False
+    if len(ha.split(".")) < 2 or len(hb.split(".")) < 2:
+        return False
+    return _registrable_domain(ha) == _registrable_domain(hb)
 
 
 def strip_sensitive_headers(headers: Optional[dict[str, str]]) -> dict[str, str]:

@@ -244,7 +244,26 @@ def execute_recipe(page: FetchedPage, recipe_dict: dict[str, Any]) -> tuple[list
     """
     Executes a declarative Recipe against a FetchedPage.
     Returns (items, adaptive_relocated, possibly_updated_recipe_dict).
+
+    Never raises: a malformed recipe (bad regex in `source`, non-mapping sections, invalid max_items...)
+    yields zero items so the control plane records a layout-class failure and may self-heal, instead of
+    the worker answering HTTP 500 (which is classified as transient and would never heal).
     """
+    try:
+        return _execute_recipe_unsafe(page, recipe_dict)
+    except Exception as exc:  # pragma: no cover - defensive guard, exercised via tests
+        logger.warning("execute_recipe failed (strategy=%r): %s", _safe_strategy(recipe_dict), exc, exc_info=True)
+        return [], False, recipe_dict if isinstance(recipe_dict, dict) else {}
+
+
+def _safe_strategy(recipe_dict: Any) -> str:
+    try:
+        return str((recipe_dict.get("extract") or {}).get("strategy") or "")
+    except Exception:
+        return ""
+
+
+def _execute_recipe_unsafe(page: FetchedPage, recipe_dict: dict[str, Any]) -> tuple[list[WorkerItem], bool, dict[str, Any]]:
     extract = recipe_dict.get("extract") or {}
     enrich = recipe_dict.get("enrich") or {}
     strategy = extract.get("strategy", "adaptive_dom")
@@ -351,6 +370,7 @@ def _extract_json_strategy(
 def _extract_adaptive_dom(
     page: FetchedPage, recipe_dict: dict[str, Any], base_url: str, max_items: int
 ) -> tuple[list[WorkerItem], bool, dict[str, Any]]:
+    original_recipe = recipe_dict
     extract = recipe_dict.get("extract") or {}
     item_sel = extract.get("item_selector", "")
     fields = extract.get("fields") or {}
@@ -439,7 +459,38 @@ def _extract_adaptive_dom(
         )
         if len(out) >= max_items:
             break
+    if relocated and not _relocated_items_plausible(out, fingerprints.get("__item__")):
+        # e.g. an empty-state page whose nav menu ("首页 / 关于我们") structurally resembles the old list:
+        # never hand back (and let the control plane persist) a recipe that now scrapes navigation links.
+        logger.info("Adaptive relocation rejected: %d low-quality items look like navigation, not articles", len(out))
+        return [], False, original_recipe
     return out, relocated, recipe_dict
+
+
+def _relocated_items_plausible(items: list[WorkerItem], item_fp: Any) -> bool:
+    """Quality gate for structurally relocated item groups before the new selector may be persisted."""
+    if len(items) < 2:
+        return False
+    with_link = sum(1 for it in items if it.canonical_url)
+    if with_link < max(2, (len(items) * 6 + 9) // 10):
+        return False
+    title_lens = sorted(len(it.title) for it in items)
+    median_len = title_lens[len(title_lens) // 2]
+    # Article headlines (even CJK ones) are rarely <= 5 characters; menu entries almost always are.
+    if median_len <= 5:
+        return False
+    links = {it.canonical_url.rstrip("/").lower() for it in items if it.canonical_url}
+    if len(links) < max(2, with_link // 2):
+        return False
+    expected = 0
+    if isinstance(item_fp, dict):
+        try:
+            expected = int(item_fp.get("sibling_count") or 0)
+        except (TypeError, ValueError):
+            expected = 0
+    if expected >= 6 and len(items) * 4 < expected:
+        return False
+    return True
 
 
 _BG_URL_RE = re.compile(r"""url\(\s*['"]?([^'")\s]+)['"]?\s*\)""", re.I)
@@ -719,6 +770,9 @@ _BARE_AMP_RE = re.compile(r"&(?!#?\w+;)")
 _CST_TZ = timezone(timedelta(hours=8))
 
 
+_XML_DECL_ENCODING_RE = re.compile(r"""^(<\?xml[^>]*?)\s+encoding\s*=\s*["'][^"']*["']""", re.I)
+
+
 def _parse_xml_tolerant(raw_xml: str) -> Any:
     """
     Fault-tolerant, XXE-safe XML parser via lxml (recover=True, resolve_entities=False, no_network=True).
@@ -732,6 +786,9 @@ def _parse_xml_tolerant(raw_xml: str) -> Any:
     for idx in range(0, len(parts), 2):
         parts[idx] = _BARE_AMP_RE.sub("&amp;", parts[idx])
     cleaned = "".join(parts)
+    # The body is already decoded to str; drop any declared non-UTF-8 encoding (e.g. gb2312/gbk/big5) so lxml
+    # does not re-decode our UTF-8 bytes with the declared codec and produce mojibake titles.
+    cleaned = _XML_DECL_ENCODING_RE.sub(r"\1", cleaned, count=1)
     parser = LET.XMLParser(recover=True, resolve_entities=False, no_network=True, huge_tree=False)
     try:
         return LET.fromstring(cleaned.encode("utf-8"), parser=parser)

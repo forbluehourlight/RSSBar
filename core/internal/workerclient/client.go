@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -160,7 +161,9 @@ type HealResponse struct {
 
 // FullTextRequest extracts clean article body HTML/text via Trafilatura / Readability.
 type FullTextRequest struct {
-	URL         string                `json:"url"`
+	URL string `json:"url"`
+	// SourceURL is the subscription's own site; the worker only attaches Credentials to same-site article URLs.
+	SourceURL   string                `json:"source_url,omitempty"`
 	Credentials *db.CredentialPayload `json:"credentials,omitempty"`
 	ProxyURL    string                `json:"proxy_url,omitempty"`
 }
@@ -178,7 +181,9 @@ type FullTextResponse struct {
 }
 
 type BatchFullTextRequest struct {
-	URLs           []string              `json:"urls"`
+	URLs []string `json:"urls"`
+	// SourceURL is the subscription's own site; the worker only attaches Credentials to same-site article URLs.
+	SourceURL      string                `json:"source_url,omitempty"`
 	Credentials    *db.CredentialPayload `json:"credentials,omitempty"`
 	ProxyURL       string                `json:"proxy_url,omitempty"`
 	MaxConcurrency int                   `json:"max_concurrency,omitempty"`
@@ -286,6 +291,11 @@ func (c *Client) postJSON(ctx context.Context, path string, in any, out any) err
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
+	// Tell the worker how long we will wait so it can finish (or return partial results) before we give up,
+	// instead of leaving orphaned upstream/browser work running after this call times out.
+	if budget := c.callBudget(ctx); budget > 0 {
+		req.Header.Set(BudgetHeader, strconv.FormatInt(budget.Milliseconds(), 10))
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("worker call %s: %w", path, err)
@@ -299,6 +309,19 @@ func (c *Client) postJSON(ctx context.Context, path string, in any, out any) err
 		return fmt.Errorf("worker %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return json.Unmarshal(body, out)
+}
+
+// BudgetHeader carries the caller's remaining wait budget (milliseconds) to the worker.
+const BudgetHeader = "X-RSSBar-Budget-Ms"
+
+func (c *Client) callBudget(ctx context.Context) time.Duration {
+	budget := c.httpClient.Timeout
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); budget <= 0 || rem < budget {
+			budget = rem
+		}
+	}
+	return budget
 }
 
 func (c *Client) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {

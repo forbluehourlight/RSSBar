@@ -222,14 +222,20 @@ def parse_wechat_appmsgpublish(data: dict[str, Any], max_items: int = 15) -> lis
 def parse_wechat_appmsg_list(rows: list[dict[str, Any]], max_items: int = 15) -> list[WorkerItem]:
     items: list[WorkerItem] = []
     for msg in rows:
+        if not isinstance(msg, dict):
+            continue
         title = str(msg.get("title") or "").strip()
         link = str(msg.get("link") or "").strip()
         if not title or not link:
             continue
+        # appmsg historically returns plain-http links: upgrade so full-text fetches never travel in cleartext.
+        if link.lower().startswith("http://"):
+            link = "https://" + link[7:]
         digest = str(msg.get("digest") or "").strip()
         cover = str(msg.get("cover") or "").strip()
         author = str(msg.get("author_name") or "").strip()
-        ts = str(msg.get("update_time") or msg.get("create_time") or "")
+        # create_time is the publication time; update_time moves on every edit.
+        ts = str(msg.get("create_time") or msg.get("update_time") or "")
         body = f"<p>{escape(digest)}</p>" if digest else ""
         if cover:
             body = f'<p><img src="{escape(cover, quote=True)}" /></p>\n' + body

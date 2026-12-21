@@ -807,8 +807,14 @@ async def _try_telegram_bridge(
     exclude_forwarded: bool = False,
     include_service: bool = False,
     media_only: bool = False,
-) -> SocialFetchResult:
-    """Supports self-hosted Telegram HTML mirror (`{bridge}/s/{user}`) or RSS/Atom feed bridge."""
+) -> tuple[SocialFetchResult, bool]:
+    """Supports self-hosted Telegram HTML mirror (`{bridge}/s/{user}`) or RSS/Atom feed bridge.
+
+    Returns (result, infra_failed): infra_failed is True only when the bridge itself looked unhealthy
+    (network errors / 429 / 5xx on every candidate), so a missing channel (404) or an empty channel never
+    opens the bridge breaker for every other subscription sharing it.
+    """
+    reachable = False
     ch_user = ((target.extra or {}).get("channel") if target.target_type == "post" else target.target_id) or target.target_id
     ch_user = ch_user.lstrip("@")
     username = ch_user
@@ -825,10 +831,12 @@ async def _try_telegram_bridge(
     last_err = ""
     for url in candidates:
         try:
-            page = await fetch_l1_tls(url, proxy_url=proxy_url, timeout=12.0)
+            page = await fetch_l1_tls(url, proxy_url=proxy_url, timeout=12.0, max_attempts=2)
         except Exception as exc:
             last_err = str(exc)[:140]
             continue
+        if page.status_code != 429 and page.status_code < 500:
+            reachable = True
         if page.status_code >= 400 or not page.html:
             last_err = f"HTTP {page.status_code}"
             continue
@@ -845,7 +853,7 @@ async def _try_telegram_bridge(
                     site_url=f"https://t.me/{ch_user}",
                     items=items,
                     notes=[f"通过自建 Telegram 镜像获取 {len(items)} 条动态"],
-                )
+                ), False
         elif target.target_type == "post":
             meta, item = parse_telegram_embed_html(page.html, ch_user, target.target_id)
             if item:
@@ -856,7 +864,7 @@ async def _try_telegram_bridge(
                     site_url=item.canonical_url,
                     items=[item],
                     notes=["通过自建 Telegram 镜像获取单条动态"],
-                )
+                ), False
         else:
             meta, items, _ = parse_telegram_channel_html(
                 page.html,
@@ -876,9 +884,9 @@ async def _try_telegram_bridge(
                     site_url=f"https://t.me/{username}",
                     items=items,
                     notes=[f"通过自建 Telegram 镜像获取 {len(items)} 条动态"],
-                )
+                ), False
         last_err = "bridge returned 0 items"
-    return SocialFetchResult(platform="telegram", error=last_err or "bridge failed")
+    return SocialFetchResult(platform="telegram", error=last_err or "bridge failed"), not reachable
 
 
 async def fetch_telegram(
@@ -1028,7 +1036,10 @@ async def fetch_telegram(
     # --- Path B: Public Channel / Channel Search (`t.me/s/{username}`) with smart pagination ---
     else:
         web_ck = _ck("tg_web", egress=eff_proxy)
-        if not _is_in_cooldown(web_ck):
+        if _is_in_cooldown(web_ck):
+            remaining = max(0, int(_TG_COOLDOWN.get(web_ck, 0.0) - time.monotonic()))
+            notes.append(f"t.me/s: 出口近期遭遇限流/网络异常，熔断冷却中（约 {remaining}s 后自动重试）")
+        else:
             base_url = f"https://t.me/s/{quote(username)}"
             if query:
                 base_url += f"?q={quote(query)}"
@@ -1059,6 +1070,10 @@ async def fetch_telegram(
                         proxy_url=eff_proxy,
                         timeout=12.0,
                     )
+                except ValueError as exc:
+                    # Per-channel problem (oversized page, SSRF/MIME guard): never park t.me for every channel.
+                    notes.append(f"t.me/s: {str(exc)[:140]}")
+                    break
                 except Exception as exc:
                     if page_idx == 0:
                         _trip_cooldown(web_ck, 60.0)
@@ -1157,7 +1172,7 @@ async def fetch_telegram(
         bkey = _ck(f"tg_bridge:{bridge_base}", egress=eff_proxy)
         if _is_in_cooldown(bkey):
             continue
-        bres = await _try_telegram_bridge(
+        bres, bridge_infra_failed = await _try_telegram_bridge(
             target,
             bridge_base,
             eff_proxy,
@@ -1171,7 +1186,8 @@ async def fetch_telegram(
             _note_success(bkey)
             bres.notes = notes + bres.notes
             return bres
-        _trip_cooldown(bkey, 120.0)
+        if bridge_infra_failed:
+            _trip_cooldown(bkey, 120.0)
         notes.append(f"Bridge#{idx + 1}: {bres.error}")
 
     err_detail = "; ".join(notes) if notes else "未获取到公开消息"

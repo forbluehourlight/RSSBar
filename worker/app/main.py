@@ -94,14 +94,32 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         )
 
     @app.post("/v1/fetch", response_model=FetchResponse, dependencies=[Depends(verify_token)])
-    async def handle_fetch(req: FetchRequest) -> FetchResponse:
+    async def handle_fetch(
+        req: FetchRequest,
+        x_rssbar_budget_ms: Optional[str] = Header(default=None),
+    ) -> FetchResponse:
         t0 = time.monotonic()
+        budget = _request_budget_seconds(x_rssbar_budget_ms, default=40.0)
+        try:
+            async with asyncio.timeout(budget):
+                return await _do_fetch(req, t0)
+        except TimeoutError:
+            # Finish (and cancel all in-flight upstream/browser work) before the control plane gives up on us.
+            return FetchResponse(
+                status="error",
+                error=f"worker fetch timeout: exceeded {budget:.0f}s request budget",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+
+    async def _do_fetch(req: FetchRequest, t0: float) -> FetchResponse:
         rec_dict: dict[str, Any] = {}
         if req.recipe_yaml.strip():
             try:
                 rec_dict = safe_yaml_load(req.recipe_yaml) or {}
             except Exception as exc:
                 return FetchResponse(status="error", error=f"invalid recipe YAML: {exc}")
+            if not isinstance(rec_dict, dict):
+                return FetchResponse(status="error", error="invalid recipe YAML: top level must be a mapping")
 
         fetch_cfg = rec_dict.get("fetch") or {}
         extract_cfg = rec_dict.get("extract") or {}
@@ -116,8 +134,12 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             if req.credentials.proxy_url:
                 proxy_url = req.credentials.proxy_url
 
+        if not isinstance(fetch_cfg, dict) or not isinstance(extract_cfg, dict) or not isinstance(enrich_cfg, dict):
+            return FetchResponse(status="error", error="invalid recipe YAML: fetch/extract/enrich must be mappings")
+        max_items = _clamp_max_items(enrich_cfg.get("max_items"), default=25)
+
         # Route walled-garden & federated social adapters cleanly!
-        if extract_cfg.get("strategy") == "social_adapter" or (not rec_dict and parse_social_url(req.url) is not None):
+        if extract_cfg.get("strategy") == "social_adapter" or (not rec_dict and _safe_parse_social_url(req.url) is not None):
             social_target = _build_social_target(req.url, extract_cfg)
             if social_target is not None:
                 try:
@@ -128,9 +150,10 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                         cookies=cookies,
                         headers=headers,
                         proxy_url=proxy_url,
-                        max_items=int(enrich_cfg.get("max_items") or 25),
+                        max_items=max_items,
                     )
                 except Exception as exc:
+                    logger.warning("social adapter %s failed: %s", social_target.platform, exc, exc_info=True)
                     return FetchResponse(
                         status="error",
                         error=f"social adapter error: {exc}",
@@ -152,7 +175,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                         error=sres.error,
                         latency_ms=lat,
                     )
-                want_social_ft = req.full_text or bool(enrich_cfg.get("full_text"))
+                # Only honor the control plane's explicit flag: Go hydrates NEW items only, while the recipe's
+                # enrich.full_text would re-download the same 5 article pages on every single poll.
+                want_social_ft = req.full_text
                 if want_social_ft and sres.items and social_target.platform in {"wechat_mp", "zhihu"}:
                     await _enrich_items_fulltext(
                         sres.items[:5],
@@ -214,7 +239,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
         items, relocated, updated_rec = await asyncio.to_thread(execute_recipe, page, rec_dict)
 
-        want_fulltext = req.full_text or bool(enrich_cfg.get("full_text"))
+        want_fulltext = req.full_text
         if want_fulltext and items:
             await _enrich_items_fulltext(
                 items[:5],
@@ -240,14 +265,25 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         )
 
     @app.post("/v1/discover", response_model=DiscoverResponse, dependencies=[Depends(verify_token)])
-    async def handle_discover(req: DiscoverRequest) -> DiscoverResponse:
+    async def handle_discover(
+        req: DiscoverRequest,
+        x_rssbar_budget_ms: Optional[str] = Header(default=None),
+    ) -> DiscoverResponse:
+        budget = _request_budget_seconds(x_rssbar_budget_ms, default=55.0)
+        try:
+            async with asyncio.timeout(budget):
+                return await _do_discover(req)
+        except TimeoutError:
+            return DiscoverResponse(error=f"discover timeout: exceeded {budget:.0f}s request budget")
+
+    async def _do_discover(req: DiscoverRequest) -> DiscoverResponse:
         min_level = req.min_level if req.min_level in {"L1", "L2", "L3a", "L3b"} else "L1"
         headers = req.credentials.headers if req.credentials else None
         cookies = req.credentials.cookies if req.credentials else ""
         proxy_url = (req.credentials.proxy_url if req.credentials and req.credentials.proxy_url else req.proxy_url) or ""
 
         # Recognize walled-garden & federated social URLs (X, Xiaohongshu, Zhihu, WeChat MP, Bluesky)
-        social_target = parse_social_url(req.url)
+        social_target = _safe_parse_social_url(req.url)
         if social_target is not None:
             try:
                 sres = await dispatch_social_fetch(
@@ -340,7 +376,18 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         )
 
     @app.post("/v1/heal", response_model=HealResponse, dependencies=[Depends(verify_token)])
-    async def handle_heal(req: HealRequest) -> HealResponse:
+    async def handle_heal(
+        req: HealRequest,
+        x_rssbar_budget_ms: Optional[str] = Header(default=None),
+    ) -> HealResponse:
+        budget = _request_budget_seconds(x_rssbar_budget_ms, default=55.0)
+        try:
+            async with asyncio.timeout(budget):
+                return await _do_heal(req)
+        except TimeoutError:
+            return HealResponse(healed=False, error=f"heal timeout: exceeded {budget:.0f}s request budget")
+
+    async def _do_heal(req: HealRequest) -> HealResponse:
         headers = req.credentials.headers if req.credentials else None
         cookies = req.credentials.cookies if req.credentials else ""
         proxy_url = (req.credentials.proxy_url if req.credentials and req.credentials.proxy_url else req.proxy_url) or ""
@@ -394,15 +441,16 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
     @app.post("/v1/fulltext", response_model=FullTextResponse, dependencies=[Depends(verify_token)])
     async def handle_fulltext(req: FullTextRequest) -> FullTextResponse:
-        headers = req.credentials.headers if req.credentials else None
-        cookies = req.credentials.cookies if req.credentials else ""
+        headers, cookies = _scoped_credentials(req.credentials, req.source_url, req.url)
         proxy_url = req.proxy_url or settings.default_proxy
         return await _fetch_and_extract_fulltext(req.url, headers=headers, cookies=cookies, proxy_url=proxy_url)
 
     @app.post("/v1/fulltext/batch", response_model=BatchFullTextResponse, dependencies=[Depends(verify_token)])
-    async def handle_fulltext_batch(req: BatchFullTextRequest) -> BatchFullTextResponse:
-        headers = req.credentials.headers if req.credentials else None
-        cookies = req.credentials.cookies if req.credentials else ""
+    async def handle_fulltext_batch(
+        req: BatchFullTextRequest,
+        x_rssbar_budget_ms: Optional[str] = Header(default=None),
+    ) -> BatchFullTextResponse:
+        budget = _request_budget_seconds(x_rssbar_budget_ms, default=20.0)
         proxy_url = req.proxy_url or settings.default_proxy
         urls = [u for u in req.urls[:10] if u]
         if not urls:
@@ -410,11 +458,28 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         sem = asyncio.Semaphore(max(1, min(req.max_concurrency, 6)))
 
         async def run_one(u: str) -> FullTextResponse:
+            # Aggregator feeds (HN, Reddit, X...) link to arbitrary third-party sites: never leak the
+            # subscription's BYOC cookies / auth headers to a different site.
+            headers, cookies = _scoped_credentials(req.credentials, req.source_url, u)
             async with sem:
                 return await _fetch_and_extract_fulltext(u, headers=headers, cookies=cookies, proxy_url=proxy_url, timeout=10.0)
 
-        results = await asyncio.gather(*(run_one(u) for u in urls))
-        return BatchFullTextResponse(results=list(results))
+        # Return whatever finished within the caller's budget (unfinished URLs get an error entry) instead of
+        # making the control plane discard the whole batch when one slow article page blows its deadline.
+        tasks = [asyncio.create_task(run_one(u)) for u in urls]
+        _done, pending = await asyncio.wait(tasks, timeout=budget)
+        for t in pending:
+            t.cancel()
+        results: list[FullTextResponse] = []
+        for u, t in zip(urls, tasks):
+            if t in pending or t.cancelled():
+                results.append(FullTextResponse(url=u, error="fulltext timeout: request budget exhausted"))
+                continue
+            exc = t.exception()
+            results.append(FullTextResponse(url=u, error=str(exc)) if exc else t.result())
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        return BatchFullTextResponse(results=results)
 
     @app.post("/v1/social/wechat/search", dependencies=[Depends(verify_token)])
     async def handle_wechat_search(req: WeChatSearchRequest) -> dict[str, Any]:
@@ -572,6 +637,33 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     return app
 
 
+def _request_budget_seconds(raw_ms: Optional[str], *, default: float) -> float:
+    """Converts the control plane's X-RSSBar-Budget-Ms header into a local deadline with a safety margin."""
+    try:
+        ms = int(str(raw_ms or "").strip())
+    except ValueError:
+        return default
+    if ms <= 0:
+        return default
+    return max(3.0, min(ms / 1000.0 - 1.5, 300.0))
+
+
+def _clamp_max_items(raw: Any, *, default: int) -> int:
+    try:
+        val = int(raw) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        val = default
+    return max(1, min(val, 100))
+
+
+def _safe_parse_social_url(url: str) -> Optional[SocialTarget]:
+    """parse_social_url hardened against malformed input (e.g. 'http://[abc' raises ValueError in urlparse)."""
+    try:
+        return parse_social_url(url or "")
+    except Exception:
+        return None
+
+
 def _build_social_target(url: str, extract_cfg: dict[str, Any]) -> Optional[SocialTarget]:
     src = str(extract_cfg.get("source") or "").strip()
     raw_opts = extract_cfg.get("options")
@@ -596,7 +688,7 @@ def _build_social_target(url: str, extract_cfg: dict[str, Any]) -> Optional[Soci
                 domain=domain_map.get(platform, ""),
                 extra=extra_opts,
             )
-    parsed = parse_social_url(url)
+    parsed = _safe_parse_social_url(url)
     if parsed is not None and extra_opts:
         parsed.extra.update(extra_opts)
     return parsed
@@ -648,6 +740,18 @@ def _build_social_recipe_yaml(
     return yaml.safe_dump(rec, sort_keys=False, allow_unicode=True)
 
 
+def _scoped_credentials(credentials: Any, source_url: str, target_url: str) -> tuple[Optional[dict[str, str]], str]:
+    """Returns (headers, cookies) to use for target_url: full BYOC credentials only for same-site targets."""
+    if not credentials:
+        return None, ""
+    headers = credentials.headers or None
+    cookies = credentials.cookies or ""
+    # Same-site AND TLS only: session cookies / tokens must never travel to other sites or over cleartext HTTP.
+    if source_url and target_url.lower().startswith("https://") and same_site_domain(source_url, target_url):
+        return headers, cookies
+    return (strip_sensitive_headers(headers) or None), ""
+
+
 async def _fetch_and_extract_fulltext(
     url: str,
     *,
@@ -657,9 +761,11 @@ async def _fetch_and_extract_fulltext(
     timeout: float = 12.0,
 ) -> FullTextResponse:
     try:
-        page = await fetch_l1_tls(url, headers=headers, cookies=cookies, proxy_url=proxy_url, timeout=timeout)
+        page = await fetch_l1_tls(url, headers=headers, cookies=cookies, proxy_url=proxy_url, timeout=timeout, max_attempts=2)
         if page.status_code >= 400:
             return FullTextResponse(url=url, error=f"HTTP {page.status_code}")
+        if page.blocked_reason:
+            return FullTextResponse(url=url, error=f"blocked: {page.blocked_reason}")
         ft = await asyncio.to_thread(extract_full_text, page.html, page.final_url or url)
         return FullTextResponse(
             url=page.final_url or url,

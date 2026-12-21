@@ -299,11 +299,19 @@ class BrowserPool:
             from urllib.parse import urlparse
 
             parsed = urlparse(url)
+            host = (parsed.hostname or "").lower()
+            # Scope BYOC cookies to the registrable site (e.g. `.xiaohongshu.com`) so first-party API subdomains
+            # (edith.xiaohongshu.com, api.x.com...) receive the session exactly as in a real browser.
+            cookie_domain = host
+            if host.count(".") >= 1 and not host.replace(".", "").isdigit():
+                from app.netutil import _registrable_domain
+
+                cookie_domain = "." + _registrable_domain(host)
             cookie_objs = []
             for pair in cookies.split(";"):
                 if "=" in pair:
                     k, v = pair.strip().split("=", 1)
-                    cookie_objs.append({"name": k.strip(), "value": v.strip(), "domain": parsed.hostname, "path": "/"})
+                    cookie_objs.append({"name": k.strip(), "value": v.strip(), "domain": cookie_domain, "path": "/"})
             if cookie_objs:
                 await page.context.add_cookies(cookie_objs)
 
@@ -370,6 +378,9 @@ class BrowserPool:
         )
 
 
+_NO_ESCALATE_STATUS = frozenset({404, 410, 429})
+
+
 async def fetch_with_escalation(
     url: str,
     settings: Settings,
@@ -395,27 +406,46 @@ async def fetch_with_escalation(
     effective_proxy = proxy_url or settings.default_proxy
 
     last_page: Optional[FetchedPage] = None
+    l1_error: Optional[BaseException] = None
 
     # Tier L1: Browser TLS/HTTP2 impersonation (~10MB RAM)
     if min_rank <= 1:
-        page = await fetch_l1_tls(
-            url,
-            tls_profile=tls_profile,
-            headers=headers,
-            cookies=cookies,
-            etag=etag,
-            last_modified=last_modified,
-            proxy_url=effective_proxy,
+        has_browser_tier = (max_rank >= 2 and bool(settings.lightpanda_cdp_url)) or (
+            max_rank >= 3 and settings.browser_enabled
         )
-        last_page = page
-        if page.not_modified:
-            return page
-        if page.status_code < 400 and not page.blocked_reason and not page.needs_js:
-            return page
-        logger.info(
-            "L1 insufficient for %s (status=%d blocked=%s needs_js=%s); checking escalation",
-            url, page.status_code, page.blocked_reason, page.needs_js,
-        )
+        try:
+            page = await fetch_l1_tls(
+                url,
+                tls_profile=tls_profile,
+                headers=headers,
+                cookies=cookies,
+                etag=etag,
+                last_modified=last_modified,
+                proxy_url=effective_proxy,
+            )
+        except ValueError:
+            # Policy rejections (SSRF guard, size cap, binary content, redirect loop): a browser would hit the same wall.
+            raise
+        except Exception as exc:
+            # Transport-level failures (TLS fingerprint resets, timeouts) are exactly what a real browser can get past.
+            if not has_browser_tier:
+                raise
+            logger.info("L1 transport failure for %s (%s); escalating to browser tier", url, exc)
+            l1_error = exc
+            page = None
+        if page is not None:
+            last_page = page
+            if page.not_modified:
+                return page
+            if page.status_code < 400 and not page.blocked_reason and not page.needs_js:
+                return page
+            if page.status_code in _NO_ESCALATE_STATUS and not page.blocked_reason:
+                # Missing resources and plain rate limits are not anti-bot walls; spinning up a browser only burns RAM.
+                return page
+            logger.info(
+                "L1 insufficient for %s (status=%d blocked=%s needs_js=%s); checking escalation",
+                url, page.status_code, page.blocked_reason, page.needs_js,
+            )
 
     # Tier L2: Lightpanda headless JS engine (~14MB/page, optional)
     if max_rank >= 2 and settings.lightpanda_cdp_url:
@@ -446,4 +476,6 @@ async def fetch_with_escalation(
 
     if last_page is not None:
         return last_page
+    if l1_error is not None:
+        raise l1_error
     raise RuntimeError(f"No fetch tier available for {url} (min_level={min_level}, available={settings.available_levels})")

@@ -211,19 +211,34 @@ def _trip_cooldown(key: str, seconds: float, *, escalate: bool = True) -> float:
     while len(_COOLDOWN_STRIKES) >= _COOLDOWN_MAX_KEYS:
         _COOLDOWN_STRIKES.pop(next(iter(_COOLDOWN_STRIKES)), None)
 
-    strikes = 1
-    prev = _COOLDOWN_STRIKES.get(key)
-    if escalate and prev and now - prev[1] <= _COOLDOWN_STRIKE_WINDOW_SEC:
-        strikes = min(prev[0] + 1, 8)
-    _COOLDOWN_STRIKES[key] = (strikes, now)
     base = max(10.0, float(seconds))
-    duration = min(max(base, _COOLDOWN_MAX_SEC), base * (2 ** (strikes - 1))) if escalate else base
-    _CHANNEL_COOLDOWN[key] = now + duration
+    prev = _COOLDOWN_STRIKES.get(key)
+    if escalate:
+        strikes = 1
+        if prev and now - prev[1] <= _COOLDOWN_STRIKE_WINDOW_SEC:
+            strikes = min(prev[0] + 1, 8)
+        _COOLDOWN_STRIKES[key] = (strikes, now)
+        duration = min(max(base, _COOLDOWN_MAX_SEC), base * (2 ** (strikes - 1)))
+    else:
+        # Sympathetic (sibling) trips never reset an already-escalated strike count.
+        if not prev or now - prev[1] > _COOLDOWN_STRIKE_WINDOW_SEC:
+            _COOLDOWN_STRIKES[key] = (1, now)
+        duration = base
+    # Never shorten a longer cooldown that is already in force (e.g. a 16-min escalated 429 trip).
+    _CHANNEL_COOLDOWN[key] = max(_CHANNEL_COOLDOWN.get(key, 0.0), now + duration)
     return duration
 
 
-def _note_success(key: str) -> None:
-    """Resets breaker strikes after a healthy response so the next incident starts from the base cooldown."""
+def _note_success(key: str, started_at: Optional[float] = None) -> None:
+    """Resets breaker strikes after a healthy response so the next incident starts from the base cooldown.
+
+    When `started_at` (time.monotonic() at request start) is given, a breaker tripped by a concurrent request
+    AFTER this one began (e.g. a fresh 429) is left untouched.
+    """
+    if started_at is not None:
+        prev = _COOLDOWN_STRIKES.get(key)
+        if prev and prev[1] >= started_at:
+            return
     _COOLDOWN_STRIKES.pop(key, None)
     _CHANNEL_COOLDOWN.pop(key, None)
 
@@ -322,6 +337,25 @@ def _parse_bridge_urls(raw: str) -> list[str]:
     return out
 
 
+_X_FETCH_BUDGET_SEC = float(os.getenv("X_FETCH_BUDGET_SEC", "38") or 38)
+
+
+async def _guarded_channel(name: str, coro: Any, deadline: float, *, cap: float = 15.0) -> SocialFetchResult:
+    """Runs one acquisition channel with exception isolation and a per-channel / whole-cascade time cap."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining < 1.0:
+        coro.close()
+        return SocialFetchResult(platform="x", error=f"{name}: skipped (request time budget exhausted)")
+    limit = min(cap, remaining)
+    try:
+        return await asyncio.wait_for(coro, timeout=limit)
+    except asyncio.TimeoutError:
+        return SocialFetchResult(platform="x", error=f"{name}: timeout after {limit:.0f}s")
+    except Exception as exc:
+        logger.warning("X channel %s raised %s: %s", name, type(exc).__name__, exc)
+        return SocialFetchResult(platform="x", error=f"{name}: {type(exc).__name__}: {exc}")
+
+
 async def fetch_x(
     target: SocialTarget,
     settings: Settings,
@@ -365,10 +399,13 @@ async def fetch_x(
     search_window = opts.get("window") or ""
     search_lang = opts.get("lang") or "auto"
     notes: list[str] = []
+    # Whole-cascade wall-clock budget (kept below the worker request budget) so slow early channels can
+    # never starve every later zero-login fallback, and one channel raising never aborts the cascade.
+    deadline = asyncio.get_running_loop().time() + _X_FETCH_BUDGET_SEC
 
     # --- Fast Path: X Trending Topics (100% zero-login, zero ban risk!) ---
     if target.target_type == "trends":
-        return await fetch_x_trends(
+        return await _guarded_channel('X Trends', fetch_x_trends(
             opts.get("region") or target.target_id or "worldwide",
             proxy_url=eff_proxy,
             max_items=max_items,
@@ -377,12 +414,12 @@ async def fetch_x(
             trip_cooldown_fn=_trip_cooldown,
             note_success_fn=_note_success,
             ck_fn=_ck,
-        )
+        ), deadline, cap=30.0)
 
     # --- Fast Path 0: Single Tweet / X Article (`x.com/{handle}/status/{id}`) — multi-provider anonymous chain ---
     if target.target_type == "status":
         handle_hint = opts.get("handle") or "i"
-        anon_res = await _fetch_status_anonymous(handle_hint, target.target_id, eff_proxy)
+        anon_res = await _guarded_channel('anonymous status', _fetch_status_anonymous(handle_hint, target.target_id, eff_proxy), deadline, cap=15.0)
         if anon_res.items:
             return anon_res
         notes.extend(anon_res.notes or [f"anonymous status: {anon_res.error}"])
@@ -394,7 +431,7 @@ async def fetch_x(
 
     # --- Channel 1: Official X API v2 (breaker scoped per bearer token) ---
     if bearer and not _is_in_cooldown(_ck("api_v2", account=bearer)):
-        res = await _try_official_api_v2(
+        res = await _guarded_channel('X API v2', _try_official_api_v2(
             target,
             bearer,
             eff_proxy,
@@ -402,7 +439,7 @@ async def fetch_x(
             exclude_retweets=exclude_retweets,
             exclude_replies=exclude_replies or (not include_replies and target.target_type == "profile"),
             media_only=media_only,
-        )
+        ), deadline, cap=15.0)
         if res.items:
             _note_success(_ck("api_v2", account=bearer))
             return res
@@ -413,7 +450,7 @@ async def fetch_x(
 
     # --- Channel 2: Managed Gateway (TwitterAPI.io, breaker scoped per API key) ---
     if tapi_key and not _is_in_cooldown(_ck("twitterapi_io", account=tapi_key)):
-        res = await _try_twitterapi_io(target, tapi_key, eff_proxy, max_items, exclude_retweets=exclude_retweets, media_only=media_only)
+        res = await _guarded_channel('TwitterAPI.io', _try_twitterapi_io(target, tapi_key, eff_proxy, max_items, exclude_retweets=exclude_retweets, media_only=media_only), deadline, cap=15.0)
         if res.items:
             _note_success(_ck("twitterapi_io", account=tapi_key))
             return res
@@ -423,7 +460,7 @@ async def fetch_x(
     is_protected_search = target.target_type == "search" and no_cookie
     is_protected_news = target.target_type == "news" and no_cookie
     if is_protected_search:
-        gnews_res = await fetch_x_gnews_search(
+        gnews_res = await _guarded_channel('Zero-Cookie Search', fetch_x_gnews_search(
             target.target_id,
             proxy_url=eff_proxy,
             max_items=max_items,
@@ -439,13 +476,13 @@ async def fetch_x(
             ck_fn=_ck,
             parse_fx_fn=parse_fxtwitter_tweet,
             parse_vx_fn=parse_vxtwitter_tweet,
-        )
+        ), deadline, cap=20.0)
         if gnews_res.items:
             gnews_res.notes = notes + gnews_res.notes
             return gnews_res
         notes.append(f"Zero-Cookie Search: {gnews_res.error}")
     elif is_protected_news:
-        news_res = await fetch_x_news_zero_cookie(
+        news_res = await _guarded_channel("Zero-Cookie Today's News", fetch_x_news_zero_cookie(
             opts.get("q") or ("" if opts.get("story_id") else target.target_id),
             proxy_url=eff_proxy,
             max_items=max_items,
@@ -456,7 +493,7 @@ async def fetch_x(
             trip_cooldown_fn=_trip_cooldown,
             note_success_fn=_note_success,
             ck_fn=_ck,
-        )
+        ), deadline, cap=20.0)
         if news_res.items:
             news_res.notes = notes + news_res.notes
             return news_res
@@ -466,7 +503,7 @@ async def fetch_x(
     gql_auth_expired = False
     gql_key = _ck("gql_byoc", account=cookie_map.get("auth_token", ""))
     if has_byoc and not (is_protected_search or is_protected_news) and not _is_in_cooldown(gql_key):
-        gql_res = await _try_direct_graphql(
+        gql_res = await _guarded_channel('L1 GraphQL', _try_direct_graphql(
             target,
             cookies=cookies,
             ct0=cookie_map["ct0"],
@@ -476,13 +513,15 @@ async def fetch_x(
             exclude_retweets=exclude_retweets,
             exclude_replies=exclude_replies,
             media_only=media_only,
-        )
+        ), deadline, cap=25.0)
         if gql_res.items:
             _note_success(gql_key)
             gql_res.notes = notes + gql_res.notes
             return gql_res
         if gql_res.auth_expired:
             gql_auth_expired = True
+            # Stop replaying a rejected session on every poll (a new auth_token yields a new breaker key).
+            _trip_cooldown(gql_key, _COOLDOWN_MAX_SEC, escalate=False)
         notes.append(f"L1 GraphQL: {gql_res.error}")
 
     # --- Channel 4: Multi-Instance Self-Hosted Bridge Pool (Nitter / RSS-Bridge failover) ---
@@ -490,7 +529,7 @@ async def fetch_x(
         bkey = _ck(f"bridge:{bridge_base}", egress=eff_proxy)
         if _is_in_cooldown(bkey):
             continue
-        res = await _try_nitter_bridge(target, bridge_base, eff_proxy, max_items, exclude_retweets=exclude_retweets)
+        res = await _guarded_channel('Bridge', _try_nitter_bridge(target, bridge_base, eff_proxy, max_items, exclude_retweets=exclude_retweets), deadline, cap=12.0)
         if res.items:
             _note_success(bkey)
             res.notes = notes + res.notes
@@ -502,14 +541,14 @@ async def fetch_x(
     if target.target_type == "list":
         # 5a. Lists: `syndication.twitter.com/srv/timeline-list/list-id/{id}` (verified real-time chronological!)
         if not _is_in_cooldown(_ck("syndication_list", egress=eff_proxy)):
-            syn_list = await _try_syndication_list(
+            syn_list = await _guarded_channel('X List Syndication', _try_syndication_list(
                 target.target_id,
                 cookies,
                 eff_proxy,
                 max_items,
                 exclude_retweets=exclude_retweets,
                 media_only=media_only,
-            )
+            ), deadline, cap=15.0)
             if syn_list.items:
                 syn_list.notes = notes + syn_list.notes
                 return syn_list
@@ -518,7 +557,7 @@ async def fetch_x(
         # 5b/5d. x.com SSR Relay GraphQL Stream (TRUE real-time chronological tweets with exact created_at_ms,
         # Note Tweets, X Articles, Quotes & Media) — skipped automatically while X disables SSR on this egress.
         if not _is_in_cooldown(_ck("x_ssr_relay", egress=eff_proxy)):
-            ssr_res = await _try_x_ssr_relay(
+            ssr_res = await _guarded_channel('X SSR Relay', _try_x_ssr_relay(
                 target,
                 cookies=cookies,
                 proxy_url=eff_proxy,
@@ -526,7 +565,7 @@ async def fetch_x(
                 exclude_retweets=exclude_retweets,
                 exclude_replies=exclude_replies,
                 media_only=media_only,
-            )
+            ), deadline, cap=15.0)
             if ssr_res.items:
                 ssr_res.notes = notes + ssr_res.notes
                 return ssr_res
@@ -536,7 +575,7 @@ async def fetch_x(
 
         # 5c. FxTwitter v2 zero-login real-time timeline (profiles / replies / media).
         if target.target_type in {"profile", "replies", "media"} and not _is_in_cooldown(_ck("fx_timeline", egress=eff_proxy)):
-            fx_tl = await _try_fxtwitter_timeline(
+            fx_tl = await _guarded_channel('FxTwitter timeline', _try_fxtwitter_timeline(
                 target,
                 proxy_url=eff_proxy,
                 max_items=max_items,
@@ -544,14 +583,14 @@ async def fetch_x(
                 exclude_replies=exclude_replies,
                 media_only=media_only,
                 explicit_uid=opts.get("user_id", ""),
-            )
+            ), deadline, cap=15.0)
             if fx_tl.items:
                 fx_tl.notes = notes + fx_tl.notes
                 return fx_tl
             notes.append(f"FxTwitter timeline: {fx_tl.error}")
     elif target.target_type == "search" and not no_cookie:
         # 5d. Zero-Cookie X Keyword Search fallback (Google News RSS -> incremental Fbv4je decode -> dual-provider hydration)
-        gnews_res = await fetch_x_gnews_search(
+        gnews_res = await _guarded_channel('Zero-Cookie Search', fetch_x_gnews_search(
             target.target_id,
             proxy_url=eff_proxy,
             max_items=max_items,
@@ -567,14 +606,14 @@ async def fetch_x(
             ck_fn=_ck,
             parse_fx_fn=parse_fxtwitter_tweet,
             parse_vx_fn=parse_vxtwitter_tweet,
-        )
+        ), deadline, cap=20.0)
         if gnews_res.items:
             gnews_res.notes = notes + gnews_res.notes
             return gnews_res
         notes.append(f"Zero-Cookie Search: {gnews_res.error}")
     elif target.target_type == "news" and not no_cookie:
         # 5e. Zero-Cookie X Today's News fallback (`site:x.com/i/trending` + batch Fbv4je decode)
-        news_res = await fetch_x_news_zero_cookie(
+        news_res = await _guarded_channel("Zero-Cookie Today's News", fetch_x_news_zero_cookie(
             opts.get("q") or ("" if opts.get("story_id") else target.target_id),
             proxy_url=eff_proxy,
             max_items=max_items,
@@ -585,7 +624,7 @@ async def fetch_x(
             trip_cooldown_fn=_trip_cooldown,
             note_success_fn=_note_success,
             ck_fn=_ck,
-        )
+        ), deadline, cap=20.0)
         if news_res.items:
             news_res.notes = notes + news_res.notes
             return news_res
@@ -595,7 +634,7 @@ async def fetch_x(
     # Placed BEFORE Syndication profile fallback so authenticated browsers always yield true chronological feeds.
     # Respect `no_cookie=1`: never touch personal BYOC cookies in L3 search/news fallback.
     if settings.browser_enabled and not (is_protected_search or is_protected_news):
-        l3_res = await _try_l3_graphql_intercept(
+        l3_res = await _guarded_channel('L3 GraphQL', _try_l3_graphql_intercept(
             target,
             cookies,
             eff_proxy,
@@ -604,17 +643,19 @@ async def fetch_x(
             exclude_retweets=exclude_retweets,
             exclude_replies=exclude_replies,
             media_only=media_only,
-        )
+        ), deadline, cap=30.0)
         if l3_res.items:
             l3_res.notes = notes + l3_res.notes
             return l3_res
         notes.append(f"L3 GraphQL: {l3_res.error}")
-        if l3_res.auth_expired:
+        # Anonymous L3 sessions are always bounced to /i/flow/login for search/list/news: that is NOT an
+        # expired session. Only flag auth_expired when the user actually supplied BYOC cookies.
+        if l3_res.auth_expired and has_byoc:
             gql_auth_expired = True
 
     # --- Channel 7: Syndication Profile Fallback (with pinned-aware Stale Top-Liked Archive Guard!) ---
     if target.target_type in {"profile", "replies", "media"}:
-        syn_res = await _try_syndication_profile_dual(
+        syn_res = await _guarded_channel('X Syndication', _try_syndication_profile_dual(
             target.target_id.lstrip("@"),
             cookies,
             eff_proxy,
@@ -623,7 +664,7 @@ async def fetch_x(
             exclude_replies=exclude_replies,
             media_only=media_only,
             explicit_uid=opts.get("user_id", ""),
-        )
+        ), deadline, cap=15.0)
         if syn_res.items:
             syn_res.notes = notes + syn_res.notes
             return syn_res
@@ -773,7 +814,8 @@ async def _fetch_json_anonymous(
         _trip_cooldown(ck, 60.0)
         return page.status_code, None, f"HTTP {page.status_code}"
     if page.status_code >= 400 or not isinstance(page.json_data, dict):
-        if elapsed >= _SLOW_FAILURE_SEC:
+        # Plain 4xx (deleted tweet, unknown account) is a target-specific answer, not provider degradation.
+        if elapsed >= _SLOW_FAILURE_SEC and not (400 <= page.status_code < 500):
             # Provider is degraded (slow upstream timeouts surfacing as 404/500): park it so later polls don't stack
             # multi-second failures; also park sibling FxTwitter breakers sharing the same upstream.
             _trip_cooldown(ck, 90.0)
@@ -783,7 +825,7 @@ async def _fetch_json_anonymous(
                         _trip_cooldown(_ck(sibling, egress=proxy_url), 90.0, escalate=False)
             return page.status_code, None, f"HTTP {page.status_code} (provider degraded, {elapsed:.1f}s)"
         return page.status_code, None, f"HTTP {page.status_code}"
-    _note_success(ck)
+    _note_success(ck, started)
     return page.status_code, page.json_data, ""
 
 
@@ -2012,7 +2054,9 @@ async def _try_direct_graphql(
         return last
 
     def is_auth_error(status: int, payload: Any) -> bool:
-        if status in (401, 403):
+        # 401 is an unambiguous session rejection. A bare 403 is usually WAF / risk-control (226) / region
+        # gating: only treat it as expired when X returns an explicit authentication error code.
+        if status == 401:
             return True
         if isinstance(payload, dict):
             for err in payload.get("errors") or []:
