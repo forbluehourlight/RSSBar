@@ -397,7 +397,17 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             old_rec = safe_yaml_load(req.old_recipe_yaml) or {}
         except Exception:
             pass
+        if not isinstance(old_rec, dict):
+            old_rec = {}
         enrich_cfg = old_rec.get("enrich") or {}
+        old_extract = old_rec.get("extract") if isinstance(old_rec.get("extract"), dict) else {}
+        if old_extract.get("strategy") in {"social_adapter", "native_feed"} or _safe_parse_social_url(req.url) is not None:
+            # A generic DOM recipe never works on walled-garden platforms: on a logged-out X profile it "heals" to
+            # the page footer (Terms of Service / Privacy Policy / Cookie Policy / Imprint / Ads info).
+            return HealResponse(
+                healed=False,
+                error="heal skipped: social adapter and native feed sources are never replaced by a generic DOM recipe",
+            )
 
         try:
             await validate_public_http_url(req.url)

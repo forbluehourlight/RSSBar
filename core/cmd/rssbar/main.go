@@ -34,6 +34,14 @@ func main() {
 	}
 	defer store.Close()
 
+	// One-time data repair: older builds let generic self-heal overwrite social adapter recipes (X profiles then
+	// ingested the logged-out page footer). Runs before the scheduler so the next poll uses the platform adapter.
+	if restored, err := store.RestoreHealedSocialRecipes(context.Background()); err != nil {
+		log.Printf("[core] restoring healed social adapter recipes failed: %v", err)
+	} else if len(restored) > 0 {
+		log.Printf("[core] restored social adapter recipe and purged healed items for %d source(s): %v", len(restored), restored)
+	}
+
 	vault := crypto.NewVault(cfg.SecretKey)
 	mediaProxy := media.NewProxy(vault, cfg.PublicURL, cfg.MediaCacheDir, cfg.MediaCacheMaxMB)
 	mediaProxy.SetAllowPrivateNet(cfg.AllowPrivateNetwork)

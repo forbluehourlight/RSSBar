@@ -458,3 +458,80 @@ async def test_gql_query_ids_stale_while_revalidate(monkeypatch: pytest.MonkeyPa
     await asyncio.wait_for(task, 1.0)
     assert (await X._get_gql_query_ids(""))["UserTweets"] == "FreshUserTweets00001"
     X.clear_x_caches()
+
+
+# --- X profile footer regression: generic self-heal must never turn site chrome into "posts" ---------------------
+
+_X_LOGGED_OUT_PROFILE_HTML = """<!DOCTYPE html><html dir="ltr" lang="en"><head><title>数字生命卡兹克 (@Khazix0918) / X</title></head>
+<body><noscript><div class="errorContainer"><h1>JavaScript is not available.</h1>
+<p>We've detected that JavaScript is disabled in this browser.</p>
+<p class="errorFooter"><a href="https://x.com/tos">Terms of Service</a><a href="https://x.com/privacy">Privacy Policy</a>
+<a href="https://support.x.com/articles/20170514">Cookie Policy</a><a href="https://legal.x.com/imprint.html">Imprint</a>
+<a href="https://business.x.com/help/troubleshooting/how-twitter-ads-work.html">Ads Info</a>© 2026 X Corp.</p>
+</div></noscript><script>window.__INITIAL_STATE__={"isSsrDisabled":true};</script></body></html>"""
+
+
+def test_validate_items_rejects_footer_and_legal_links() -> None:
+    from app.ai.synthesizer import _is_site_chrome_title, _validate_items
+
+    footer = [
+        WorkerItem(guid=u, title=t, link=u, canonical_url=u)
+        for t, u in [
+            ("Terms of Service", "https://x.com/tos"),
+            ("Privacy Policy", "https://x.com/privacy"),
+            ("Cookie Policy", "https://support.x.com/articles/20170514"),
+            ("Imprint", "https://legal.x.com/imprint.html"),
+            ("Ads Info", "https://business.x.com/ads"),
+        ]
+    ]
+    ok, reason = _validate_items(footer)
+    assert not ok and "footer/legal/navigation" in reason
+
+    posts = [
+        WorkerItem(guid=f"https://example.com/p/{i}", title=t, link=f"https://example.com/p/{i}", canonical_url=f"https://example.com/p/{i}")
+        for i, t in enumerate(["Privacy Policy Update 2026", "About the new iPhone", "Terms of the deal revealed", "Contact us"])
+    ]
+    assert _validate_items(posts)[0], "one chrome-like title among real posts must not reject the recipe"
+    for t in ("隐私政策", "关于我们", "京ICP备12345678号", "© 2026 X Corp.", "Log in"):
+        assert _is_site_chrome_title(t), t
+    for t in ("数字生命卡兹克: 这下真出息了", "Help wanted: hiring engineers", "登录 X 的新方法"):
+        assert not _is_site_chrome_title(t), t
+
+
+def test_heuristic_synthesis_rejects_logged_out_x_profile_footer() -> None:
+    from app.ai.synthesizer import RecipeSynthesizer
+    from app.config import Settings
+
+    page = FetchedPage(
+        url="https://x.com/Khazix0918",
+        final_url="https://x.com/Khazix0918",
+        status_code=200,
+        html=_X_LOGGED_OUT_PROFILE_HTML,
+        level_used="L1",
+    )
+    res = asyncio.run(RecipeSynthesizer(Settings(llm_base_url="", llm_api_key="", llm_model="")).discover_and_verify(page))
+    assert res["ok"] is False and res["items"] == []
+
+
+def test_heal_endpoint_refuses_social_adapter_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app import main as main_mod
+    from app.config import Settings
+
+    async def _must_not_fetch(*_a, **_k):
+        raise AssertionError("heal must not fetch a social adapter source")
+
+    monkeypatch.setattr(main_mod, "fetch_with_escalation", _must_not_fetch)
+    app = main_mod.create_app(Settings(llm_base_url="", llm_api_key="", llm_model="", profile="lite"))
+    social_recipe = "id: x\nversion: 1\nmatch:\n  url: https://x.com/Khazix0918\nextract:\n  strategy: social_adapter\n  source: x:profile:Khazix0918\n"
+    generic_recipe = "id: g\nversion: 1\nmatch:\n  url: https://x.com/Khazix0918\nextract:\n  strategy: adaptive_dom\n  item_selector: a\n"
+    with TestClient(app) as client:
+        for body in (
+            {"url": "https://x.com/Khazix0918", "old_recipe_yaml": social_recipe},
+            {"url": "https://x.com/Khazix0918", "old_recipe_yaml": generic_recipe},
+            {"url": "https://example.com/feed", "old_recipe_yaml": social_recipe.replace("x.com/Khazix0918", "example.com/feed")},
+        ):
+            r = client.post("/v1/heal", json=body)
+            assert r.status_code == 200
+            assert r.json()["healed"] is False and "heal skipped" in r.json()["error"]

@@ -319,12 +319,36 @@ class RecipeSynthesizer:
             return ""
 
 
+# Whole-title matches for site chrome (footer/legal/account navigation). A recipe whose "items" are mostly these
+# picked the page footer, e.g. a logged-out X profile heals to Terms of Service / Privacy Policy / Imprint / Ads info.
+_CHROME_TITLE_RE = re.compile(
+    r"(?:terms(?: of (?:service|use|sale))?|terms (?:and|&) conditions|privacy(?: (?:policy|notice|center|settings|statement))?"
+    r"|your privacy choices|do not sell(?: or share)? my personal information|cookies?(?: (?:policy|notice|settings|preferences))?"
+    r"|manage cookies|imprint|impressum|legal(?: notice)?|ads? info(?:rmation)?|adchoices|ad choices|advertis(?:e|ing)(?: with us)?"
+    r"|about(?: us)?|contact(?: us)?|help(?: cent(?:er|re))?|support|accessibility|site ?map|careers|jobs|press|status"
+    r"|developers|log ?in|sign (?:in|up)|register|create account|(?:download|get) the app|more"
+    r"|(?:©|copyright).*|.*icp[备证].*|.*公网安备.*"
+    r"|隐私(?:政策|条款|声明|设置)?|用户协议|服务(?:条款|协议)|使用条款|法律声明|免责声明|版权(?:声明|所有.*)|cookie ?政策"
+    r"|关于(?:我们)?|联系我们|帮助(?:中心)?|网站地图|加入我们|招聘|广告(?:服务|合作|信息)?|投诉建议|意见反馈|登录|注册|下载\s*app|下载客户端)",
+    re.I,
+)
+
+
+def _is_site_chrome_title(title: str) -> bool:
+    norm = re.sub(r"\s+", " ", (title or "").strip()).strip(" .:·|›»>-–—").lower()
+    return bool(norm) and bool(_CHROME_TITLE_RE.fullmatch(norm))
+
+
 def _validate_items(items: list[WorkerItem], min_items: int = 1) -> tuple[bool, str]:
     if len(items) < min_items:
         return False, f"extracted only {len(items)} items (need >= {min_items})"
     valid_titles = [it for it in items if len(it.title.strip()) >= 3]
     if len(valid_titles) < min_items:
         return False, "extracted items had empty or too-short titles"
+    titled = [it for it in items if it.title.strip()]
+    chrome = sum(1 for it in titled if _is_site_chrome_title(it.title))
+    if titled and chrome * 5 >= len(titled) * 3:
+        return False, f"{chrome}/{len(titled)} extracted items are footer/legal/navigation links, not content"
     valid_links = [it for it in items if it.canonical_url.startswith(("http://", "https://"))]
     if len(valid_links) == 0:
         return False, "none of the extracted items contained a valid http(s) link"

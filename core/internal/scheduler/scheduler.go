@@ -663,13 +663,28 @@ func (s *Scheduler) claimHealAttempt(sourceID string) bool {
 }
 
 // IsHealableRecipe reports whether generic DOM self-healing may safely replace a source's recipe.
-// Native feeds and dedicated social adapters (including x:// wechat:// telegram:// pseudo-URLs) are never healed.
+// Native feeds and dedicated social adapters (including x:// wechat:// telegram:// pseudo-URLs) are never healed,
+// and neither is any URL on a platform the worker serves through a social adapter: their logged-out pages only
+// carry login walls and footers (on X a heal turned Terms/Privacy/Cookie Policy/Imprint/Ads info into "posts").
 func IsHealableRecipe(sourceURL string, rec *recipe.Recipe) bool {
 	if rec != nil && (rec.Extract.Strategy == "native_feed" || rec.Extract.Strategy == "social_adapter") {
 		return false
 	}
 	low := strings.ToLower(strings.TrimSpace(sourceURL))
-	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
+	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+		return false
+	}
+	return !isSocialAdapterHost(extractDomainForAuth(sourceURL))
+}
+
+// isSocialAdapterHost mirrors the hosts worker/app/social/base.py:parse_social_url routes to platform adapters.
+func isSocialAdapterHost(host string) bool {
+	switch host {
+	case "x.com", "fxtwitter.com", "www.fxtwitter.com", "vxtwitter.com", "fixupx.com",
+		"t.me", "mp.weixin.qq.com", "zhihu.com", "www.zhihu.com", "zhuanlan.zhihu.com", "bsky.app", "www.bsky.app":
+		return true
+	}
+	return host == "xiaohongshu.com" || strings.HasSuffix(host, ".xiaohongshu.com")
 }
 
 // recordResult persists a fetch outcome on a detached context so an expired fetch deadline never drops it.

@@ -480,6 +480,13 @@ func TestGenericHealGuardsAndCooldown(t *testing.T) {
 	if !IsHealableRecipe("https://example.com/news", css) {
 		t.Fatal("ordinary DOM recipes should remain healable")
 	}
+	// Platform URLs whose recipe is already generic (or unparseable) must not be healed again either.
+	for _, u := range []string{"https://x.com/Khazix0918", "https://twitter.com/jack", "https://t.me/s/durov",
+		"https://www.xiaohongshu.com/user/profile/1", "https://www.zhihu.com/people/x", "https://mp.weixin.qq.com/s/abc"} {
+		if IsHealableRecipe(u, css) || IsHealableRecipe(u, nil) {
+			t.Fatalf("%s is served by a social adapter and must never be DOM-healed", u)
+		}
+	}
 
 	s := &Scheduler{}
 	if !s.claimHealAttempt("src-1") {
