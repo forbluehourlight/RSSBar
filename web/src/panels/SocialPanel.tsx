@@ -38,6 +38,7 @@ import {
   Ring,
   Section,
   SectionLabel,
+  SelectField,
   Skeleton,
   StatTile,
   StatusDot,
@@ -86,8 +87,8 @@ interface PlatMeta {
 const PLAT_META: Record<string, PlatMeta> = {
   x: {
     domain: 'x.com',
-    tagline: '零登录实时流 · 支持主页、公开列表、关键词与单条长文',
-    credHint: '零登录即可订阅；配置 Cookie、API Bearer 或自建镜像池可解锁增强通道。',
+    tagline: '零登录实时流 · 支持主页、公开列表、免登录关键词热门搜索、热搜榜与单条长文',
+    credHint: '主页、列表、关键词搜索与热搜榜均支持零登录使用；仅需全量增强时再配置 API 或自建镜像池。',
     features: [],
   },
   telegram: {
@@ -187,11 +188,16 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
   })
 
   // X state
-  const [xMode, setXMode] = useState<'profile' | 'list' | 'search' | 'status'>('profile')
+  const [xMode, setXMode] = useState<'profile' | 'list' | 'search' | 'trends' | 'status'>('profile')
   const [xInput, setXInput] = useState('')
   const [xNoRt, setXNoRt] = useState(true)
   const [xReplies, setXReplies] = useState(false)
   const [xMedia, setXMedia] = useState(false)
+  const [xSearchProduct, setXSearchProduct] = useState<'top' | 'latest'>('top')
+  const [xSearchWindow, setXSearchWindow] = useState<'1h' | '1d' | '3d' | '7d' | '30d'>('7d')
+  const [xSearchLang, setXSearchLang] = useState<'auto' | 'zh' | 'en' | 'ja' | 'ko'>('auto')
+  const [xSearchNoCookie, setXSearchNoCookie] = useState(true)
+  const [xTrendRegion, setXTrendRegion] = useState('worldwide')
   const [xBusy, setXBusy] = useState(false)
   const [xPreview, setXPreview] = useState<DiscoverResponse | null>(null)
   const [xPreviewUrl, setXPreviewUrl] = useState('')
@@ -290,18 +296,40 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
     railRef.current?.scrollBy({ left: dir * 200, behavior: 'smooth' })
   }
 
-  const buildXUrl = (rawVal?: string): string => {
+  const buildXUrl = (
+    rawVal?: string,
+    modeOverride?: typeof xMode,
+    searchOverrides?: { product?: 'top' | 'latest'; window?: '1h' | '1d' | '3d' | '7d' | '30d'; lang?: 'auto' | 'zh' | 'en' | 'ja' | 'ko'; region?: string },
+  ): string => {
+    const mode = modeOverride || xMode
+    if (mode === 'trends') {
+      const reg = (searchOverrides?.region ?? xTrendRegion ?? 'worldwide').trim() || 'worldwide'
+      return reg === 'worldwide' ? 'https://x.com/i/trends' : `https://x.com/i/trends?region=${encodeURIComponent(reg)}`
+    }
     const raw = (rawVal ?? xInput).trim()
     if (!raw) return ''
     if (/^https?:\/\/(x\.com|twitter\.com)\//i.test(raw)) {
-      const u = new URL(raw)
-      if (xNoRt && !u.searchParams.has('exclude_retweets')) u.searchParams.set('exclude_retweets', '1')
-      if (xMedia && !u.pathname.endsWith('/media') && !u.searchParams.has('media_only')) {
-        u.searchParams.set('media_only', '1')
+      try {
+        const u = new URL(raw)
+        if (xNoRt && !u.searchParams.has('exclude_retweets')) u.searchParams.set('exclude_retweets', '1')
+        if (xMedia && !u.pathname.endsWith('/media') && !u.searchParams.has('media_only')) {
+          u.searchParams.set('media_only', '1')
+        }
+        if (mode === 'search' || u.pathname.toLowerCase() === '/search') {
+          const p = searchOverrides?.product ?? xSearchProduct
+          const w = searchOverrides?.window ?? xSearchWindow
+          const l = searchOverrides?.lang ?? xSearchLang
+          if (!u.searchParams.has('product') && !u.searchParams.has('f')) u.searchParams.set('product', p)
+          if (!u.searchParams.has('window')) u.searchParams.set('window', w)
+          if (l !== 'auto' && !u.searchParams.has('lang')) u.searchParams.set('lang', l)
+          if (xSearchNoCookie && !u.searchParams.has('no_cookie')) u.searchParams.set('no_cookie', '1')
+        }
+        return u.toString()
+      } catch {
+        return ''
       }
-      return u.toString()
     }
-    if (xMode === 'list') {
+    if (mode === 'list') {
       const id = raw.replace(/\D/g, '')
       if (!id) return ''
       const params = new URLSearchParams()
@@ -310,10 +338,19 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
       const qs = params.toString()
       return `https://x.com/i/lists/${id}${qs ? `?${qs}` : ''}`
     }
-    if (xMode === 'search') {
-      return `https://x.com/search?q=${encodeURIComponent(raw)}`
+    if (mode === 'search') {
+      const params = new URLSearchParams()
+      params.set('q', raw)
+      params.set('product', searchOverrides?.product ?? xSearchProduct)
+      params.set('window', searchOverrides?.window ?? xSearchWindow)
+      const langVal = searchOverrides?.lang ?? xSearchLang
+      if (langVal !== 'auto') params.set('lang', langVal)
+      if (xSearchNoCookie) params.set('no_cookie', '1')
+      if (xNoRt) params.set('exclude_retweets', '1')
+      if (xMedia) params.set('media_only', '1')
+      return `https://x.com/search?${params.toString()}`
     }
-    if (xMode === 'status') {
+    if (mode === 'status') {
       return raw.startsWith('http') ? raw : `https://x.com/i/status/${raw.replace(/\D/g, '')}`
     }
     const handle = raw.replace(/^@/, '').replace(/\/.*$/, '')
@@ -388,9 +425,18 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
     await onDataChanged()
   }
 
-  const handleXAction = async (previewOnly: boolean, sampleVal?: string, sampleMode?: typeof xMode) => {
+  const handleXAction = async (
+    previewOnly: boolean,
+    sampleVal?: string,
+    sampleMode?: typeof xMode,
+    searchOverrides?: { product?: 'top' | 'latest'; window?: '1h' | '1d' | '3d' | '7d' | '30d'; lang?: 'auto' | 'zh' | 'en' | 'ja' | 'ko'; region?: string },
+  ) => {
     if (sampleMode) setXMode(sampleMode)
     if (sampleVal !== undefined) setXInput(sampleVal)
+    if (searchOverrides?.product) setXSearchProduct(searchOverrides.product)
+    if (searchOverrides?.window) setXSearchWindow(searchOverrides.window)
+    if (searchOverrides?.lang) setXSearchLang(searchOverrides.lang)
+    if (searchOverrides?.region) setXTrendRegion(searchOverrides.region)
     const target = sampleVal !== undefined ? sampleVal : xInput
     const mode = sampleMode || xMode
     let url = ''
@@ -399,17 +445,23 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
     } else if (sampleMode === 'profile') {
       url = `https://x.com/${target.replace(/^@/, '')}${xNoRt ? '?exclude_retweets=1' : ''}`
     } else {
-      url = buildXUrl(target)
+      url = buildXUrl(target, mode, searchOverrides)
     }
     if (!url) {
-      toast.warning(mode === 'list' ? '请输入公开 List 链接或 ID' : '请输入 X 账号或链接')
+      toast.warning(
+        mode === 'list'
+          ? '请输入公开 List 链接或 ID'
+          : mode === 'search'
+            ? '请输入搜索关键词或 #话题'
+            : '请输入 X 账号或链接',
+      )
       return
     }
     setXBusy(true)
     try {
       await runSocialSubscribe({
         url,
-        fallbackName: target.trim(),
+        fallbackName: mode === 'trends' ? 'X 实时热搜榜' : target.trim(),
         vaultDomain: 'x.com',
         previewOnly,
       })
@@ -698,6 +750,24 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
       ready: xc?.syndication_list_ready !== false,
       tone: xc?.syndication_list_ready !== false ? 'ok' : 'warn',
       state: xc?.syndication_list_ready !== false ? '可用' : '不可用',
+    },
+    {
+      key: 'gnews_search',
+      group: '免登录通道',
+      label: '免登录搜索通道',
+      hint: xc?.gnews_decode_cache ? `零封号 · 缓存 ${xc.gnews_decode_cache} 条` : '零封号 · 索引发现 + 匿名水合',
+      ready: xc?.gnews_search_ready !== false,
+      tone: xc?.gnews_search_ready !== false ? 'ok' : 'warn',
+      state: xc?.gnews_search_ready !== false ? '可用' : '冷却中',
+    },
+    {
+      key: 'trends',
+      group: '免登录通道',
+      label: '热搜榜通道',
+      hint: '全球 / 分地区实时趋势',
+      ready: xc?.trends_ready !== false,
+      tone: xc?.trends_ready !== false ? 'ok' : 'warn',
+      state: xc?.trends_ready !== false ? '可用' : '冷却中',
     },
     {
       key: 'gql',
@@ -1050,38 +1120,64 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
           {activePlat === 'x' && (
             <>
               <Section {...creationHeader} i={0} bodyClassName="space-y-4">
-                <div className="max-w-full overflow-x-auto no-scrollbar py-0.5">
+                <div className="max-w-full overflow-x-auto sm:overflow-visible no-scrollbar py-0.5">
                   <GlassTabs
                     aria-label="X 订阅模式"
                     size="md"
                     value={xMode}
                     onValueChange={setXMode}
+                    className="max-sm:[&_[role=radio]]:px-2.5 max-sm:[&_[role=radio]]:text-xs"
                     options={[
                       { value: 'profile', label: '主页' },
-                      { value: 'list', label: '公开列表' },
+                      { value: 'list', label: '列表' },
                       { value: 'search', label: '关键词' },
+                      { value: 'trends', label: '热搜榜' },
                       { value: 'status', label: '单条' },
                     ]}
                   />
                 </div>
 
                 {subscribeRow(
-                  <TextInput
-                    size="lg"
-                    value={xInput}
-                    onValueChange={setXInput}
-                    start={<AppIcon icon={xMode === 'search' ? Search01Icon : NewTwitterIcon} />}
-                    placeholder={
-                      xMode === 'list'
-                        ? '输入公开 List 链接或纯数字 ID'
-                        : xMode === 'search'
-                          ? '输入关键词或 #话题'
-                          : xMode === 'status'
-                            ? '粘贴推文链接或状态 ID'
-                            : '输入 @用户名 或主页链接'
-                    }
-                    wrapperClassName="w-full"
-                  />,
+                  xMode === 'trends' ? (
+                    <SelectField
+                      size="lg"
+                      aria-label="热搜地区"
+                      value={xTrendRegion}
+                      onValueChange={setXTrendRegion}
+                      className="w-full"
+                      options={[
+                        { value: 'worldwide', label: '全球实时热搜' },
+                        { value: 'united-states', label: '美国 (US)' },
+                        { value: 'japan', label: '日本 (JP)' },
+                        { value: 'united-kingdom', label: '英国 (UK)' },
+                        { value: 'taiwan', label: '台湾 (TW)' },
+                        { value: 'hong-kong', label: '香港 (HK)' },
+                        { value: 'singapore', label: '新加坡 (SG)' },
+                        { value: 'korea', label: '韩国 (KR)' },
+                        { value: 'canada', label: '加拿大 (CA)' },
+                        { value: 'australia', label: '澳大利亚 (AU)' },
+                        { value: 'germany', label: '德国 (DE)' },
+                        { value: 'france', label: '法国 (FR)' },
+                      ]}
+                    />
+                  ) : (
+                    <TextInput
+                      size="lg"
+                      value={xInput}
+                      onValueChange={setXInput}
+                      start={<AppIcon icon={xMode === 'search' ? Search01Icon : NewTwitterIcon} />}
+                      placeholder={
+                        xMode === 'list'
+                          ? '输入公开 List 链接或纯数字 ID'
+                          : xMode === 'search'
+                            ? '输入关键词或 #话题（免登录零封号）'
+                            : xMode === 'status'
+                              ? '粘贴推文链接或状态 ID'
+                              : '输入 @用户名 或主页链接'
+                      }
+                      wrapperClassName="w-full"
+                    />
+                  ),
                   <>
                     <QuietButton type="submit" size="md" className="!h-10" disabled={xBusy}>
                       <AppIcon icon={EyeIcon} />
@@ -1105,23 +1201,72 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                   },
                 )}
 
-                <Collapse open={xMode === 'profile' || xMode === 'list'}>
+                {(xMode === 'profile' || xMode === 'list') && (
                   <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-0.5">
                     <Switch size="sm" label="排除转推" checked={xNoRt} onChange={setXNoRt} />
                     {xMode === 'profile' && <Switch size="sm" label="含回复" checked={xReplies} onChange={setXReplies} />}
                     <Switch size="sm" label="仅媒体" checked={xMedia} onChange={setXMedia} />
                   </div>
-                </Collapse>
+                )}
+
+                {xMode === 'search' && (
+                  <div className="space-y-3 pt-0.5">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <SelectField
+                        size="sm"
+                        aria-label="搜索排序"
+                        value={xSearchProduct}
+                        onValueChange={(v) => setXSearchProduct(v as 'top' | 'latest')}
+                        options={[
+                          { value: 'top', label: '热门 (Top)' },
+                          { value: 'latest', label: '最新 (Latest)' },
+                        ]}
+                      />
+                      <SelectField
+                        size="sm"
+                        aria-label="时间范围"
+                        value={xSearchWindow}
+                        onValueChange={(v) => setXSearchWindow(v as '1h' | '1d' | '3d' | '7d' | '30d')}
+                        options={[
+                          { value: '1h', label: '近 1 小时' },
+                          { value: '1d', label: '近 24 小时' },
+                          { value: '3d', label: '近 3 天' },
+                          { value: '7d', label: '近 7 天' },
+                          { value: '30d', label: '近 30 天' },
+                        ]}
+                      />
+                      <SelectField
+                        size="sm"
+                        aria-label="语言偏好"
+                        value={xSearchLang}
+                        onValueChange={(v) => setXSearchLang(v as 'auto' | 'zh' | 'en' | 'ja' | 'ko')}
+                        options={[
+                          { value: 'auto', label: '自动语言' },
+                          { value: 'zh', label: '中文索引' },
+                          { value: 'en', label: '英文索引' },
+                          { value: 'ja', label: '日文索引' },
+                          { value: 'ko', label: '韩文索引' },
+                        ]}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                      <Switch size="sm" label="免登录搜索（保护个人账号）" checked={xSearchNoCookie} onChange={setXSearchNoCookie} />
+                      <Switch size="sm" label="排除转推" checked={xNoRt} onChange={setXNoRt} />
+                      <Switch size="sm" label="仅媒体" checked={xMedia} onChange={setXMedia} />
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center gap-2">
                   <SectionLabel className="mr-1">快速预览</SectionLabel>
                   {[
                     { label: '@op7418', val: '@op7418', mode: 'profile' as const },
-                    { label: '@OpenAI', val: '@OpenAI', mode: 'profile' as const },
-                    { label: '@karpathy', val: '@karpathy', mode: 'profile' as const },
-                    { label: 'AI High Signal 列表', val: '1585430245762441216', mode: 'list' as const },
+                    { label: 'AI 列表', val: '1585430245762441216', mode: 'list' as const },
+                    { label: 'OpenAI · 1h', val: 'OpenAI', mode: 'search' as const, opts: { product: 'latest' as const, window: '1h' as const, lang: 'en' as const } },
+                    { label: '人工智能 · 热门', val: '人工智能', mode: 'search' as const, opts: { product: 'top' as const, window: '7d' as const, lang: 'zh' as const } },
+                    { label: '全球热搜榜', val: '', mode: 'trends' as const, opts: { region: 'worldwide' } },
                   ].map((s) => (
-                    <Chip key={s.label} disabled={xBusy} onClick={() => void handleXAction(true, s.val, s.mode)}>
+                    <Chip key={s.label} disabled={xBusy} onClick={() => void handleXAction(true, s.val, s.mode, s.opts)}>
                       {s.label}
                     </Chip>
                   ))}
@@ -1129,9 +1274,9 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
 
                 <Disclosure title="稳定抓取建议" icon={<AppIcon icon={InformationCircleIcon} />}>
                   <ol className="grid grid-cols-1 gap-2 text-xs leading-relaxed text-muted-foreground sm:grid-cols-3">
-                    <li>1. 公开 X List 无需登录即可按时间序拉取多名博主动态。</li>
-                    <li>2. 个人号直连可在「凭据」中填入浏览器 Cookie，内存占用极低。</li>
-                    <li>3. 高频场景可在「凭据」补充 X API Bearer 或自建镜像池。</li>
+                    <li>1. 关键词搜索默认启用「免登录搜索」：通过索引发现 + 匿名水合并本地计算互动热度，零个人号封号风险。</li>
+                    <li>2. 公开 X List 与热搜榜均免登录实时更新；搜索结果下方会推荐高频活跃作者。</li>
+                    <li>3. 需全量覆盖极小众长尾推文时，可在「凭据」补充 TwitterAPI.io / 官方 API 或镜像池。</li>
                   </ol>
                 </Disclosure>
               </Section>
@@ -1146,25 +1291,60 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                       <Pill tone="ok">{(xPreview.preview_items || []).length} 条</Pill>
                     </span>
                   }
-                  subtitle={<span className="font-mono">{xPreview.resolved_url || xPreviewUrl}</span>}
+                  subtitle={<span className="block truncate font-mono">{xPreview.resolved_url || xPreviewUrl}</span>}
                   action={
-                    <GlassButton
-                      aria-label="确认订阅并复制"
-                      size="sm"
-                      material="tinted"
-                      className={GLASS.accent}
-                      disabled={xBusy}
-                      onClick={saveXPreview}
-                    >
-                      确认订阅并复制
-                    </GlassButton>
+                    xPreview.preview_items && xPreview.preview_items.length > 0 ? (
+                      <GlassButton
+                        aria-label="确认订阅并复制"
+                        size="sm"
+                        material="tinted"
+                        className={GLASS.accent}
+                        disabled={xBusy}
+                        onClick={saveXPreview}
+                      >
+                        确认订阅并复制
+                      </GlassButton>
+                    ) : undefined
                   }
                 >
                   {xPreview.preview_items && xPreview.preview_items.length > 0 ? (
-                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                      {xPreview.preview_items.slice(0, 6).map((it, idx) => (
-                        <PreviewCard key={`${it.canonical_url}-${idx}`} item={it} i={idx} />
-                      ))}
+                    <div className="space-y-3">
+                      {xPreview.validation_notes && xPreview.validation_notes.length > 0 && (() => {
+                        const recentNotes = xPreview.validation_notes.slice(-2)
+                        const seedAuthors = Array.from(
+                          new Set(
+                            recentNotes
+                              .filter((n) => n.includes('活跃作者'))
+                              .flatMap((n) => n.match(/@[A-Za-z0-9_]{1,15}/g) || []),
+                          ),
+                        ).slice(0, 4)
+                        return (
+                          <div className="space-y-1.5 rounded-[12px] border border-border bg-surface/55 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                            {recentNotes.map((n, idx) => (
+                              <div key={idx}>{n}</div>
+                            ))}
+                            {seedAuthors.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                <span className="text-[10px] opacity-80">一键预览作者：</span>
+                                {seedAuthors.map((h) => (
+                                  <Chip
+                                    key={h}
+                                    disabled={xBusy}
+                                    onClick={() => void handleXAction(true, h, 'profile')}
+                                  >
+                                    {h}
+                                  </Chip>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })()}
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                        {xPreview.preview_items.slice(0, 6).map((it, idx) => (
+                          <PreviewCard key={`${it.canonical_url}-${idx}`} item={it} i={idx} />
+                        ))}
+                      </div>
                     </div>
                   ) : (
                     <EmptyState
@@ -1205,7 +1385,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
           {activePlat === 'telegram' && (
             <>
               <Section {...creationHeader} i={0} action={<Pill tone="ok">免登录直连</Pill>} bodyClassName="space-y-4">
-                <div className="max-w-full overflow-x-auto no-scrollbar py-0.5">
+                <div className="max-w-full overflow-x-auto sm:overflow-visible no-scrollbar py-0.5">
                   <GlassTabs
                     aria-label="Telegram 订阅模式"
                     size="md"

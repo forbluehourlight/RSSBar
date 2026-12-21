@@ -188,13 +188,11 @@
 @keyframes rb-rise {
   from {
     opacity: 0;
-    transform: translate3d(0, 10px, 0) scale(0.995);
-    filter: blur(6px);
+    transform: translate3d(0, 8px, 0) scale(0.996);
   }
   to {
     opacity: 1;
     transform: none;
-    filter: none;
   }
 }
 @keyframes rb-fade {
@@ -266,20 +264,20 @@
 
 /* Page / section entrance. Use style={{ '--i': n }} to stagger. */
 .anim-rise {
-  animation: rb-rise 560ms var(--ease-out) backwards;
-  animation-delay: calc(var(--i, 0) * 45ms);
+  animation: rb-rise 320ms var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * 32ms);
 }
 .anim-fade {
-  animation: rb-fade 360ms var(--ease-out) backwards;
-  animation-delay: calc(var(--i, 0) * 35ms);
+  animation: rb-fade 240ms var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * 24ms);
 }
 .anim-pop {
-  animation: rb-pop 320ms var(--ease-out) backwards;
-  animation-delay: calc(var(--i, 0) * 30ms);
+  animation: rb-pop 240ms var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * 24ms);
 }
 /* Children enter one after another (max 12 steps, then together). */
 .stagger > * {
-  animation: rb-rise 520ms var(--ease-out) backwards;
+  animation: rb-rise 300ms var(--ease-out) backwards;
 }
 .stagger > *:nth-child(1) { animation-delay: 0ms; }
 .stagger > *:nth-child(2) { animation-delay: 35ms; }

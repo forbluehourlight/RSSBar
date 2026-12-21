@@ -133,6 +133,9 @@ export interface XChannelsStatus {
   ssr_relay_ready?: boolean
   zero_login_ready?: boolean
   fx_timeline_ready?: boolean
+  gnews_search_ready?: boolean
+  trends_ready?: boolean
+  gnews_decode_cache?: number
   ssr_relay_state?: string
   syndication_list_ready?: boolean
   byoc_graphql_ready?: boolean

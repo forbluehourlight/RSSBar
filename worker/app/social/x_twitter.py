@@ -21,6 +21,13 @@ from app.fetchers.browser import BrowserPool
 from app.fetchers.http_tls import fetch_l1_tls
 from app.models.schemas import WorkerItem
 from app.social.base import SocialFetchResult, SocialTarget, parse_cookie_header
+from app.social.x_search import (
+    clear_x_search_caches,
+    fetch_x_gnews_search,
+    fetch_x_trends,
+    get_decode_cache_size,
+    normalize_trend_region,
+)
 
 logger = logging.getLogger("rssbar.social.x")
 
@@ -144,6 +151,7 @@ def clear_x_caches() -> None:
     _GQL_ID_REFRESHED_AT = 0.0
     _GQL_LAST_FORCE_REFRESH = -1e9
     _HYDRATE_CACHE.clear()
+    clear_x_search_caches()
     _SSR_HEALTH.update({"state": "unknown", "at": 0.0, "detail": ""})
 
 
@@ -266,6 +274,8 @@ def get_x_channel_diagnostics(settings: Optional[Settings] = None) -> dict[str, 
 
     ssr_ready = ready("x_ssr_relay")
     fx_timeline_ready = ready("fx_timeline")
+    gnews_search_ready = ready("x_gnews_search")
+    trends_ready = ready("fx_trends") or ready("x_trends24") or ready("x_getdaytrends")
     bridges = _parse_bridge_urls(os.getenv("X_BRIDGE_BASE_URL", ""))
     gql_age = int(now - _GQL_ID_REFRESHED_AT) if _GQL_ID_REFRESHED_AT > 0 else -1
     return {
@@ -276,6 +286,9 @@ def get_x_channel_diagnostics(settings: Optional[Settings] = None) -> dict[str, 
         "ssr_relay_state": str(_SSR_HEALTH.get("state") or "unknown"),
         "fx_timeline_ready": fx_timeline_ready,
         "zero_login_ready": ssr_ready or fx_timeline_ready,
+        "gnews_search_ready": gnews_search_ready,
+        "trends_ready": trends_ready,
+        "gnews_decode_cache": get_decode_cache_size(),
         "syndication_uid_ready": ready("syndication_uid"),
         "syndication_list_ready": ready("syndication_list"),
         "browser_enabled": bool(settings.browser_enabled) if settings else False,
@@ -336,7 +349,24 @@ async def fetch_x(
     exclude_replies = opts.get("exclude_replies") == "1"
     media_only = target.target_type == "media" or opts.get("media_only") == "1"
     include_replies = target.target_type == "replies" or opts.get("include_replies") == "1"
+    no_cookie = opts.get("no_cookie") == "1"
+    search_product = opts.get("product") or "latest"
+    search_window = opts.get("window") or ""
+    search_lang = opts.get("lang") or "auto"
     notes: list[str] = []
+
+    # --- Fast Path: X Trending Topics (100% zero-login, zero ban risk!) ---
+    if target.target_type == "trends":
+        return await fetch_x_trends(
+            opts.get("region") or target.target_id or "worldwide",
+            proxy_url=eff_proxy,
+            max_items=max_items,
+            fetch_json_fn=_fetch_json_anonymous,
+            is_cooldown_fn=_is_in_cooldown,
+            trip_cooldown_fn=_trip_cooldown,
+            note_success_fn=_note_success,
+            ck_fn=_ck,
+        )
 
     # --- Fast Path 0: Single Tweet / X Article (`x.com/{handle}/status/{id}`) — multi-provider anonymous chain ---
     if target.target_type == "status":
@@ -378,10 +408,34 @@ async def fetch_x(
             return res
         notes.append(f"TwitterAPI.io: {res.error}")
 
+    # --- Channel 2b: Safe Zero-Cookie Search Opt-In (protects personal X account when `no_cookie=1`) ---
+    if target.target_type == "search" and no_cookie:
+        gnews_res = await fetch_x_gnews_search(
+            target.target_id,
+            proxy_url=eff_proxy,
+            max_items=max_items,
+            product=search_product,
+            window=search_window,
+            lang=search_lang,
+            exclude_retweets=exclude_retweets,
+            media_only=media_only,
+            fetch_json_fn=_fetch_json_anonymous,
+            is_cooldown_fn=_is_in_cooldown,
+            trip_cooldown_fn=_trip_cooldown,
+            note_success_fn=_note_success,
+            ck_fn=_ck,
+            parse_fx_fn=parse_fxtwitter_tweet,
+            parse_vx_fn=parse_vxtwitter_tweet,
+        )
+        if gnews_res.items:
+            gnews_res.notes = notes + gnews_res.notes
+            return gnews_res
+        notes.append(f"Zero-Cookie Search: {gnews_res.error}")
+
     # --- Channel 3: Direct L1 Authenticated GraphQL (BYOC auth_token + ct0, breaker scoped per X account) ---
     gql_auth_expired = False
     gql_key = _ck("gql_byoc", account=cookie_map.get("auth_token", ""))
-    if has_byoc and not _is_in_cooldown(gql_key):
+    if has_byoc and not (target.target_type == "search" and no_cookie) and not _is_in_cooldown(gql_key):
         gql_res = await _try_direct_graphql(
             target,
             cookies=cookies,
@@ -465,10 +519,34 @@ async def fetch_x(
                 fx_tl.notes = notes + fx_tl.notes
                 return fx_tl
             notes.append(f"FxTwitter timeline: {fx_tl.error}")
+    elif target.target_type == "search" and not no_cookie:
+        # 5d. Zero-Cookie X Keyword Search fallback (Google News RSS -> incremental Fbv4je decode -> dual-provider hydration)
+        gnews_res = await fetch_x_gnews_search(
+            target.target_id,
+            proxy_url=eff_proxy,
+            max_items=max_items,
+            product=search_product,
+            window=search_window,
+            lang=search_lang,
+            exclude_retweets=exclude_retweets,
+            media_only=media_only,
+            fetch_json_fn=_fetch_json_anonymous,
+            is_cooldown_fn=_is_in_cooldown,
+            trip_cooldown_fn=_trip_cooldown,
+            note_success_fn=_note_success,
+            ck_fn=_ck,
+            parse_fx_fn=parse_fxtwitter_tweet,
+            parse_vx_fn=parse_vxtwitter_tweet,
+        )
+        if gnews_res.items:
+            gnews_res.notes = notes + gnews_res.notes
+            return gnews_res
+        notes.append(f"Zero-Cookie Search: {gnews_res.error}")
 
     # --- Channel 6: L3 Stealth Browser GraphQL XHR Interception (standard/stealth profile) ---
     # Placed BEFORE Syndication profile fallback so authenticated browsers always yield true chronological feeds.
-    if settings.browser_enabled:
+    # Respect `no_cookie=1`: never touch personal BYOC cookies in L3 search fallback.
+    if settings.browser_enabled and not (target.target_type == "search" and no_cookie):
         l3_res = await _try_l3_graphql_intercept(
             target,
             cookies,
@@ -512,8 +590,8 @@ async def fetch_x(
         )
     elif target.target_type == "search":
         err_msg = (
-            f"X 关键词搜索「{target.target_id}」需要登录态或 API 凭据：请先通过浏览器扩展同步 x.com Cookie（启用 L1 直连 GraphQL），"
-            f"或配置 X_BEARER_TOKEN / X_BRIDGE_BASE_URL。（诊断：{'; '.join(notes)}）"
+            f"X 关键词搜索「{target.target_id}」暂未获取到推文：请尝试放宽时间范围（如 7d）、调整关键词，"
+            f"或补充官方 X API / TwitterAPI.io / 自建镜像地址。（诊断：{'; '.join(notes)}）"
         )
     else:
         err_msg = (
@@ -541,6 +619,9 @@ def _target_display_label(target: SocialTarget) -> str:
         return f"X 列表 #{target.target_id}"
     if target.target_type == "search":
         return f"X 搜索「{target.target_id}」"
+    if target.target_type == "trends":
+        _slug, label = normalize_trend_region((target.extra or {}).get("region") or target.target_id)
+        return f"X 实时热搜榜 · {label}"
     if target.target_type == "status":
         h = (target.extra or {}).get("handle") or "x"
         return f"@{h} 推文 {target.target_id}"
@@ -624,6 +705,9 @@ async def _fetch_json_anonymous(
     elapsed = time.monotonic() - started
     if page.status_code == 429:
         _trip_cooldown(ck, 120.0)
+        if breaker in ("fx_status", "fx_status_v2"):
+            other = "fx_status_v2" if breaker == "fx_status" else "fx_status"
+            _trip_cooldown(_ck(other, egress=proxy_url), 120.0, escalate=False)
         return 429, None, "HTTP 429 rate-limited"
     if page.status_code == 403 and forbidden_cooldown > 0:
         _trip_cooldown(ck, forbidden_cooldown, escalate=False)
@@ -638,7 +722,7 @@ async def _fetch_json_anonymous(
             # multi-second failures; also park sibling FxTwitter breakers sharing the same upstream.
             _trip_cooldown(ck, 90.0)
             if breaker.startswith("fx_"):
-                for sibling in ("fx_user", "fx_status", "fx_status_v2", "fx_timeline"):
+                for sibling in ("fx_user", "fx_status", "fx_status_v2", "fx_timeline", "fx_trends"):
                     if sibling != breaker:
                         _trip_cooldown(_ck(sibling, egress=proxy_url), 90.0, escalate=False)
             return page.status_code, None, f"HTTP {page.status_code} (provider degraded, {elapsed:.1f}s)"

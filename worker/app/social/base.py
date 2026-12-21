@@ -18,6 +18,41 @@ class SessionExpiredError(RuntimeError):
         self.domain = domain
 
 
+X_TREND_REGIONS: dict[str, tuple[str, str]] = {
+    "worldwide": ("", "全球"),
+    "global": ("", "全球"),
+    "us": ("united-states", "美国"),
+    "united-states": ("united-states", "美国"),
+    "jp": ("japan", "日本"),
+    "japan": ("japan", "日本"),
+    "uk": ("united-kingdom", "英国"),
+    "gb": ("united-kingdom", "英国"),
+    "united-kingdom": ("united-kingdom", "英国"),
+    "tw": ("taiwan", "台湾"),
+    "taiwan": ("taiwan", "台湾"),
+    "hk": ("hong-kong", "香港"),
+    "hong-kong": ("hong-kong", "香港"),
+    "sg": ("singapore", "新加坡"),
+    "singapore": ("singapore", "新加坡"),
+    "kr": ("korea", "韩国"),
+    "korea": ("korea", "韩国"),
+    "ca": ("canada", "加拿大"),
+    "canada": ("canada", "加拿大"),
+    "au": ("australia", "澳大利亚"),
+    "australia": ("australia", "澳大利亚"),
+    "de": ("germany", "德国"),
+    "germany": ("germany", "德国"),
+    "fr": ("france", "法国"),
+    "france": ("france", "法国"),
+}
+
+
+def normalize_x_trend_region(raw: str) -> tuple[str, str]:
+    """Maps any region alias to a whitelisted `(slug, zh_label)` tuple."""
+    key = (raw or "worldwide").strip().lower()
+    return X_TREND_REGIONS.get(key, ("", "全球"))
+
+
 @dataclass
 class SocialTarget:
     platform: str  # x | xiaohongshu | zhihu | wechat_mp | bluesky | telegram
@@ -111,6 +146,18 @@ def parse_social_url(raw_url: str) -> Optional[SocialTarget]:
                 url=f"https://x.com/search?q={q_str}",
                 domain="x.com",
             )
+        if x_parts and x_parts[0].lower() == "trends":
+            raw_region = x_parts[1].lower() if len(x_parts) >= 2 else "worldwide"
+            slug, _label = normalize_x_trend_region(raw_region)
+            region = slug or "worldwide"
+            return SocialTarget(
+                platform="x",
+                target_type="trends",
+                target_id=region,
+                url=f"https://x.com/i/trends?region={region}" if region != "worldwide" else "https://x.com/i/trends",
+                domain="x.com",
+                extra={"region": region},
+            )
         if x_parts:
             handle = x_parts[-1].lstrip("@")
             return SocialTarget(
@@ -133,10 +180,28 @@ def parse_social_url(raw_url: str) -> Optional[SocialTarget]:
         "fixupx.com",
     }:
         extra_opts: dict[str, str] = {}
-        for opt_key in ("exclude_retweets", "exclude_replies", "include_replies", "media_only"):
+        for opt_key in ("exclude_retweets", "exclude_replies", "include_replies", "media_only", "no_cookie"):
             vals = qs.get(opt_key)
             if vals and vals[0].strip().lower() in {"1", "true", "yes", "on"}:
                 extra_opts[opt_key] = "1"
+        prod_raw = ((qs.get("product") or [""])[0] or "").strip().lower()
+        f_raw = ((qs.get("f") or [""])[0] or "").strip().lower()
+        if prod_raw in {"top", "latest"}:
+            extra_opts["product"] = prod_raw
+        elif f_raw == "top":
+            extra_opts["product"] = "top"
+        elif f_raw == "live":
+            extra_opts["product"] = "latest"
+        win_raw = ((qs.get("window") or [""])[0] or "").strip().lower()
+        if win_raw in {"1h", "1d", "3d", "7d", "30d"}:
+            extra_opts["window"] = win_raw
+        lang_raw = ((qs.get("lang") or [""])[0] or "").strip().lower()
+        if lang_raw in {"auto", "zh", "en", "ja", "ko"}:
+            extra_opts["lang"] = lang_raw
+        region_raw = ((qs.get("region") or [""])[0] or "").strip().lower()
+        if region_raw:
+            r_slug, _r_lbl = normalize_x_trend_region(region_raw)
+            extra_opts["region"] = r_slug or "worldwide"
 
         # 1a. X Lists & direct numeric user IDs: https://x.com/i/lists/{list_id} or https://x.com/i/user/{uid}
         if len(parts) >= 3 and parts[0].lower() == "i" and parts[1].lower() == "user" and parts[2].isdigit():
@@ -170,7 +235,23 @@ def parse_social_url(raw_url: str) -> Optional[SocialTarget]:
                 extra=extra_opts,
             )
 
-        # 1b. X Search & Hashtags: https://x.com/search?q=... or https://x.com/hashtag/{tag}
+        # 1b. X Search, Hashtags & Trending Topics
+        if (
+            (len(parts) >= 2 and parts[0].lower() == "i" and parts[1].lower() == "trends")
+            or (parts and parts[0].lower() == "explore")
+        ):
+            r_slug, _r_lbl = normalize_x_trend_region(extra_opts.get("region") or "worldwide")
+            region = r_slug or "worldwide"
+            extra_opts["region"] = region
+            clean_url = "https://x.com/i/trends" if region == "worldwide" else f"https://x.com/i/trends?region={region}"
+            return SocialTarget(
+                platform="x",
+                target_type="trends",
+                target_id=region,
+                url=clean_url,
+                domain="x.com",
+                extra=extra_opts,
+            )
         if parts and parts[0].lower() == "search":
             q_str = (qs.get("q") or [""])[0].strip()
             if q_str:

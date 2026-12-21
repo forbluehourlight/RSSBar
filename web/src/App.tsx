@@ -345,7 +345,7 @@ export function App() {
     <div className="relative min-h-dvh text-foreground">
       <div className="app-backdrop" aria-hidden />
       <GlassStyles />
-      <GlassToaster side="bottom" align="end" offset={16} />
+      <GlassToaster side="bottom" align="end" offset={16} gather={false} />
 
       <div className="relative z-10 lg:grid lg:grid-cols-[272px_minmax(0,1fr)]">
         {/* ── Desktop sidebar ── */}
