@@ -87,8 +87,8 @@ interface PlatMeta {
 const PLAT_META: Record<string, PlatMeta> = {
   x: {
     domain: 'x.com',
-    tagline: '零登录实时流 · 支持主页、公开列表、免登录关键词热门搜索、热搜榜与单条长文',
-    credHint: '主页、列表、关键词搜索与热搜榜均支持零登录使用；仅需全量增强时再配置 API 或自建镜像池。',
+    tagline: '零登录实时流 · 支持主页、公开列表、关键词搜索、Today\'s News、热搜榜与单条长文',
+    credHint: '主页、列表、关键词搜索、Today\'s News 与热搜榜均支持零登录使用；配置 API 或 Cookie 可解锁增强字段。',
     features: [],
   },
   telegram: {
@@ -188,7 +188,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
   })
 
   // X state
-  const [xMode, setXMode] = useState<'profile' | 'list' | 'search' | 'trends' | 'status'>('profile')
+  const [xMode, setXMode] = useState<'profile' | 'list' | 'search' | 'news' | 'trends' | 'status'>('profile')
   const [xInput, setXInput] = useState('')
   const [xNoRt, setXNoRt] = useState(true)
   const [xReplies, setXReplies] = useState(false)
@@ -197,6 +197,8 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
   const [xSearchWindow, setXSearchWindow] = useState<'1h' | '1d' | '3d' | '7d' | '30d'>('7d')
   const [xSearchLang, setXSearchLang] = useState<'auto' | 'zh' | 'en' | 'ja' | 'ko'>('auto')
   const [xSearchNoCookie, setXSearchNoCookie] = useState(true)
+  const [xNewsWindow, setXNewsWindow] = useState<'1d' | '3d' | '7d' | '30d'>('3d')
+  const [xNewsLang, setXNewsLang] = useState<'auto' | 'en' | 'zh' | 'ja' | 'ko'>('en')
   const [xTrendRegion, setXTrendRegion] = useState('worldwide')
   const [xBusy, setXBusy] = useState(false)
   const [xPreview, setXPreview] = useState<DiscoverResponse | null>(null)
@@ -305,6 +307,19 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
     if (mode === 'trends') {
       const reg = (searchOverrides?.region ?? xTrendRegion ?? 'worldwide').trim() || 'worldwide'
       return reg === 'worldwide' ? 'https://x.com/i/trends' : `https://x.com/i/trends?region=${encodeURIComponent(reg)}`
+    }
+    if (mode === 'news') {
+      const rawNews = (rawVal ?? xInput).trim()
+      if (/^https?:\/\/(x\.com|twitter\.com)\/i\/trending\/\d+/i.test(rawNews)) return rawNews
+      const params = new URLSearchParams()
+      if (rawNews) params.set('q', rawNews)
+      const nw = (searchOverrides?.window as '1d' | '3d' | '7d' | '30d' | undefined) ?? xNewsWindow
+      const nl = searchOverrides?.lang ?? xNewsLang
+      params.set('window', nw)
+      if (nl !== 'auto') params.set('lang', nl)
+      if (xSearchNoCookie) params.set('no_cookie', '1')
+      const qs = params.toString()
+      return `https://x.com/i/news${qs ? `?${qs}` : ''}`
     }
     const raw = (rawVal ?? xInput).trim()
     if (!raw) return ''
@@ -437,6 +452,10 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
     if (searchOverrides?.window) setXSearchWindow(searchOverrides.window)
     if (searchOverrides?.lang) setXSearchLang(searchOverrides.lang)
     if (searchOverrides?.region) setXTrendRegion(searchOverrides.region)
+    if (sampleMode === 'news') {
+      if (searchOverrides?.window && searchOverrides.window !== '1h') setXNewsWindow(searchOverrides.window)
+      if (searchOverrides?.lang) setXNewsLang(searchOverrides.lang)
+    }
     const target = sampleVal !== undefined ? sampleVal : xInput
     const mode = sampleMode || xMode
     let url = ''
@@ -461,7 +480,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
     try {
       await runSocialSubscribe({
         url,
-        fallbackName: mode === 'trends' ? 'X 实时热搜榜' : target.trim(),
+        fallbackName: mode === 'trends' ? 'X 实时热搜榜' : mode === 'news' ? "X Today's News" : target.trim(),
         vaultDomain: 'x.com',
         previewOnly,
       })
@@ -763,8 +782,8 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
     {
       key: 'trends',
       group: '免登录通道',
-      label: '热搜榜通道',
-      hint: '全球 / 分地区实时趋势',
+      label: '热搜榜 / 新闻',
+      hint: xc?.news_ready !== false ? '全球热搜 · Today\'s News' : '全球 / 分地区实时趋势',
       ready: xc?.trends_ready !== false,
       tone: xc?.trends_ready !== false ? 'ok' : 'warn',
       state: xc?.trends_ready !== false ? '可用' : '冷却中',
@@ -1126,11 +1145,12 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                     size="md"
                     value={xMode}
                     onValueChange={setXMode}
-                    className="max-sm:[&_[role=radio]]:px-2.5 max-sm:[&_[role=radio]]:text-xs"
+                    className="max-sm:[&_[role=radio]]:px-2 max-sm:[&_[role=radio]]:gap-1 max-sm:[&_[role=radio]]:text-[11px]"
                     options={[
                       { value: 'profile', label: '主页' },
                       { value: 'list', label: '列表' },
                       { value: 'search', label: '关键词' },
+                      { value: 'news', label: '新闻' },
                       { value: 'trends', label: '热搜榜' },
                       { value: 'status', label: '单条' },
                     ]}
@@ -1165,15 +1185,17 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                       size="lg"
                       value={xInput}
                       onValueChange={setXInput}
-                      start={<AppIcon icon={xMode === 'search' ? Search01Icon : NewTwitterIcon} />}
+                      start={<AppIcon icon={xMode === 'search' || xMode === 'news' ? Search01Icon : NewTwitterIcon} />}
                       placeholder={
                         xMode === 'list'
                           ? '输入公开 List 链接或纯数字 ID'
                           : xMode === 'search'
                             ? '输入关键词或 #话题（免登录零封号）'
-                            : xMode === 'status'
-                              ? '粘贴推文链接或状态 ID'
-                              : '输入 @用户名 或主页链接'
+                            : xMode === 'news'
+                              ? '留空订阅全部 Today\'s News，或输入 AI / SpaceX 筛选'
+                              : xMode === 'status'
+                                ? '粘贴推文链接或状态 ID'
+                                : '输入 @用户名 或主页链接'
                       }
                       wrapperClassName="w-full"
                     />
@@ -1257,11 +1279,47 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                   </div>
                 )}
 
+                {xMode === 'news' && (
+                  <div className="space-y-3 pt-0.5">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <SelectField
+                        size="sm"
+                        aria-label="新闻时间范围"
+                        value={xNewsWindow}
+                        onValueChange={(v) => setXNewsWindow(v as '1d' | '3d' | '7d' | '30d')}
+                        options={[
+                          { value: '1d', label: '近 24 小时' },
+                          { value: '3d', label: '近 3 天' },
+                          { value: '7d', label: '近 7 天' },
+                          { value: '30d', label: '近 30 天' },
+                        ]}
+                      />
+                      <SelectField
+                        size="sm"
+                        aria-label="新闻语言偏好"
+                        value={xNewsLang}
+                        onValueChange={(v) => setXNewsLang(v as 'auto' | 'en' | 'zh' | 'ja' | 'ko')}
+                        options={[
+                          { value: 'en', label: '英文原版' },
+                          { value: 'auto', label: '自动语言' },
+                          { value: 'zh', label: '中文索引' },
+                          { value: 'ja', label: '日文索引' },
+                          { value: 'ko', label: '韩文索引' },
+                        ]}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                      <Switch size="sm" label="免登录抓取（保护个人账号）" checked={xSearchNoCookie} onChange={setXSearchNoCookie} />
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-2">
                   <SectionLabel className="mr-1">快速预览</SectionLabel>
                   {[
                     { label: '@op7418', val: '@op7418', mode: 'profile' as const },
                     { label: 'AI 列表', val: '1585430245762441216', mode: 'list' as const },
+                    { label: "Today's News", val: '', mode: 'news' as const, opts: { window: '3d' as const, lang: 'en' as const } },
                     { label: 'OpenAI · 1h', val: 'OpenAI', mode: 'search' as const, opts: { product: 'latest' as const, window: '1h' as const, lang: 'en' as const } },
                     { label: '人工智能 · 热门', val: '人工智能', mode: 'search' as const, opts: { product: 'top' as const, window: '7d' as const, lang: 'zh' as const } },
                     { label: '全球热搜榜', val: '', mode: 'trends' as const, opts: { region: 'worldwide' } },
@@ -1275,7 +1333,7 @@ export function SocialPanel({ status, onRefreshStatus, onJumpVault, onDataChange
                 <Disclosure title="稳定抓取建议" icon={<AppIcon icon={InformationCircleIcon} />}>
                   <ol className="grid grid-cols-1 gap-2 text-xs leading-relaxed text-muted-foreground sm:grid-cols-3">
                     <li>1. 关键词搜索默认启用「免登录搜索」：通过索引发现 + 匿名水合并本地计算互动热度，零个人号封号风险。</li>
-                    <li>2. 公开 X List 与热搜榜均免登录实时更新；搜索结果下方会推荐高频活跃作者。</li>
+                    <li>2. Today's News 与热搜榜均支持免登录直连；配置官方 API v2 或登录态 Cookie 可解锁原生分类、帖子数与配图。</li>
                     <li>3. 需全量覆盖极小众长尾推文时，可在「凭据」补充 TwitterAPI.io / 官方 API 或镜像池。</li>
                   </ol>
                 </Disclosure>

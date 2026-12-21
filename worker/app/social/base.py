@@ -4,7 +4,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from app.models.schemas import WorkerItem
 
@@ -146,6 +146,17 @@ def parse_social_url(raw_url: str) -> Optional[SocialTarget]:
                 url=f"https://x.com/search?q={q_str}",
                 domain="x.com",
             )
+        if x_parts and x_parts[0].lower() == "news":
+            topic = "/".join(x_parts[1:]).strip()
+            clean_url = f"https://x.com/i/news?q={quote(topic)}" if topic else "https://x.com/i/news"
+            return SocialTarget(
+                platform="x",
+                target_type="news",
+                target_id=topic,
+                url=clean_url,
+                domain="x.com",
+                extra={"q": topic} if topic else {},
+            )
         if x_parts and x_parts[0].lower() == "trends":
             raw_region = x_parts[1].lower() if len(x_parts) >= 2 else "worldwide"
             slug, _label = normalize_x_trend_region(raw_region)
@@ -235,7 +246,43 @@ def parse_social_url(raw_url: str) -> Optional[SocialTarget]:
                 extra=extra_opts,
             )
 
-        # 1b. X Search, Hashtags & Trending Topics
+        # 1b. X Search, Hashtags, Trending Topics & Today's News
+        if (
+            (len(parts) >= 2 and parts[0].lower() == "i" and parts[1].lower() == "news")
+            or (len(parts) >= 3 and parts[0].lower() == "explore" and parts[1].lower() == "tabs" and parts[2].lower() == "news")
+        ):
+            q_news = (qs.get("q") or [""])[0].strip()
+            if q_news:
+                extra_opts["q"] = q_news
+            news_params: list[str] = []
+            if q_news:
+                news_params.append(f"q={quote(q_news)}")
+            if extra_opts.get("window"):
+                news_params.append(f"window={extra_opts['window']}")
+            if extra_opts.get("lang") and extra_opts["lang"] != "auto":
+                news_params.append(f"lang={extra_opts['lang']}")
+            if extra_opts.get("no_cookie") == "1":
+                news_params.append("no_cookie=1")
+            clean_url = "https://x.com/i/news" + (f"?{'&'.join(news_params)}" if news_params else "")
+            return SocialTarget(
+                platform="x",
+                target_type="news",
+                target_id=q_news,
+                url=clean_url,
+                domain="x.com",
+                extra=extra_opts,
+            )
+        if len(parts) >= 3 and parts[0].lower() == "i" and parts[1].lower() == "trending" and parts[2].isdigit():
+            story_id = parts[2]
+            extra_opts["story_id"] = story_id
+            return SocialTarget(
+                platform="x",
+                target_type="news",
+                target_id=story_id,
+                url=f"https://x.com/i/trending/{story_id}",
+                domain="x.com",
+                extra=extra_opts,
+            )
         if (
             (len(parts) >= 2 and parts[0].lower() == "i" and parts[1].lower() == "trends")
             or (parts and parts[0].lower() == "explore")

@@ -1824,6 +1824,7 @@ func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
 		"fx_timeline_ready":      true,
 		"gnews_search_ready":     true,
 		"trends_ready":           true,
+		"news_ready":             true,
 		"gnews_decode_cache":     0,
 		"ssr_relay_state":        "unknown",
 		"byoc_graphql_ready":     xHasByocCookie,
@@ -1890,6 +1891,9 @@ func (s *Server) handleSocialStatus(w http.ResponseWriter, r *http.Request) {
 				}
 				if v, ok := rawXC["trends_ready"].(bool); ok {
 					xChannels["trends_ready"] = v
+				}
+				if v, ok := rawXC["news_ready"].(bool); ok {
+					xChannels["news_ready"] = v
 				}
 				if v, ok := rawXC["gnews_decode_cache"].(float64); ok {
 					xChannels["gnews_decode_cache"] = int(v)

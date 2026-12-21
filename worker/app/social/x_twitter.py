@@ -21,6 +21,12 @@ from app.fetchers.browser import BrowserPool
 from app.fetchers.http_tls import fetch_l1_tls
 from app.models.schemas import WorkerItem
 from app.social.base import SocialFetchResult, SocialTarget, parse_cookie_header
+from app.social.x_news import (
+    clear_x_news_caches,
+    fetch_x_news_zero_cookie,
+    parse_x_api_v2_news,
+    parse_x_graphql_news,
+)
 from app.social.x_search import (
     clear_x_search_caches,
     fetch_x_gnews_search,
@@ -49,6 +55,8 @@ _DEFAULT_GQL_QUERY_IDS: dict[str, str] = {
     "SearchTimeline": "sWZ1gDRWJeyq091NSuyu8A",
     "TweetDetail": "lAupyVZsL-_LtGuRfwzAaQ",
     "TweetResultByRestId": "U8lc5aomF5krJzZ9vJ9wxg",
+    "ExploreSidebar": "551DyBC7evwOWBkfOPiEew",
+    "ExplorePage": "pacRL-pH8WzSkAzhWAJoGQ",
 }
 
 # Community-maintained, daily auto-regenerated manifest of X web GraphQL queryIds + feature flags.
@@ -152,6 +160,7 @@ def clear_x_caches() -> None:
     _GQL_LAST_FORCE_REFRESH = -1e9
     _HYDRATE_CACHE.clear()
     clear_x_search_caches()
+    clear_x_news_caches()
     _SSR_HEALTH.update({"state": "unknown", "at": 0.0, "detail": ""})
 
 
@@ -276,6 +285,7 @@ def get_x_channel_diagnostics(settings: Optional[Settings] = None) -> dict[str, 
     fx_timeline_ready = ready("fx_timeline")
     gnews_search_ready = ready("x_gnews_search")
     trends_ready = ready("fx_trends") or ready("x_trends24") or ready("x_getdaytrends")
+    news_ready = gnews_search_ready or bool(os.getenv("X_BEARER_TOKEN", "").strip())
     bridges = _parse_bridge_urls(os.getenv("X_BRIDGE_BASE_URL", ""))
     gql_age = int(now - _GQL_ID_REFRESHED_AT) if _GQL_ID_REFRESHED_AT > 0 else -1
     return {
@@ -288,6 +298,7 @@ def get_x_channel_diagnostics(settings: Optional[Settings] = None) -> dict[str, 
         "zero_login_ready": ssr_ready or fx_timeline_ready,
         "gnews_search_ready": gnews_search_ready,
         "trends_ready": trends_ready,
+        "news_ready": news_ready,
         "gnews_decode_cache": get_decode_cache_size(),
         "syndication_uid_ready": ready("syndication_uid"),
         "syndication_list_ready": ready("syndication_list"),
@@ -408,8 +419,10 @@ async def fetch_x(
             return res
         notes.append(f"TwitterAPI.io: {res.error}")
 
-    # --- Channel 2b: Safe Zero-Cookie Search Opt-In (protects personal X account when `no_cookie=1`) ---
-    if target.target_type == "search" and no_cookie:
+    # --- Channel 2b: Safe Zero-Cookie Opt-In (protects personal X account when `no_cookie=1`) ---
+    is_protected_search = target.target_type == "search" and no_cookie
+    is_protected_news = target.target_type == "news" and no_cookie
+    if is_protected_search:
         gnews_res = await fetch_x_gnews_search(
             target.target_id,
             proxy_url=eff_proxy,
@@ -431,11 +444,28 @@ async def fetch_x(
             gnews_res.notes = notes + gnews_res.notes
             return gnews_res
         notes.append(f"Zero-Cookie Search: {gnews_res.error}")
+    elif is_protected_news:
+        news_res = await fetch_x_news_zero_cookie(
+            opts.get("q") or ("" if opts.get("story_id") else target.target_id),
+            proxy_url=eff_proxy,
+            max_items=max_items,
+            window=search_window or "3d",
+            lang=search_lang,
+            story_id=opts.get("story_id") or "",
+            is_cooldown_fn=_is_in_cooldown,
+            trip_cooldown_fn=_trip_cooldown,
+            note_success_fn=_note_success,
+            ck_fn=_ck,
+        )
+        if news_res.items:
+            news_res.notes = notes + news_res.notes
+            return news_res
+        notes.append(f"Zero-Cookie Today's News: {news_res.error}")
 
     # --- Channel 3: Direct L1 Authenticated GraphQL (BYOC auth_token + ct0, breaker scoped per X account) ---
     gql_auth_expired = False
     gql_key = _ck("gql_byoc", account=cookie_map.get("auth_token", ""))
-    if has_byoc and not (target.target_type == "search" and no_cookie) and not _is_in_cooldown(gql_key):
+    if has_byoc and not (is_protected_search or is_protected_news) and not _is_in_cooldown(gql_key):
         gql_res = await _try_direct_graphql(
             target,
             cookies=cookies,
@@ -542,11 +572,29 @@ async def fetch_x(
             gnews_res.notes = notes + gnews_res.notes
             return gnews_res
         notes.append(f"Zero-Cookie Search: {gnews_res.error}")
+    elif target.target_type == "news" and not no_cookie:
+        # 5e. Zero-Cookie X Today's News fallback (`site:x.com/i/trending` + batch Fbv4je decode)
+        news_res = await fetch_x_news_zero_cookie(
+            opts.get("q") or ("" if opts.get("story_id") else target.target_id),
+            proxy_url=eff_proxy,
+            max_items=max_items,
+            window=search_window or "3d",
+            lang=search_lang,
+            story_id=opts.get("story_id") or "",
+            is_cooldown_fn=_is_in_cooldown,
+            trip_cooldown_fn=_trip_cooldown,
+            note_success_fn=_note_success,
+            ck_fn=_ck,
+        )
+        if news_res.items:
+            news_res.notes = notes + news_res.notes
+            return news_res
+        notes.append(f"Zero-Cookie Today's News: {news_res.error}")
 
     # --- Channel 6: L3 Stealth Browser GraphQL XHR Interception (standard/stealth profile) ---
     # Placed BEFORE Syndication profile fallback so authenticated browsers always yield true chronological feeds.
-    # Respect `no_cookie=1`: never touch personal BYOC cookies in L3 search fallback.
-    if settings.browser_enabled and not (target.target_type == "search" and no_cookie):
+    # Respect `no_cookie=1`: never touch personal BYOC cookies in L3 search/news fallback.
+    if settings.browser_enabled and not (is_protected_search or is_protected_news):
         l3_res = await _try_l3_graphql_intercept(
             target,
             cookies,
@@ -588,6 +636,11 @@ async def fetch_x(
             f"SESSION_EXPIRED: X ({label}) 的登录态 Cookie 已失效，请在浏览器重新登录 x.com 并通过伴侣扩展一键同步。"
             f"（诊断：{'; '.join(notes)}）"
         )
+    elif target.target_type == "news":
+        err_msg = (
+            f"X Today's News 暂未获取到新闻话题：请尝试放宽时间范围（如 7d）、清空筛选关键词，"
+            f"或配置官方 X API v2（/2/news/search）或登录态 Cookie。（诊断：{'; '.join(notes)}）"
+        )
     elif target.target_type == "search":
         err_msg = (
             f"X 关键词搜索「{target.target_id}」暂未获取到推文：请尝试放宽时间范围（如 7d）、调整关键词，"
@@ -619,6 +672,9 @@ def _target_display_label(target: SocialTarget) -> str:
         return f"X 列表 #{target.target_id}"
     if target.target_type == "search":
         return f"X 搜索「{target.target_id}」"
+    if target.target_type == "news":
+        q_lbl = (target.extra or {}).get("q") or ("" if (target.extra or {}).get("story_id") else target.target_id)
+        return f"X Today's News · {q_lbl}" if q_lbl else "X Today's News"
     if target.target_type == "trends":
         _slug, label = normalize_trend_region((target.extra or {}).get("region") or target.target_id)
         return f"X 实时热搜榜 · {label}"
@@ -1322,6 +1378,37 @@ async def _try_official_api_v2(
     site_url = target.url
     desc = ""
 
+    if target.target_type == "news":
+        q_news = ((target.extra or {}).get("q") or ("" if (target.extra or {}).get("story_id") else target.target_id) or "").strip()
+        win_news = (target.extra or {}).get("window") or "3d"
+        max_age_h = {"1h": 6, "1d": 48, "3d": 120, "7d": 216, "30d": 840}.get(win_news, 120)
+        news_q = q_news or "news"
+        n_url = (
+            f"https://api.x.com/2/news/search?query={quote(news_q)}"
+            f"&max_age_hours={max_age_h}&max_results={min(max(max_items, 1), 100)}"
+            "&news.fields=name,category,summary,hook,contexts,keywords,updated_at,disclaimer"
+        )
+        n_page = await fetch_l1_tls(n_url, headers=hdrs, proxy_url=proxy_url, timeout=12.0)
+        if n_page.status_code == 401:
+            return SocialFetchResult(platform="x", auth_expired=True, error="401 unauthorized")
+        if n_page.status_code == 429:
+            _trip_cooldown(_ck("api_v2", account=bearer), 180.0)
+            return SocialFetchResult(platform="x", error="429 rate-limited")
+        if n_page.status_code >= 400 or not isinstance(n_page.json_data, dict):
+            return SocialFetchResult(platform="x", error=f"news search HTTP {n_page.status_code}")
+        n_items = parse_x_api_v2_news(n_page.json_data, query=q_news, max_items=max_items)
+        if not n_items:
+            return SocialFetchResult(platform="x", error="API v2 /2/news/search returned 0 stories")
+        return SocialFetchResult(
+            platform="x",
+            level_used="L0",
+            title=f"X Today's News · {q_news}" if q_news else "X Today's News",
+            description="通过官方 X API v2 /2/news/search 获取的 Today's News",
+            site_url=site_url,
+            items=n_items,
+            notes=[f"通过官方 X API v2 /2/news/search 获取 {len(n_items)} 条 Today's News"],
+        )
+
     if target.target_type == "list":
         t_url = f"https://api.twitter.com/2/lists/{quote(target.target_id)}/tweets?max_results={limit}&{common_fields}"
     elif target.target_type == "search":
@@ -1935,6 +2022,33 @@ async def _try_direct_graphql(
 
     title = f"{_target_display_label(target)} / X"
     desc = ""
+
+    if target.target_type == "news":
+        q_news = ((target.extra or {}).get("q") or ("" if (target.extra or {}).get("story_id") else target.target_id) or "").strip()
+        last_err = ""
+        for op_name in ("ExploreSidebar", "ExplorePage"):
+            status, data, snippet = await call_gql(op_name, {}, _GQL_DEFAULT_FEATURES)
+            if is_auth_error(status, data):
+                return SocialFetchResult(platform="x", auth_expired=True, error=f"{op_name} auth rejected ({status})")
+            if status == 429:
+                _trip_cooldown(gql_key, 180.0)
+                return SocialFetchResult(platform="x", error="GraphQL 429 rate-limited")
+            if status >= 400 or not isinstance(data, dict):
+                last_err = f"{op_name} HTTP {status}: {snippet[:60]}"
+                continue
+            n_items = parse_x_graphql_news(data, query=q_news, max_items=max_items)
+            if n_items:
+                return SocialFetchResult(
+                    platform="x",
+                    level_used="L1",
+                    title=f"X Today's News · {q_news}" if q_news else "X Today's News",
+                    description="通过 X 登录态 GraphQL 获取的实时 Today's News",
+                    site_url=target.url,
+                    items=n_items,
+                    notes=[f"通过 L1 GraphQL ({op_name}) 获取 {len(n_items)} 条 Today's News（含原生分类/热度/配图）"],
+                )
+            last_err = f"{op_name} returned 0 news stories"
+        return SocialFetchResult(platform="x", error=last_err or "ExploreSidebar returned 0 news stories")
 
     if target.target_type == "list":
         status, data, snippet = await call_gql(
