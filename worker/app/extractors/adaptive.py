@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import contextvars
 import html as html_lib
 import json
 import logging
 import re
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Optional
 from urllib.parse import urljoin
 from lxml import etree as LET
@@ -264,6 +265,14 @@ def _safe_strategy(recipe_dict: Any) -> str:
 
 
 def _execute_recipe_unsafe(page: FetchedPage, recipe_dict: dict[str, Any]) -> tuple[list[WorkerItem], bool, dict[str, Any]]:
+    token = _DEFAULT_TZ.set(_page_default_tz(page, recipe_dict))
+    try:
+        return _execute_recipe_inner(page, recipe_dict)
+    finally:
+        _DEFAULT_TZ.reset(token)
+
+
+def _execute_recipe_inner(page: FetchedPage, recipe_dict: dict[str, Any]) -> tuple[list[WorkerItem], bool, dict[str, Any]]:
     extract = recipe_dict.get("extract") or {}
     enrich = recipe_dict.get("enrich") or {}
     strategy = extract.get("strategy", "adaptive_dom")
@@ -768,6 +777,68 @@ def _child_text(el: Any, *names: str) -> str:
 _CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", re.S)
 _BARE_AMP_RE = re.compile(r"&(?!#?\w+;)")
 _CST_TZ = timezone(timedelta(hours=8))
+# Timezone for wall-clock dates without an offset ("2026-12-13 14:30"), set per recipe execution.
+_DEFAULT_TZ: contextvars.ContextVar[Optional[tzinfo]] = contextvars.ContextVar("rssbar_default_tz", default=None)
+_TZ_OFFSET_RE = re.compile(r"^(?:UTC|GMT)?\s*([+-])(\d{1,2})(?::?(\d{2}))?$", re.I)
+_HTML_LANG_ZH_RE = re.compile(r"<html[^>]*\blang\s*=\s*[\"']?zh", re.I)
+_FEED_LANG_ZH_RE = re.compile(r"<(?:dc:)?language>\s*zh|\bxml:lang\s*=\s*[\"']zh", re.I)
+_HAS_CLOCK_RE = re.compile(r"\d{1,2}:\d{2}")
+_FUTURE_SKEW = timedelta(minutes=15)
+
+
+def _parse_tz_hint(raw: Any) -> Optional[tzinfo]:
+    """Accepts '+08:00', 'UTC+8', 'GMT-05:30' or an IANA name such as 'Asia/Shanghai'."""
+    val = str(raw or "").strip()
+    if not val:
+        return None
+    if val.upper() in ("UTC", "GMT", "Z"):
+        return timezone.utc
+    m = _TZ_OFFSET_RE.match(val)
+    if m:
+        hours, minutes = int(m.group(2)), int(m.group(3) or 0)
+        if hours <= 14 and minutes < 60:
+            delta = timedelta(hours=hours, minutes=minutes)
+            return timezone(-delta if m.group(1) == "-" else delta)
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(val)
+    except Exception:
+        return None
+
+
+def _page_default_tz(page: FetchedPage, recipe_dict: Any) -> Optional[tzinfo]:
+    """Recipe `extract.timezone` wins; otherwise Chinese-language pages default to UTC+8."""
+    if isinstance(recipe_dict, dict):
+        for section in ("extract", "enrich"):
+            sec = recipe_dict.get(section)
+            if isinstance(sec, dict) and sec.get("timezone"):
+                tz = _parse_tz_hint(sec.get("timezone"))
+                if tz is not None:
+                    return tz
+    head = (page.html or "")[:4096]
+    if _HTML_LANG_ZH_RE.search(head) or _FEED_LANG_ZH_RE.search(head):
+        return _CST_TZ
+    return None
+
+
+def _attach_tz(dt: datetime, raw: str, now: datetime, default_tz: Optional[tzinfo]) -> datetime:
+    """Gives a naive datetime a timezone: the page/recipe hint for wall-clock times, UTC for bare dates.
+    Without a hint, a wall-clock time that would sit in the future as UTC is re-read as UTC+8 when that fits
+    (the dominant offset among sites without explicit offsets in this deployment)."""
+    if dt.tzinfo is not None:
+        return dt
+    if not _HAS_CLOCK_RE.search(raw):
+        return dt.replace(tzinfo=timezone.utc)  # date-only: keep the calendar day stable
+    if default_tz is not None:
+        return dt.replace(tzinfo=default_tz)
+    as_utc = dt.replace(tzinfo=timezone.utc)
+    if as_utc > now + _FUTURE_SKEW:
+        as_cst = dt.replace(tzinfo=_CST_TZ)
+        if as_cst <= now + _FUTURE_SKEW:
+            return as_cst
+    return as_utc
 
 
 _XML_DECL_ENCODING_RE = re.compile(r"""^(<\?xml[^>]*?)\s+encoding\s*=\s*["'][^"']*["']""", re.I)
@@ -998,9 +1069,11 @@ def _extract_sitemap_xml(page: FetchedPage, max_items: int) -> list[WorkerItem]:
     return out
 
 
-def _normalize_date(raw: str) -> str:
+def _normalize_date(raw: str, default_tz: Optional[tzinfo] = None) -> str:
     if not raw:
         return ""
+    if default_tz is None:
+        default_tz = _DEFAULT_TZ.get()
     raw = " ".join(raw.strip().split())
     # Strip common Chinese/English label prefixes (e.g. "发布于 2026-12-13", "Posted on Dec 13, 2026")
     raw = re.sub(
@@ -1028,7 +1101,7 @@ def _normalize_date(raw: str) -> str:
         mm = int(cn_abs.group(5) or 0)
         ss = int(cn_abs.group(6) or 0)
         try:
-            tz_use = _CST_TZ if cn_abs.group(4) is not None else timezone.utc
+            tz_use = (default_tz or _CST_TZ) if cn_abs.group(4) is not None else timezone.utc
             return datetime(y, mo, d, hh, mm, ss, tzinfo=tz_use).isoformat()
         except ValueError:
             pass
@@ -1039,7 +1112,7 @@ def _normalize_date(raw: str) -> str:
         mo, d = int(cn_md.group(1)), int(cn_md.group(2))
         hh, mm = int(cn_md.group(3) or 0), int(cn_md.group(4) or 0)
         try:
-            tz_use = _CST_TZ if cn_md.group(3) is not None else timezone.utc
+            tz_use = (default_tz or _CST_TZ) if cn_md.group(3) is not None else timezone.utc
             dt = datetime(now.year, mo, d, hh, mm, tzinfo=tz_use)
             if dt.astimezone(timezone.utc) > now + timedelta(days=7):
                 dt = dt.replace(year=now.year - 1)
@@ -1115,8 +1188,7 @@ def _normalize_date(raw: str) -> str:
         try:
             dt = dateparser.parse(raw_slice)
             if dt is not None:
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
+                dt = _attach_tz(dt, raw_slice, now, default_tz)
                 return dt.astimezone(timezone.utc).isoformat()
         except Exception:
             pass
@@ -1128,10 +1200,10 @@ def _normalize_date(raw: str) -> str:
         hh, mm = int(short_md.group(3) or 0), int(short_md.group(4) or 0)
         if 1 <= mo <= 12 and 1 <= d <= 31:
             try:
-                dt = datetime(now.year, mo, d, hh, mm, tzinfo=timezone.utc)
+                dt = _attach_tz(datetime(now.year, mo, d, hh, mm), raw, now, default_tz)
                 if dt > now + timedelta(days=7):
                     dt = dt.replace(year=now.year - 1)
-                return dt.isoformat()
+                return dt.astimezone(timezone.utc).isoformat()
             except ValueError:
                 pass
 
@@ -1147,8 +1219,7 @@ def _normalize_date(raw: str) -> str:
         try:
             dt = dateparser.parse(raw, fuzzy=len(raw) <= 60)
             if dt is not None and 1990 <= dt.year <= now.year + 1:
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
+                dt = _attach_tz(dt, raw, now, default_tz)
                 return dt.astimezone(timezone.utc).isoformat()
         except Exception:
             pass

@@ -13,15 +13,15 @@ import (
 // Recipe is the declarative, AI-synthesizable and self-healing extraction blueprint
 // that replaces brittle hand-coded JS routes.
 type Recipe struct {
-	ID          string        `yaml:"id" json:"id"`
-	Name        string        `yaml:"name,omitempty" json:"name,omitempty"`
-	Description string        `yaml:"description,omitempty" json:"description,omitempty"`
-	Version     int           `yaml:"version" json:"version"`
-	Match       MatchSpec     `yaml:"match" json:"match"`
-	Fetch       FetchSpec     `yaml:"fetch" json:"fetch"`
-	Extract     ExtractSpec   `yaml:"extract" json:"extract"`
-	Enrich      EnrichSpec    `yaml:"enrich" json:"enrich"`
-	Health      HealthSpec    `yaml:"health" json:"health"`
+	ID          string      `yaml:"id" json:"id"`
+	Name        string      `yaml:"name,omitempty" json:"name,omitempty"`
+	Description string      `yaml:"description,omitempty" json:"description,omitempty"`
+	Version     int         `yaml:"version" json:"version"`
+	Match       MatchSpec   `yaml:"match" json:"match"`
+	Fetch       FetchSpec   `yaml:"fetch" json:"fetch"`
+	Extract     ExtractSpec `yaml:"extract" json:"extract"`
+	Enrich      EnrichSpec  `yaml:"enrich" json:"enrich"`
+	Health      HealthSpec  `yaml:"health" json:"health"`
 }
 
 type MatchSpec struct {
@@ -44,13 +44,15 @@ type FetchSpec struct {
 
 type ExtractSpec struct {
 	// Strategy: native_feed | sitemap | hydration_json | xhr_intercept | adaptive_dom | json_api
-	Strategy     string                       `yaml:"strategy" json:"strategy"`
-	Source       string                       `yaml:"source,omitempty" json:"source,omitempty"`             // e.g. __NEXT_DATA__, __NUXT__, ld+json
-	ItemsPath    string                       `yaml:"items_path,omitempty" json:"items_path,omitempty"`     // JSONPath for JSON strategies
-	ItemSelector string                       `yaml:"item_selector,omitempty" json:"item_selector,omitempty"` // CSS selector for DOM strategies
-	Fields       map[string]FieldRule         `yaml:"fields,omitempty" json:"fields,omitempty"`
+	Strategy     string                        `yaml:"strategy" json:"strategy"`
+	Source       string                        `yaml:"source,omitempty" json:"source,omitempty"`               // e.g. __NEXT_DATA__, __NUXT__, ld+json
+	ItemsPath    string                        `yaml:"items_path,omitempty" json:"items_path,omitempty"`       // JSONPath for JSON strategies
+	ItemSelector string                        `yaml:"item_selector,omitempty" json:"item_selector,omitempty"` // CSS selector for DOM strategies
+	Fields       map[string]FieldRule          `yaml:"fields,omitempty" json:"fields,omitempty"`
 	Fingerprints map[string]ElementFingerprint `yaml:"fingerprints,omitempty" json:"fingerprints,omitempty"`
-	Options      map[string]string            `yaml:"options,omitempty" json:"options,omitempty"`
+	Options      map[string]string             `yaml:"options,omitempty" json:"options,omitempty"`
+	// Timezone for dates without an explicit offset, e.g. "Asia/Shanghai" or "+08:00" (worker default: page language).
+	Timezone string `yaml:"timezone,omitempty" json:"timezone,omitempty"`
 }
 
 type FieldRule struct {

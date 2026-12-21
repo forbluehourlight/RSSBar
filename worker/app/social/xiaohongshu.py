@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from html import escape
 from typing import Any, Optional
 from urllib.parse import quote
 
 from app.config import Settings
-from app.extractors.adaptive import _normalize_date
+from app.extractors.adaptive import _CST_TZ, _normalize_date
 from app.fetchers.browser import BrowserPool
 from app.fetchers.http_tls import fetch_l1_tls
 from app.models.schemas import WorkerItem
@@ -74,7 +75,7 @@ async def fetch_xiaohongshu(
                         error="SESSION_EXPIRED: 小红书要求登录态或触发安全校验，请通过浏览器伴侣扩展同步 web_session/a1 Cookie 或使用模式 B 边缘采集。",
                     )
             else:
-                state = extract_initial_state_from_html(page.html)
+                state = await asyncio.to_thread(extract_initial_state_from_html, page.html)
                 if isinstance(state, dict):
                     nick, items = parse_xhs_initial_state(state, target.target_id, max_items)
                     if items:
@@ -120,7 +121,7 @@ async def fetch_xiaohongshu(
                             notes=[f"Intercepted {len(items)} notes via L3 XHR ({xhr.get('url', '')})"],
                         )
             # Also try __INITIAL_STATE__ from rendered DOM
-            state = extract_initial_state_from_html(bpage.html)
+            state = await asyncio.to_thread(extract_initial_state_from_html, bpage.html)
             if isinstance(state, dict):
                 nick, items = parse_xhs_initial_state(state, target.target_id, max_items)
                 if items:
@@ -249,7 +250,7 @@ def _convert_xhs_note_list(
                 content_html="\n".join(html_parts),
                 content_text=f"{title} {meta_line}".strip(),
                 image_url=img_url,
-                published_at=_normalize_date(pub_raw),
+                published_at=_normalize_date(pub_raw, _CST_TZ),
             )
         )
         if len(items) >= max_items:

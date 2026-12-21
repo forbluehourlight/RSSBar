@@ -158,6 +158,7 @@ def clear_x_caches() -> None:
     _GQL_FEATURE_PATCH.clear()
     _GQL_ID_REFRESHED_AT = 0.0
     _GQL_LAST_FORCE_REFRESH = -1e9
+    _GQL_REFRESH_TASKS.clear()
     _HYDRATE_CACHE.clear()
     clear_x_search_caches()
     clear_x_news_caches()
@@ -1736,6 +1737,17 @@ def _gql_env_overrides() -> dict[str, str]:
 _GQL_QID_RE = re.compile(r"[A-Za-z0-9_-]{16,48}")
 
 
+_GQL_REFRESH_TASKS: dict[int, "asyncio.Task[None]"] = {}
+_GQL_REFRESH_WAIT_SEC = float(os.getenv("X_GQL_REFRESH_WAIT_SEC", "12") or 12)
+
+
+def _gql_merged_view() -> dict[str, str]:
+    out = dict(_DEFAULT_GQL_QUERY_IDS)
+    out.update(_GQL_ID_CACHE)
+    out.update(_gql_env_overrides())
+    return out
+
+
 async def _get_gql_query_ids(proxy_url: str = "", *, cookies: str = "", force_refresh: bool = False) -> dict[str, str]:
     """
     Returns active GraphQL operation queryIds, layered (lowest -> highest precedence):
@@ -1743,62 +1755,91 @@ async def _get_gql_query_ids(proxy_url: str = "", *, cookies: str = "", force_re
     2. Community daily manifest (`X_GRAPHQL_MANIFEST_URL`, also yields per-operation feature flags)
     3. Live scan of X's web client JS bundles (authenticated with BYOC cookies so the logged-in client is served)
     4. User env override `X_GRAPHQL_QUERY_IDS` (JSON dict)
-    Refreshes every 6h; forced refreshes (404 rotation) are coalesced behind a lock and rate-limited to 1 / 10 min.
+    Refreshes every 6h with stale-while-revalidate: once ids were discovered in this process, an expired cache is
+    served immediately while ONE background task rescans (no X fetch ever queues behind a bundle scan). Only the
+    first discovery and forced refreshes (404 rotation, coalesced to 1 / 10 min) wait, and at most
+    `X_GQL_REFRESH_WAIT_SEC` seconds; a slower scan keeps running in the background.
     """
-    global _GQL_ID_REFRESHED_AT, _GQL_LAST_FORCE_REFRESH
-
-    def merged_view() -> dict[str, str]:
-        out = dict(_DEFAULT_GQL_QUERY_IDS)
-        out.update(_GQL_ID_CACHE)
-        out.update(_gql_env_overrides())
-        return out
+    global _GQL_LAST_FORCE_REFRESH
 
     now = time.monotonic()
     fresh = bool(_GQL_ID_CACHE) and (now - _GQL_ID_REFRESHED_AT) < _GQL_ID_TTL_SEC
     if force_refresh and now - _GQL_LAST_FORCE_REFRESH < _GQL_FORCE_REFRESH_MIN_GAP_SEC:
         force_refresh = False  # coalesce bursts of 404s into a single refresh window
     if fresh and not force_refresh:
-        return merged_view()
+        return _gql_merged_view()
 
     scan_key = _ck("gql_id_scan", egress=proxy_url)
     if not force_refresh and _is_in_cooldown(scan_key):
-        return merged_view()
+        return _gql_merged_view()
 
-    async with _gql_discovery_lock():
-        # Another coroutine may have refreshed while we waited for the lock.
-        if not force_refresh and _GQL_ID_CACHE and (time.monotonic() - _GQL_ID_REFRESHED_AT) < _GQL_ID_TTL_SEC:
-            return merged_view()
-        if force_refresh:
-            _GQL_LAST_FORCE_REFRESH = time.monotonic()
-        manifest_res, bundle_res = await asyncio.gather(
-            _fetch_gql_manifest(proxy_url),
-            _discover_gql_query_ids_from_bundles(proxy_url, cookies=cookies),
-            return_exceptions=True,
-        )
-        discovered: dict[str, str] = {}
-        sources: dict[str, str] = {}
-        if isinstance(manifest_res, dict):
-            for op, qid in manifest_res.items():
-                discovered[op] = qid
-                sources[op] = "manifest"
-        elif isinstance(manifest_res, BaseException):
-            logger.debug("X GraphQL manifest skipped: %s", manifest_res)
-        if isinstance(bundle_res, dict):
-            for op, qid in bundle_res.items():
-                discovered[op] = qid
-                sources[op] = "bundle"
-        elif isinstance(bundle_res, BaseException):
-            logger.debug("X GraphQL bundle scan skipped: %s", bundle_res)
+    if force_refresh:
+        _GQL_LAST_FORCE_REFRESH = now
+    task = _ensure_gql_refresh_task(proxy_url, cookies, force_refresh)
+    if _GQL_ID_REFRESHED_AT > 0 and not force_refresh:
+        return _gql_merged_view()  # stale-while-revalidate
+    done, _ = await asyncio.wait({task}, timeout=max(1.0, _GQL_REFRESH_WAIT_SEC))
+    if not done:
+        logger.info("X GraphQL queryId refresh still running after %.0fs; serving current ids", _GQL_REFRESH_WAIT_SEC)
+    return _gql_merged_view()
 
-        if discovered:
-            _GQL_ID_CACHE.update(discovered)
-            _GQL_ID_SOURCES.update(sources)
-            _GQL_ID_REFRESHED_AT = time.monotonic()
-            _note_success(scan_key)
-            logger.info("Refreshed %d X GraphQL queryIds (%s)", len(discovered), ",".join(sorted(set(sources.values()))))
-        else:
-            _trip_cooldown(scan_key, 300.0)
-    return merged_view()
+
+def _ensure_gql_refresh_task(proxy_url: str, cookies: str, force_refresh: bool) -> "asyncio.Task[None]":
+    """Single-flight refresh per event loop; the task reference is kept so it is never garbage-collected mid-scan."""
+    loop = asyncio.get_running_loop()
+    loop_id = id(loop)
+    task = _GQL_REFRESH_TASKS.get(loop_id)
+    if task is not None and not task.done() and task.get_loop() is loop:
+        return task
+    if len(_GQL_REFRESH_TASKS) > 8:
+        for key in [k for k, t in _GQL_REFRESH_TASKS.items() if t.done()]:
+            _GQL_REFRESH_TASKS.pop(key, None)
+    task = asyncio.create_task(_refresh_gql_query_ids(proxy_url, cookies, force_refresh))
+    _GQL_REFRESH_TASKS[loop_id] = task
+    return task
+
+
+async def _refresh_gql_query_ids(proxy_url: str, cookies: str, force_refresh: bool) -> None:
+    global _GQL_ID_REFRESHED_AT
+    scan_key = _ck("gql_id_scan", egress=proxy_url)
+    try:
+        async with _gql_discovery_lock():
+            # Another coroutine may have refreshed while we waited for the lock.
+            if not force_refresh and _GQL_ID_CACHE and (time.monotonic() - _GQL_ID_REFRESHED_AT) < _GQL_ID_TTL_SEC:
+                return
+            manifest_res, bundle_res = await asyncio.gather(
+                _fetch_gql_manifest(proxy_url),
+                _discover_gql_query_ids_from_bundles(proxy_url, cookies=cookies),
+                return_exceptions=True,
+            )
+            discovered: dict[str, str] = {}
+            sources: dict[str, str] = {}
+            if isinstance(manifest_res, dict):
+                for op, qid in manifest_res.items():
+                    discovered[op] = qid
+                    sources[op] = "manifest"
+            elif isinstance(manifest_res, BaseException):
+                logger.debug("X GraphQL manifest skipped: %s", manifest_res)
+            if isinstance(bundle_res, dict):
+                for op, qid in bundle_res.items():
+                    discovered[op] = qid
+                    sources[op] = "bundle"
+            elif isinstance(bundle_res, BaseException):
+                logger.debug("X GraphQL bundle scan skipped: %s", bundle_res)
+
+            if discovered:
+                _GQL_ID_CACHE.update(discovered)
+                _GQL_ID_SOURCES.update(sources)
+                _GQL_ID_REFRESHED_AT = time.monotonic()
+                _note_success(scan_key)
+                logger.info("Refreshed %d X GraphQL queryIds (%s)", len(discovered), ",".join(sorted(set(sources.values()))))
+            else:
+                _trip_cooldown(scan_key, 300.0)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # never let a background refresh die with an unretrieved exception
+        logger.warning("X GraphQL queryId refresh failed: %s", exc)
+        _trip_cooldown(scan_key, 300.0)
 
 
 async def _fetch_gql_manifest(proxy_url: str = "") -> dict[str, str]:
@@ -2652,7 +2693,7 @@ async def _try_syndication_list(
     if page.status_code >= 400:
         return SocialFetchResult(platform="x", error=f"HTTP {page.status_code}")
 
-    embedded = extract_embedded_json_sources(page.html)
+    embedded = await asyncio.to_thread(extract_embedded_json_sources, page.html)
     next_data = embedded.get("__NEXT_DATA__")
     if not isinstance(next_data, dict):
         return SocialFetchResult(platform="x", error="no __NEXT_DATA__ in list syndication")
@@ -2730,7 +2771,7 @@ async def _try_syndication_profile_dual(
             sub_errors.append(f"{ch_key}: HTTP {page.status_code}")
             continue
 
-        embedded = extract_embedded_json_sources(page.html)
+        embedded = await asyncio.to_thread(extract_embedded_json_sources, page.html)
         next_data = embedded.get("__NEXT_DATA__")
         if not isinstance(next_data, dict):
             sub_errors.append(f"{ch_key}: no __NEXT_DATA__")

@@ -898,6 +898,9 @@ func sqlPlaceholders(n int) string {
 
 // UpsertItems deduplicates and inserts items into the persistent store + FTS5 index
 // using a single batched duplicate lookup inside the transaction, pruning beyond 500 items per source.
+// maxPublishedSkew tolerates small upstream clock drift before a future published_at is clamped to now.
+const maxPublishedSkew = 15 * time.Minute
+
 func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) (int, error) {
 	if len(items) == 0 {
 		return 0, nil
@@ -979,7 +982,8 @@ func (s *Store) UpsertItems(ctx context.Context, sourceID string, items []Item) 
 		if _, ok := existingH[it.ContentHash]; ok {
 			continue
 		}
-		if it.PublishedAt.IsZero() {
+		if it.PublishedAt.IsZero() || it.PublishedAt.After(now.Add(maxPublishedSkew)) {
+			// Future timestamps (misread time zones, scheduled posts) would pin an item above everything else.
 			it.PublishedAt = now
 		}
 		if hasCutoff && it.PublishedAt.UTC().Before(cutoff) {

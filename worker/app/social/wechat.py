@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from html import escape
+import asyncio
 import json
 import logging
 import re
@@ -10,9 +11,10 @@ from urllib.parse import quote
 from bs4 import BeautifulSoup
 
 from app.config import Settings
-from app.extractors.adaptive import _normalize_date, _strip_text
+from app.extractors.adaptive import _CST_TZ, _normalize_date, _strip_text
 from app.fetchers.http_tls import fetch_l1_tls
 from app.models.schemas import WorkerItem
+from app.netutil import sanitize_article_html
 from app.social.base import SocialFetchResult, SocialTarget
 
 logger = logging.getLogger("rssbar.social.wechat")
@@ -98,7 +100,7 @@ async def fetch_wechat_mp(
         page = await fetch_l1_tls(target.url, cookies=cookies, headers=WECHAT_HEADERS, proxy_url=eff_proxy)
         if page.status_code >= 400 or not page.html:
             return SocialFetchResult(platform="wechat_mp", error=f"HTTP {page.status_code}")
-        item = parse_wechat_article_html(page.html, target.url)
+        item = await asyncio.to_thread(parse_wechat_article_html, page.html, target.url)
         return SocialFetchResult(
             platform="wechat_mp",
             level_used="L1",
@@ -249,7 +251,7 @@ def parse_wechat_appmsg_list(rows: list[dict[str, Any]], max_items: int = 15) ->
                 content_html=body,
                 content_text=digest or title,
                 image_url=cover,
-                published_at=_normalize_date(ts),
+                published_at=_normalize_date(ts, _CST_TZ),
             )
         )
         if len(items) >= max_items:
@@ -288,7 +290,7 @@ def parse_wechat_article_html(html: str, url: str) -> WorkerItem:
     pub_iso = ""
     m_ct = re.search(r'var\s+ct\s*=\s*[\'"]?(\d{10})[\'"]?', html)
     if m_ct:
-        pub_iso = _normalize_date(m_ct.group(1))
+        pub_iso = _normalize_date(m_ct.group(1), _CST_TZ)
 
     cover = ""
     m_cdn = re.search(r'var\s+msg_cdn_url\s*=\s*[\'"]([^\'"]+)[\'"]', html)
@@ -309,7 +311,8 @@ def parse_wechat_article_html(html: str, url: str) -> WorkerItem:
             if dsrc:
                 img["src"] = dsrc
                 del img["data-src"]
-        content_html = str(content_el)
+        # WeChat bodies carry heavy inline styles, iframes (video/mini-program cards) and tracking attributes.
+        content_html = sanitize_article_html(str(content_el), url)
         content_text = _strip_text(content_html)
 
     return WorkerItem(

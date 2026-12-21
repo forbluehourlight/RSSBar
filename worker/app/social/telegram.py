@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html as html_lib
 import logging
@@ -855,7 +856,7 @@ async def _try_telegram_bridge(
                     notes=[f"通过自建 Telegram 镜像获取 {len(items)} 条动态"],
                 ), False
         elif target.target_type == "post":
-            meta, item = parse_telegram_embed_html(page.html, ch_user, target.target_id)
+            meta, item = await asyncio.to_thread(parse_telegram_embed_html, page.html, ch_user, target.target_id)
             if item:
                 return SocialFetchResult(
                     platform="telegram",
@@ -866,7 +867,8 @@ async def _try_telegram_bridge(
                     notes=["通过自建 Telegram 镜像获取单条动态"],
                 ), False
         else:
-            meta, items, _ = parse_telegram_channel_html(
+            meta, items, _ = await asyncio.to_thread(
+                parse_telegram_channel_html,
                 page.html,
                 username,
                 max_items=max_items,
@@ -965,7 +967,7 @@ async def fetch_telegram(
                     _trip_cooldown(embed_ck, 60.0)
                     notes.append(f"t.me embed: HTTP {page.status_code}")
                 elif page.status_code == 200 and page.html:
-                    meta, item = parse_telegram_embed_html(page.html, username, post_id)
+                    meta, item = await asyncio.to_thread(parse_telegram_embed_html, page.html, username, post_id)
                     if item:
                         _note_success(embed_ck)
                         ch_title = meta.get("title") or f"@{username}"
@@ -1007,7 +1009,9 @@ async def fetch_telegram(
                     _trip_cooldown(web_ck, 60.0)
                     notes.append(f"t.me/s post fallback: HTTP {page.status_code}")
                 elif page.status_code == 200 and page.html:
-                    meta, items, _ = parse_telegram_channel_html(page.html, username, max_items=50, include_service=True)
+                    meta, items, _ = await asyncio.to_thread(
+                        parse_telegram_channel_html, page.html, username, max_items=50, include_service=True
+                    )
                     matched = [it for it in items if _extract_post_id(it.canonical_url) == target_pid]
                     if matched:
                         _note_success(web_ck)
@@ -1094,7 +1098,8 @@ async def fetch_telegram(
                     notes.append(f"t.me/s: HTTP {page.status_code}")
                     break
 
-                cur_meta, cur_items, next_cursor, raw_count = _parse_channel_page(
+                cur_meta, cur_items, next_cursor, raw_count = await asyncio.to_thread(
+                    _parse_channel_page,
                     page.html,
                     username,
                     max_items=max_items,

@@ -625,17 +625,24 @@ async def _hydrate_one_with_metrics(
 
 
 def _build_gnews_fallback_item(cand: dict[str, str], decoded_url: str, query: str) -> WorkerItem:
-    link = decoded_url if decoded_url and _is_x_url(decoded_url) else cand["link"]
-    title = cand["title"].strip()
-    short_title = title if len(title) <= 96 else title[:93] + "…"
     handle = ""
     m = _STATUS_URL_RE.search(decoded_url or "")
     if m:
-        handle = m.group(1)
+        # Canonicalize to the exact form hydrated items use (`https://x.com/{handle}/status/{id}`): Google indexes
+        # twitter.com / mobile.twitter.com / ?s=20 / /photo/1 variants, and a different GUID on the next poll (when
+        # hydration succeeds) would re-insert the same tweet as a new item.
+        handle = m.group(1) if m.group(1).lower() not in ("i", "intent", "web") else ""
+        link = f"https://x.com/{m.group(1)}/status/{m.group(2)}"
+    elif decoded_url and _is_x_url(decoded_url):
+        link = decoded_url
+    else:
+        link = cand["link"]
+    title = cand["title"].strip()
+    short_title = title if len(title) <= 96 else title[:93] + "…"
     author = f"@{handle}" if handle else "X (索引预览)"
     desc_html = f"<p>{html_lib.escape(title)}</p>"
     if decoded_url and _is_x_url(decoded_url):
-        desc_html += f'<p><a href="{html_lib.escape(decoded_url, quote=True)}" target="_blank" rel="noopener noreferrer">在 X 查看原推</a></p>'
+        desc_html += f'<p><a href="{html_lib.escape(link, quote=True)}" target="_blank" rel="noopener noreferrer">在 X 查看原推</a></p>'
     return WorkerItem(
         guid=link,
         canonical_url=link,

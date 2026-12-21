@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from html import escape
+import asyncio
 import json
 import logging
 import re
@@ -9,10 +10,11 @@ from typing import Any, Optional
 from bs4 import BeautifulSoup
 
 from app.config import Settings
-from app.extractors.adaptive import _normalize_date, _strip_text
+from app.extractors.adaptive import _CST_TZ, _normalize_date, _strip_text
 from app.fetchers.browser import BrowserPool
 from app.fetchers.http_tls import fetch_l1_tls
 from app.models.schemas import WorkerItem
+from app.netutil import sanitize_article_html
 from app.social.base import SocialFetchResult, SocialTarget, parse_cookie_header
 
 logger = logging.getLogger("rssbar.social.zhihu")
@@ -59,7 +61,7 @@ async def _fetch_zhihu_column(
     if _is_zhihu_auth_error(page.status_code, page.json_data):
         return _zhihu_auth_expired_result(f"https://zhuanlan.zhihu.com/{slug}", has_byoc)
     if page.status_code < 400 and isinstance(page.json_data, dict):
-        items = parse_zhihu_v4_items(page.json_data.get("data") or [], max_items)
+        items = await asyncio.to_thread(parse_zhihu_v4_items, page.json_data.get("data") or [], max_items)
         if items:
             return SocialFetchResult(
                 platform="zhihu",
@@ -91,7 +93,7 @@ async def _fetch_zhihu_user(
     if _is_zhihu_auth_error(page.status_code, page.json_data):
         return _zhihu_auth_expired_result(f"https://www.zhihu.com/people/{url_token}", has_byoc)
     if page.status_code < 400 and isinstance(page.json_data, dict):
-        items = parse_zhihu_v4_items(page.json_data.get("data") or [], max_items)
+        items = await asyncio.to_thread(parse_zhihu_v4_items, page.json_data.get("data") or [], max_items)
         if items:
             author = items[0].author or url_token
             label = "文章" if kind == "articles" else "回答"
@@ -108,7 +110,7 @@ async def _fetch_zhihu_user(
     ssr_url = f"https://www.zhihu.com/people/{url_token}/{'posts' if kind == 'articles' else 'answers'}"
     ssr_page = await fetch_l1_tls(ssr_url, cookies=cookies, headers={"Referer": "https://www.zhihu.com/"}, proxy_url=proxy_url)
     if ssr_page.status_code < 400 and ssr_page.html:
-        items = parse_zhihu_ssr_initial_data(ssr_page.html, max_items)
+        items = await asyncio.to_thread(parse_zhihu_ssr_initial_data, ssr_page.html, max_items)
         if items:
             return SocialFetchResult(
                 platform="zhihu",
@@ -145,7 +147,7 @@ async def _fetch_zhihu_hot(
     # SSR `#js-initialData` fallback when API v3 returns 401/403
     ssr_page = await fetch_l1_tls("https://www.zhihu.com/hot", cookies=cookies, headers={"Referer": "https://www.zhihu.com/"}, proxy_url=proxy_url)
     if ssr_page.status_code < 400 and ssr_page.html:
-        ssr_items = parse_zhihu_ssr_hot_list(ssr_page.html, max_items)
+        ssr_items = await asyncio.to_thread(parse_zhihu_ssr_hot_list, ssr_page.html, max_items)
         if ssr_items:
             return SocialFetchResult(
                 platform="zhihu",
@@ -226,7 +228,10 @@ def parse_zhihu_v4_items(rows: list[Any], max_items: int = 25) -> list[WorkerIte
         item_id = str(raw.get("id") or "")
         author = str((raw.get("author") or {}).get("name") or "").strip()
         excerpt = str(raw.get("excerpt") or "").strip()
-        content_html = _rewrite_zhihu_lazy_images(str(raw.get("content") or f"<p>{escape(excerpt)}</p>"))
+        # Upstream answer/article HTML is untrusted: strip handlers, scripts, iframes and inline styles before storing.
+        content_html = sanitize_article_html(
+            _rewrite_zhihu_lazy_images(str(raw.get("content") or f"<p>{escape(excerpt)}</p>")), "https://www.zhihu.com/"
+        )
         image_url = str(raw.get("image_url") or raw.get("thumbnail") or "").strip()
 
         if item_type == "answer" or "question" in raw:
@@ -256,7 +261,7 @@ def parse_zhihu_v4_items(rows: list[Any], max_items: int = 25) -> list[WorkerIte
                 content_html=content_html,
                 content_text=_strip_text(content_html),
                 image_url=image_url,
-                published_at=_normalize_date(ts),
+                published_at=_normalize_date(ts, _CST_TZ),
             )
         )
         if len(items) >= max_items:
@@ -291,7 +296,7 @@ def parse_zhihu_hot_list(rows: list[Any], max_items: int = 30) -> list[WorkerIte
                 content_html=f"<p>{escape(summary)}</p>" + (f'<p><img src="{escape(img, quote=True)}" /></p>' if img else ""),
                 content_text=summary,
                 image_url=img,
-                published_at=_normalize_date(str(tgt.get("created") or "")),
+                published_at=_normalize_date(str(tgt.get("created") or ""), _CST_TZ),
             )
         )
         if len(items) >= max_items:

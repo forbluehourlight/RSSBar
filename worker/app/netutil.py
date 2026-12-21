@@ -5,6 +5,7 @@ import ipaddress
 import os
 import re
 import socket
+import time
 from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
@@ -190,6 +191,51 @@ async def validate_public_http_url(raw_url: str, *, allow_private: Optional[bool
         if is_blocked_ip(ip_str):
             raise ValueError(f"blocked private/internal IP {ip_str} for host {host}")
     return url
+
+
+_PUBLIC_HOST_CACHE: dict[str, tuple[float, bool]] = {}
+_PUBLIC_HOST_TTL_SEC = 300.0
+_PUBLIC_HOST_CACHE_MAX = 4096
+
+
+async def is_public_url_resolved(raw_url: str) -> bool:
+    """
+    DNS-resolving SSRF check for browser request interception (L2/L3), cached per host:port for 5 minutes.
+    Unlike is_blocked_host_fast it also catches public-looking hostnames that resolve to private/metadata IPs.
+    Non-http(s) schemes defer to is_blocked_host_fast (data:/blob:/about: allowed, everything else blocked).
+    """
+    if is_blocked_host_fast(raw_url):
+        return False
+    parsed = urlparse((raw_url or "").strip())
+    if parsed.scheme not in ("http", "https") or allow_private_network():
+        return True
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+        return True  # IP literals were fully vetted by is_blocked_host_fast
+    except ValueError:
+        pass
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    key = f"{host}:{port}"
+    now = time.monotonic()
+    hit = _PUBLIC_HOST_CACHE.get(key)
+    if hit is not None and now - hit[0] < _PUBLIC_HOST_TTL_SEC:
+        return hit[1]
+    try:
+        await validate_public_http_url(raw_url, allow_private=False)
+        ok = True
+    except ValueError as exc:
+        if "failed to resolve" in str(exc) or "no IP address" in str(exc):
+            # Transient DNS failure: the browser cannot connect either, so block now but do not cache the verdict.
+            return False
+        ok = False
+    if len(_PUBLIC_HOST_CACHE) >= _PUBLIC_HOST_CACHE_MAX:
+        _PUBLIC_HOST_CACHE.clear()
+    _PUBLIC_HOST_CACHE[key] = (now, ok)
+    return ok
 
 
 def same_origin(url_a: str, url_b: str) -> bool:
